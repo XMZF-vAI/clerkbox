@@ -325,7 +325,9 @@ describeGit('真实仓库：创建 / 校验 / 清理 / 移除', () => {
   const created: string[] = []
 
   beforeEach(() => {
-    repo = fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-repo-'))
+    // runner 的临时目录可能是 8.3 短路径（RUNNER~1），git 返回的是长路径：
+    // 不先 realpath 就会让「路径是否落在仓库内」的比对失配
+    repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-repo-')))
     git(repo, ['init'])
     git(repo, ['config', 'user.email', 'test@example.com'])
     git(repo, ['config', 'user.name', 'ClerkBox Test'])
@@ -334,7 +336,7 @@ describeGit('真实仓库：创建 / 校验 / 清理 / 移除', () => {
     fs.writeFileSync(path.join(repo, 'README.md'), 'hello\n')
     git(repo, ['add', '.'])
     git(repo, ['commit', '-m', 'init'])
-    storage = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-store-')), 'git-worktrees.json')
+    storage = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-store-'))), 'git-worktrees.json')
     service = createGitWorktreeService(storage)
   })
 
