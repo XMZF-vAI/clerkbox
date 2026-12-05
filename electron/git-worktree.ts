@@ -180,10 +180,21 @@ async function resolveRepoRoot(dir: string): Promise<string | null> {
   return root ? path.normalize(root) : null
 }
 
+/** 路径存在就解析成真实路径（消掉 8.3 短路径与符号链接差异），不存在就原样返回 */
+function resolveRealPath(target: string): string {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return target
+  }
+}
+
 async function listWorktrees(repoRoot: string): Promise<WorktreeEntry[]> {
   const res = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
   if (res.code !== 0) return []
-  return parseWorktreeListPorcelain(res.stdout)
+  // git 登记的可能是 8.3 短路径（Windows runner 的 RUNNER~1、某些用户目录），
+  // 与调用方手里的长路径字面量不等；比较前统一解析成真实路径
+  return parseWorktreeListPorcelain(res.stdout).map((entry) => ({ ...entry, path: resolveRealPath(entry.path) }))
 }
 
 async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
@@ -327,7 +338,7 @@ export function createGitWorktreeService(storageFile: string): GitWorktreeServic
       }
     })()
     const entries = existsOnDisk || record.state === 'ready' ? await listWorktrees(record.repoRoot) : []
-    const entry = findWorktreeEntry(entries, record.worktreeRoot)
+    const entry = findWorktreeEntry(entries, resolveRealPath(record.worktreeRoot))
     const verdict = revalidateWorktree({
       registered: entry !== null,
       existsOnDisk,
@@ -505,7 +516,7 @@ export function createGitWorktreeService(storageFile: string): GitWorktreeServic
       }
 
       const afterEntries = await listWorktrees(sourceRoot)
-      const entry = findWorktreeEntry(afterEntries, targetPath)
+      const entry = findWorktreeEntry(afterEntries, resolveRealPath(targetPath))
       const onDisk = (() => {
         try {
           return fs.statSync(targetPath).isDirectory()
@@ -605,7 +616,7 @@ export function createGitWorktreeService(storageFile: string): GitWorktreeServic
   ): Promise<void> => {
     if (!pathExists(record.worktreeRoot)) return
     const entries = await listWorktrees(record.repoRoot)
-    const registered = findWorktreeEntry(entries, record.worktreeRoot) !== null
+    const registered = findWorktreeEntry(entries, resolveRealPath(record.worktreeRoot)) !== null
     const decision = canRemoveCreatedDirectory({
       recordedPath: record.worktreeRoot,
       targetPath: record.worktreeRoot,
@@ -708,7 +719,7 @@ export function createGitWorktreeService(storageFile: string): GitWorktreeServic
         targetPath: record.worktreeRoot,
         markerOperationId: readMarkerOperationId(record.worktreeRoot),
         expectedOperationId: record.operationId,
-        registered: findWorktreeEntry(entries, record.worktreeRoot) !== null,
+        registered: findWorktreeEntry(entries, resolveRealPath(record.worktreeRoot)) !== null,
         existedBefore: false,
         directoryEmpty: isEmptyDirectory(record.worktreeRoot),
         repoRoot: record.repoRoot,
