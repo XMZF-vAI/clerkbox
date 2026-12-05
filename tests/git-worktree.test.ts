@@ -338,11 +338,22 @@ describeGit('真实仓库：创建 / 校验 / 清理 / 移除', () => {
     git(repo, ['commit', '-m', 'init'])
     storage = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-store-'))), 'git-worktrees.json')
     service = createGitWorktreeService(storage)
-    // 失败时把 issue 详情打进日志：CI 环境与本地差异排查全靠它
+    // 失败时把现场完整打进日志：CI 与本地的差异只能靠日志定位
     const originalCreate = service.create.bind(service)
     service.create = (input) =>
       originalCreate(input).then((result) => {
-        if (result.issues.length > 0) console.error('[git-worktree] create issues:', JSON.stringify(result.issues))
+        if (result.issues.length === 0) return result
+        console.error('[git-worktree] create issues:', JSON.stringify(result.issues))
+        console.error('[git-worktree] input:', JSON.stringify(input))
+        try {
+          console.error('[git-worktree] target realpath:', fs.realpathSync(input.targetPath))
+        } catch (error) {
+          console.error('[git-worktree] target realpath failed:', String(error))
+        }
+        const list = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: input.sourceDir, encoding: 'utf-8' })
+        console.error('[git-worktree] list status:', list.status)
+        console.error('[git-worktree] list stdout:', JSON.stringify(list.stdout))
+        console.error('[git-worktree] list stderr:', JSON.stringify(list.stderr))
         return result
       })
   })
