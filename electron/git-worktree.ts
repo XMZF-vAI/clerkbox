@@ -183,7 +183,9 @@ async function resolveRepoRoot(dir: string): Promise<string | null> {
 /** 路径存在就解析成真实路径（消掉 8.3 短路径与符号链接差异），不存在就原样返回 */
 function resolveRealPath(target: string): string {
   try {
-    return fs.realpathSync(target)
+    // 必须用 native：JS 版 realpathSync 在 Windows 上原样保留 8.3 短名（RUNNER~1），
+    // 而 git 登记的是长路径，两者永远对不上
+    return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(target) : fs.realpathSync(target)
   } catch {
     return target
   }
