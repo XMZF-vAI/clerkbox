@@ -338,6 +338,13 @@ describeGit('真实仓库：创建 / 校验 / 清理 / 移除', () => {
     git(repo, ['commit', '-m', 'init'])
     storage = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'clerkbox-wt-store-'))), 'git-worktrees.json')
     service = createGitWorktreeService(storage)
+    // 失败时把 issue 详情打进日志：CI 环境与本地差异排查全靠它
+    const originalCreate = service.create.bind(service)
+    service.create = (input) =>
+      originalCreate(input).then((result) => {
+        if (result.issues.length > 0) console.error('[git-worktree] create issues:', JSON.stringify(result.issues))
+        return result
+      })
   })
 
   afterEach(() => {

@@ -50,6 +50,9 @@ jobs:
         env:
           # mac runner 无签名证书，禁止 electron-builder 自动发现签名身份（保持不签名构建）
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # 正式包内嵌腾讯语音凭据：缺失时 build:voice-credentials --required 会直接失败
+          CLERKBOX_TENCENT_SECRET_ID: ${{ secrets.CLERKBOX_TENCENT_SECRET_ID }}
+          CLERKBOX_TENCENT_SECRET_KEY: ${{ secrets.CLERKBOX_TENCENT_SECRET_KEY }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
