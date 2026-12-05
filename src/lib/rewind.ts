@@ -14,6 +14,9 @@
  */
 import i18n from '../i18n'
 import type { FileCheckpoint, FileMutationGap, Message, RewindOutcome, RewindPlan, RewindPlanFile, RewindScope } from '../types/agent'
+import { contentFingerprint, historyVersion } from './history-version'
+
+export { contentFingerprint }
 
 /** 超过这个体积的文件不拍快照：整份正文进磁盘的收益抵不上回滚时的读写放大 */
 export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
@@ -23,31 +26,13 @@ export const MAX_REWIND_FILE_BYTES = 8 * 1024 * 1024
 
 /**
  * 内容指纹（cyrb128 十六进制 + 长度前缀）。
- *
- * 为什么不用 sha256：本模块同时要跑在 Electron 渲染层、主进程和 node 测试里，
- * 而 WebUI 走局域网 http:// 时不是安全上下文，crypto.subtle 直接不存在。
- * 这里的用途只是「自快照以来文件变过没有」的变更检测，不是安全校验，
- * 一个非密码学 128 位哈希加长度足矣，还能让整条计划保持同步纯函数。
+ * 实现已抽到 history-version.ts —— 主进程的存储层做分叉并发校验也要用它，
+ * 而本模块顶部引了 i18n，不能把整条依赖链带进主进程；此处只做转出。
  */
-export function contentFingerprint(text: string): string {
-  let h1 = 0x9e3779b9, h2 = 0x243f6a88, h3 = 0xb7e15162, h4 = 0x8fc2bc2
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    h1 = Math.imul(h1 ^ c, 0x85ebca6b) >>> 0
-    h2 = Math.imul(h2 ^ (c ^ (i + 1)), 0xc2b2ae35) >>> 0
-    h3 = (h3 + Math.imul(c + i, 0x9e3779b1)) >>> 0
-    h4 = (h4 ^ Math.imul(c + 0x5bf03635, 0x27d4eb2f)) >>> 0
-  }
-  h1 = (h1 ^ (h1 >>> 15)) >>> 0
-  h2 = (h2 ^ (h2 >>> 13)) >>> 0
-  h3 = (h3 ^ (h3 >>> 16)) >>> 0
-  h4 = (h4 ^ (h4 >>> 11)) >>> 0
-  return `${text.length}:${h1.toString(16)}${h2.toString(16)}${h3.toString(16)}${h4.toString(16)}`
-}
 
 /** 与 scope 无关的历史版本：预览与执行之间新增/改写任意一条消息都需要重新确认。 */
 export function rewindHistoryVersion(messages: Message[]): string {
-  return contentFingerprint(JSON.stringify(messages))
+  return historyVersion(messages)
 }
 
 /** 快照里读不到当前文件内容时的哨兵值：让「文件已被外部删除」也变成一次可识别的指纹不符 */

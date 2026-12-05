@@ -110,12 +110,19 @@ const localKey = (sessionId: string, requestId: string) => `${sessionId}:${reque
  * 否则卡片渲染时读不到请求。
  */
 export function requestLocalPermission(
-  request: Omit<LocalPermission, 'requestedAt'>
+  request: Omit<LocalPermission, 'requestedAt'>,
+  signal?: AbortSignal,
 ): Promise<PermissionApproval> {
+  if (signal?.aborted) return Promise.resolve({ approved: false, scope: 'once' })
   const key = localKey(request.sessionId, request.requestId)
-  usePermissionStore.getState().localOpen({ ...request, requestedAt: Date.now() })
   return new Promise<PermissionApproval>((resolve) => {
-    localResolvers.set(key, resolve)
+    const onAbort = () => resolveLocalPermission(request.sessionId, request.requestId, 'deny')
+    localResolvers.set(key, (approval) => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(approval)
+    })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    usePermissionStore.getState().localOpen({ ...request, requestedAt: Date.now() })
   })
 }
 

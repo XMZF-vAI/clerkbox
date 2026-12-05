@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { renderToStaticMarkup } from 'react-dom/server'
 import type { StateCreator } from 'zustand'
 import type { Message } from '../src/types/agent'
 
@@ -15,7 +16,12 @@ vi.mock('react', async (importOriginal) => ({
 }))
 vi.mock('react-i18next', async (importOriginal) => ({
   ...await importOriginal<typeof import('react-i18next')>(),
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, values?: { name?: string; defaultValue?: string }) => {
+      if (key === 'tools.computer_wait') return '等待'
+      return values?.name ? `${key} ${values.name}` : values?.defaultValue ?? key
+    },
+  }),
 }))
 vi.mock('zustand/react/shallow', () => ({ useShallow: <T>(selector: T) => selector }))
 vi.mock('zustand', async (importOriginal) => {
@@ -84,6 +90,19 @@ describe('真实会话状态优先', () => {
 })
 
 describe('活动消息推断', () => {
+  it('显示翻译后的当前工具名', () => {
+    const element = AgentStatusIndicator({
+      messages: [message({
+        _isStreaming: false,
+        toolCalls: [{ id: 'wait', name: 'computer_wait', arguments: {} }],
+      })],
+      sessionId: 'a',
+      activity: active,
+    })
+    const rendered = renderToStaticMarkup(element)
+    expect(rendered).toContain('chat.agentExecuting 等待')
+    expect(rendered).not.toContain('computer_wait')
+  })
   it('只用活动消息的时间，历史轮次的重试和流式标志不能污染新任务', () => {
     expect(resolveAgentPhase([message({ content: 'reply' })], active)).toEqual({ key: 'chat.agentResponding', startedAt: 1_000 })
     expect(resolveAgentPhase([message({ _retrying: { attempt: 2 } })], active)).toMatchObject({ key: 'chat.retrying', values: { attempt: 2 } })

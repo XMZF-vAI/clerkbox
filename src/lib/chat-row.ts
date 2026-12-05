@@ -7,6 +7,7 @@
  */
 import type { FileCheckpoint, FileMutationGap, Message, MessageAttachment, ToolCall, ToolResult } from '../types/agent'
 import type { MessageRow } from '../types/ipc'
+import type { ShareSourceMessage } from './share-projection'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -264,4 +265,52 @@ export function messageUpdateArgs(message: Message): [
     message.thinkingContent || null,
     message.finishReason || null,
   ]
+}
+
+/**
+ * 消息 → 可分享的源投影（白名单）。
+ *
+ * 分享的「选集」必须从正式消息结构按白名单重建，而不是把整条 Message 序列化出去：
+ * 快照索引、回滚缺口、任务档、技能快照、思考过程、子代理 ID 与全部瞬态标记都是
+ * 本机内部状态，一旦跟着分享走，收件人就拿到了发布者机器的内部权限面。
+ * 附件只带「读取字节所需的来源」，最终快照里不会有 path / dataUrl。
+ */
+export function toShareableMessages(messages: readonly Message[]): ShareSourceMessage[] {
+  return messages.map((message) => ({
+    id: message.id,
+    role: message.role,
+    content: message.content ?? '',
+    timestamp: message.timestamp,
+    // 隐藏上下文：system 提示、压缩后的文件恢复卡、子代理占位卡、流式/压缩过程占位
+    hidden:
+      message.role === 'system'
+      || message.isCompactAttachment === true
+      || message.isSubAgentCard === true
+      || message._isStreaming === true
+      || message._isCompacting === true,
+    ...(message.attachments
+      ? {
+          attachments: message.attachments.map((attachment) => ({
+            id: attachment.id,
+            name: attachment.name,
+            ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+            ...(typeof attachment.size === 'number' ? { size: attachment.size } : {}),
+            ...(attachment.path ? { path: attachment.path } : {}),
+            ...(attachment.dataUrl ? { dataUrl: attachment.dataUrl } : {}),
+          })),
+        }
+      : {}),
+    ...(message.toolCalls
+      ? { toolCalls: message.toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments })) }
+      : {}),
+    ...(message.toolResults
+      ? {
+          toolResults: message.toolResults.map((result) => ({
+            toolCallId: result.toolCallId,
+            content: result.content,
+            ...(typeof result.isError === 'boolean' ? { isError: result.isError } : {}),
+          })),
+        }
+      : {}),
+  }))
 }

@@ -4,7 +4,15 @@ import { sharedStorage } from '../lib/shared-storage'
 import { ipc } from '../lib/ipc-client'
 import { isCloudRemoteMode } from '../remote/browser'
 import { flushSharedStorage } from '../lib/shared-storage'
-import { TRIGGER_TOLERANCE_MS, previousTriggerAt, summarizeAssistantReply } from '../lib/scheduled-task'
+import { TRIGGER_TOLERANCE_MS, isOnceSchedule, summarizeAssistantReply } from '../lib/scheduled-task'
+import {
+  claimScheduledRun,
+  decideDueTask,
+  invalidateTaskClaims,
+  pruneClaims,
+  scheduleFingerprint,
+  type TaskClaimTable,
+} from '../lib/scheduled-task-claim'
 import { DECISION_RETENTION_MS, onProposalsChanged, readPendingProposals } from '../lib/scheduled-task-proposal'
 import { useChatStore } from './chat-store'
 import type {
@@ -40,6 +48,8 @@ let scheduledStateHydrated = false
 const TICK_INTERVAL_MS = 20_000
 /** 队首卡死判定的宽限期：刚启动的执行（会话已建、尚未流式）不参与判定 */
 const STUCK_RUN_GRACE_MS = 30_000
+/** 调度器实例 id：认领表靠它区分「这一拍是谁抢到的」 */
+const SCHEDULER_OWNER = `scheduler-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
 /** 队首等待执行的任务（内存态；应用重启后进行中的记录统一收敛为「已中断」） */
 export interface QueuedTaskRun {
@@ -104,6 +114,8 @@ interface ScheduledTasksState {
   proposals: ScheduledTaskProposal[]
   /** 已裁决提案的留痕：用于把已处理过的提案从待确认列表里滤掉 */
   proposalDecisions: Record<string, ProposalDecisionRecord>
+  /** 到点触发的认领表（任务 id + 计划触发时刻 → 认领方）：桌面端与 WebUI 同时在线时只跑一次 */
+  claims: TaskClaimTable
   setKeepAwake: (value: boolean) => void
   addTask: (draft: ScheduledTaskDraft) => string
   updateTask: (id: string, draft: ScheduledTaskDraft) => void
@@ -121,8 +133,10 @@ interface ScheduledTasksState {
   /**
    * 触发一次执行：建会话 + 写记录 + 入队。
    * 同一任务已有排队/进行中的执行时返回 null（串行，避免重叠抢占模型与目录）。
+   * trigger='schedule' 必须带 scheduledAt（计划触发时刻）：只有它才认领并抬高水位线，
+   * 手动运行两者都不做（否则一次性任务点一次「立即运行」就把那次触发吃掉了）。
    */
-  enqueueRun: (taskId: string, trigger: TaskRunTrigger) => string | null
+  enqueueRun: (taskId: string, trigger: TaskRunTrigger, scheduledAt?: number) => string | null
   /** 执行宿主上报最终状态（成功/失败/中断 + 摘要） */
   finishRun: (runId: string, status: TaskRunStatus, error?: string, note?: TaskRunNote, summary?: string) => void
   clearRuns: () => void
@@ -152,6 +166,7 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
       queue: [],
       proposals: [],
       proposalDecisions: {},
+      claims: {},
 
       setKeepAwake: (value) => {
         set({ keepAwake: value })
@@ -181,6 +196,8 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
               ? { ...task, ...normalizeDraft(draft), updatedAt: now, lastRunAt: now }
               : task,
           ),
+          // 改过计划 → 旧认领全部作废：按旧计划抢到的那次触发不能再被当成「已跑过」
+          claims: invalidateTaskClaims(state.claims, id),
         }))
       },
 
@@ -188,6 +205,7 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
         set((state) => ({
           tasks: state.tasks.filter((task) => task.id !== id),
           queue: state.queue.filter((item) => item.taskId !== id),
+          claims: invalidateTaskClaims(state.claims, id),
         }))
       },
 
@@ -198,6 +216,8 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
             // 重新启用时重置水位线：避免启用瞬间补触发上一次到点
             task.id === id ? { ...task, enabled, updatedAt: now, lastRunAt: now } : task,
           ),
+          // 停用/再启用 → 待触发的认领作废，重新启用后该时刻要能重新排上
+          claims: invalidateTaskClaims(state.claims, id),
         }))
       },
 
@@ -288,8 +308,33 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
         }))
       },
 
-      enqueueRun: (taskId, trigger) => {
+      enqueueRun: (taskId, trigger, scheduledAt) => {
+        const state = get()
+        const task = state.tasks.find((item) => item.id === taskId)
+        if (!task) return null
+        if (!task.prompt.trim()) return null
+        if (trigger === 'schedule' && scheduledAt === undefined) return null
+        // 同一任务串行：已有排队/执行中则跳过本次触发（此时不认领，下一拍还能重试）
+        if (state.queue.some((item) => item.taskId === taskId)) return null
+
+        const startedAt = Date.now()
+        // 计划触发按「任务 ID + 计划触发时刻」幂等认领：两端算出同一个应触发时刻，只有一个抢得到
+        let claims = state.claims
+        if (trigger === 'schedule') {
+          const claimed = claimScheduledRun(claims, {
+            taskId,
+            scheduledAt: scheduledAt as number,
+            owner: SCHEDULER_OWNER,
+            fingerprint: scheduleFingerprint(task.schedule),
+            now: startedAt,
+          })
+          if (!claimed.ok) return null
+          claims = claimed.claims
+        }
+
         if (isCloudRemoteMode()) {
+          // 认领要先落盘再派发：否则宿主端同一拍会看到「没人认领」再跑一次
+          if (trigger === 'schedule') set({ claims })
           void flushSharedStorage().then(() => ipc.remoteWorkbenchCommand('scheduled.run', taskId)).then(result => {
             if (result.error) throw new Error(result.error)
           }).catch(error => {
@@ -298,14 +343,7 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
           })
           return null
         }
-        const state = get()
-        const task = state.tasks.find((item) => item.id === taskId)
-        if (!task) return null
-        if (!task.prompt.trim()) return null
-        // 同一任务串行：已有排队/执行中则跳过本次触发
-        if (state.queue.some((item) => item.taskId === taskId)) return null
 
-        const startedAt = Date.now()
         // 后台会话：不抢占用户当前视图，消息落库后可在侧边栏点进去复盘
         const sessionId = useChatStore.getState().createSession({
           activate: false,
@@ -333,19 +371,35 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
         set((prev) => ({
           runs: [run, ...prev.runs].slice(0, MAX_RUN_RECORDS),
           queue: [...prev.queue, queued],
-          tasks: prev.tasks.map((item) => (item.id === taskId ? { ...item, lastRunAt: startedAt } : item)),
+          claims,
+          // 手动运行不消费计划触发：水位线不动，一次性任务到点照跑
+          tasks:
+            trigger === 'schedule'
+              ? prev.tasks.map((item) => (item.id === taskId ? { ...item, lastRunAt: scheduledAt as number } : item))
+              : prev.tasks,
         }))
         return run.id
       },
 
       finishRun: (runId, status, error, note, summary) => {
-        set((state) => ({
-          runs: state.runs.map((run) =>
-            run.id === runId ? { ...run, status, finishedAt: Date.now(), error, note, summary } : run,
-          ),
-          // 队首完成 → 队列前移，下一个任务由 TaskRunHost 接管
-          queue: state.queue.filter((item) => item.runId !== runId),
-        }))
+        set((state) => {
+          const run = state.runs.find((item) => item.id === runId)
+          const task = run ? state.tasks.find((item) => item.id === run.taskId) : undefined
+          // 一次性任务跑成功即自动停用；失败/中断保持启用，用户可「立即运行」重试
+          const autoDisable = status === 'success' && !!task && isOnceSchedule(task.schedule)
+          return {
+            runs: state.runs.map((item) =>
+              item.id === runId ? { ...item, status, finishedAt: Date.now(), error, note, summary } : item,
+            ),
+            // 队首完成 → 队列前移，下一个任务由 TaskRunHost 接管
+            queue: state.queue.filter((item) => item.runId !== runId),
+            tasks: autoDisable
+              ? state.tasks.map((item) =>
+                  item.id === (task as { id: string }).id ? { ...item, enabled: false, updatedAt: Date.now() } : item,
+                )
+              : state.tasks,
+          }
+        })
       },
 
       clearRuns: () => set({ runs: [] }),
@@ -360,6 +414,7 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
         runs: state.runs,
         keepAwake: state.keepAwake,
         proposalDecisions: state.proposalDecisions,
+        claims: state.claims,
       }),
       merge: (persisted, current) => {
         const stored = (persisted ?? {}) as Partial<ScheduledTasksState>
@@ -388,6 +443,7 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
             (stored.proposalDecisions ?? {}) as Record<string, ProposalDecisionRecord>,
             Date.now(),
           ),
+          claims: pruneClaims((stored.claims ?? {}) as TaskClaimTable, Date.now()),
         }
       },
     },
@@ -398,21 +454,21 @@ export const useScheduledTasksStore = create<ScheduledTasksState>()(
 const PROPOSAL_REFRESH_EVERY_TICKS = 3
 let scheduleTickCount = 0
 
-/** 心跳：到点检查 + 入队。落后超过容差窗口只抬高水位线（不补跑历史任务） */
+/** 心跳：到点检查 + 认领 + 入队。落后超过容差窗口只抬高水位线（不补跑历史任务） */
 function runScheduleTick(): void {
   const store = useScheduledTasksStore.getState()
   const now = Date.now()
+  const claims = pruneClaims(store.claims, now)
+  if (claims !== store.claims) useScheduledTasksStore.setState({ claims })
+  const due: Array<{ taskId: string; scheduledAt: number }> = []
   for (const task of store.tasks) {
-    if (!task.enabled || !task.prompt.trim()) continue
-    const due = previousTriggerAt(task.schedule, now)
-    if (due === null) continue
-    if ((task.lastRunAt ?? 0) >= due) continue
-    if (now - due > TRIGGER_TOLERANCE_MS) {
-      store.markTriggered(task.id, due)
-      continue
-    }
-    store.enqueueRun(task.id, 'schedule')
+    const decision = decideDueTask({ task, now, claims, toleranceMs: TRIGGER_TOLERANCE_MS })
+    const scheduledAt = decision.scheduledAt
+    if (scheduledAt === undefined) continue
+    if (decision.action === 'watermark') store.markTriggered(task.id, scheduledAt)
+    else if (decision.action === 'run') due.push({ taskId: task.id, scheduledAt })
   }
+  for (const item of due) store.enqueueRun(item.taskId, 'schedule', item.scheduledAt)
   reconcileStuckHeadRun()
   // 提案由另一个进程（宿主模式的工具）或另一个窗口写入，跨进程没有推送可用，靠这里定期重读
   scheduleTickCount += 1

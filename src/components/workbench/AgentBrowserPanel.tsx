@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
 import { useWorkbench } from '../../stores/workbench-store'
 import { useSettingsStore } from '../../stores/settings-store'
+import BrowserViewportToolbar from './BrowserViewportToolbar'
 
 /** webview 元素上我们实际用到的最小能力面（与 BrowserPanel 保持同一份形状） */
 interface WebviewEl extends HTMLElement {
@@ -15,6 +16,8 @@ interface WebviewEl extends HTMLElement {
   getURL(): string
   canGoBack(): boolean
   canGoForward(): boolean
+  /** 导出（PNG / PDF）要把 guest id 报给主进程，主进程据此确认 guest 归属 */
+  getWebContentsId?(): number
 }
 
 const FAKE_UA =
@@ -205,6 +208,11 @@ export default function AgentBrowserPanel({ vibe }: { vibe?: boolean }) {
         <button type="button" className={iconBtn} disabled={!currentUrl} onClick={() => currentUrl && void ipc.openExternal(currentUrl)} aria-label={t('workbench.agentBrowserOpenExternal')} title={t('workbench.agentBrowserOpenExternal')}>
           <ExternalLink size={14} />
         </button>
+      </div>
+
+      {/* 只给导出，不给设备预览：这一页的视口归 AI，改了会让它手上的坐标整片失效 */}
+      <div className={`flex items-center gap-1 border-b px-2 pb-1.5 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
+        <BrowserViewportToolbar tabId={null} webviewRef={webviewRef} vibe={vibe} allowViewport={false} />
       </div>
 
       <div className="relative min-h-0 flex-1">

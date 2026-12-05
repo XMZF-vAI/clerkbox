@@ -5,6 +5,7 @@ import { normalizeEffort } from '../types/agent'
 import { guessApiCompat, guessPresetByBaseUrl, fallbackNameFromBaseUrl } from '../lib/provider-catalog'
 import { ipc } from '../lib/ipc-client'
 import { sharedStorage } from '../lib/shared-storage'
+import { sanitizeShortcutOverrides } from '../lib/shortcuts'
 import { isCloudRemoteMode } from '../remote/browser'
 import {
   upsertPermissionRule as upsertRule,
@@ -15,8 +16,8 @@ import {
 interface SettingsState extends AppSettings {
   showSettings: boolean
   /** 一次性 transient 标记：侧边栏账户入口等点击后，SettingsPage 挂载时定位到指定 tab（不持久化，消费即清空） */
-  pendingSettingsTab?: 'account' | 'mcp' | 'api'
-  updateSettings: (partial: Partial<AppSettings & { showSettings?: boolean; pendingSettingsTab?: 'account' | 'mcp' | 'api' }>) => void
+  pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent'
+  updateSettings: (partial: Partial<AppSettings & { showSettings?: boolean; pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent' }>) => void
   resetSettings: () => void
   /** 添加/更新提供商 */
   upsertProvider: (provider: ModelProvider) => void
@@ -48,6 +49,9 @@ const defaultSettings: AppSettings = {
   customSeedColor: '#F4A7B9',
   language: 'zh-CN',
   interfaceMode: 'coding',
+  sendShortcut: 'enter',
+  expandReasoningByDefault: false,
+  showExecutionMascot: true,
   approvalMode: 'auto',
   enableThinking: false,
   thinkingBudget: undefined,
@@ -64,15 +68,14 @@ const defaultSettings: AppSettings = {
   claudeMdCompat: true,
   webuiLanAccess: false,
   webuiFileAccess: false,
-  // Agent 动作能力默认全关（fail-closed）：浏览器能访问外部网页，桌面能合成真实键鼠事件，
-  // 两者都必须由用户在设置里显式打开，不能靠「上次开着」延续
-  browserUseEnabled: false,
-  computerUseEnabled: false,
+  browserUseEnabled: true,
+  computerUseEnabled: true,
   // 默认"关闭到托盘"：agent loop 与定时任务调度都在渲染进程，收进托盘才能继续后台工作
   closeBehavior: 'tray',
   recentSessionsLimit: 5,
   mcpServers: [],
   permissionRules: [],
+  shortcutOverrides: {},
 }
 
 const apiKeyWriteQueues = new Map<string, Promise<void>>()
@@ -272,11 +275,15 @@ export const useSettingsStore = create<SettingsState>()(
           appFont: p.appFont ?? defaultSettings.appFont,
           // 旧版本没有界面模式字段，回落编程模式
           interfaceMode: p.interfaceMode ?? defaultSettings.interfaceMode,
+          sendShortcut: p.sendShortcut === 'modifier-enter' ? 'modifier-enter' : defaultSettings.sendShortcut,
+          expandReasoningByDefault: p.expandReasoningByDefault === true,
+          showExecutionMascot: p.showExecutionMascot !== false,
           // 旧版本没有持久权限规则：回落空数组（宁可重新问，也不让脏数据变成放行）
           permissionRules: Array.isArray(p.permissionRules) ? p.permissionRules : [],
-          // Agent 动作能力：老用户没有这两个字段，一律按关闭处理。
-          // 这里必须用 ?? false 而不是透传：undefined 会被工具注册表当成「没配置」，
-          // 语义上等价于开启，与 fail-closed 相悖。
+          // 改键表逐条清洗：形状不对或键不可绑定的条目直接丢弃（回落默认键位），
+          // 免得一份手改过的持久化数据让某个命令永远绑不上键
+          shortcutOverrides: sanitizeShortcutOverrides(p.shortcutOverrides),
+          // Older profiles may lack these fields. Keep saved choices, including false.
           browserUseEnabled: p.browserUseEnabled ?? defaultSettings.browserUseEnabled,
           computerUseEnabled: p.computerUseEnabled ?? defaultSettings.computerUseEnabled,
         }

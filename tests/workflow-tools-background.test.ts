@@ -53,7 +53,7 @@ describe('create_workflow 后台语义', () => {
     expect(run?.status).toBe('running')
     expect((reply as string).includes('__WORKFLOW_RUN__:')).toBe(true)
     // launch 快照已落 journal
-    expect(bridge.journal).toHaveLength(1)
+    expect(bridge.journal[0]).toMatchObject({ status: 'running' })
     // 等脚本跑完：settle 注回
     await vi.waitFor(() => expect(bridge.notifications).toHaveLength(1))
     expect(bridge.notifications[0]).toContain('<workflow-notification')
@@ -62,8 +62,8 @@ describe('create_workflow 后台语义', () => {
     expect(bridge.tails[0]!.toolCallId).toBe('call-1')
     const settledTail = parseWorkflowRunTail(bridge.tails[0]!.content).run
     expect(settledTail?.status).toBe('completed')
-    // journal 两次（launch + settle），唤醒恰好一次
-    expect(bridge.journal).toHaveLength(2)
+    // 每次结算落一份独立快照，唤醒恰好一次
+    expect(bridge.journal.at(-1)).toMatchObject({ status: 'completed' })
     expect(bridge.wakes).toBe(1)
     // run 终态可查
     expect(getWorkflowRun(run!.runId)?.status).toBe('completed')

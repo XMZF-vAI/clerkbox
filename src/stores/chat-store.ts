@@ -1,11 +1,26 @@
 import { create } from 'zustand'
 import { ipc } from '../lib/ipc-client'
+import { emitSessionHook } from '../lib/session-hook-emit'
 import type { HarnessMode, Message, MessageAttachment, MessageSkillSnapshot, Session, TaskMode, ToolCall, ToolResult } from '../types/agent'
 import { normalizeHarnessMode } from '../lib/harness-modes'
 import { deriveSessionTitle, mapMessageRows, messageRewindPatch, messageToRow, messageUpdateArgs, NEW_SESSION_TITLE } from '../lib/chat-row'
 import { dropSessionSnapshots } from '../lib/checkpoint-recorder'
+import { forkErrorFromMessage, forkHistoryVersion, type ForkError } from '../lib/session-fork'
+import { pickReplacementSessionId } from '../lib/session-archive'
+import {
+  decodeSessionSideFields,
+  deriveSideSessionTitle,
+  encodeSessionSideFields,
+  isSideSessionRow,
+  type SelectionQuote,
+  type SessionAnnotation,
+  type SessionSideRowFields,
+} from '../lib/selection-quote'
 import type { MessageRow, SessionRow } from '../types/ipc'
 import { useInteractiveStore } from './interactive-store'
+import { abortSessionSubagents } from '../agent-core/session-context'
+import { abortWorkflowRunsForSession } from '../lib/workflow-runtime'
+import { cancelLocalPermissions } from './permission-store'
 import { getRemoteBootstrap, getRemoteConnection, getRemoteStorageScope, isCloudRemoteMode } from '../remote/browser'
 
 export type SessionStatus = 'working' | 'error' | 'confirm-danger'
@@ -42,15 +57,7 @@ export async function prepareCloudSession(sessionId: string): Promise<void> {
   if (existing) return existing
   const session = useChatStore.getState().sessions.find((item) => item.id === sessionId)
   if (!session) throw new Error('remoteAccess.cloudSessionUnavailable')
-  const pending = ipc.dbCreateSession({
-    id: session.id,
-    title: session.title,
-    created_at: session.createdAt,
-    updated_at: session.updatedAt,
-    working_dir: session.workingDir ?? null,
-    default_work_dir: session.defaultWorkDir ?? null,
-    harness_mode: session.harnessMode ?? 'default',
-  }).then(() => { preparedCloudSessions.add(sessionId) })
+  const pending = ipc.dbCreateSession(sessionRow(session, session.updatedAt)).then(() => { preparedCloudSessions.add(sessionId) })
   preparingCloudSessions.set(sessionId, pending)
   try { await pending } finally { preparingCloudSessions.delete(sessionId) }
 }
@@ -135,7 +142,8 @@ let lastSyncedRevision = -1
  * 任何时点都可安全删除；内存中非 active 的空会话同样是垃圾。
  */
 const isEmptySession = (s: Session): boolean =>
-  s.messages.length === 0 && s.title === NEW_SESSION_TITLE
+  // 侧聊哪怕还没发过消息也要留着：摘录就在它的会话行里，删掉等于把追问入口连根拔起
+  s.kind !== 'side' && s.messages.length === 0 && s.title === NEW_SESSION_TITLE
 
 /** 写入指定会话的 AbortController；若传入 null 则清除 */
 export function setSessionAbortController(sessionId: string, controller: AbortController | null): void {
@@ -186,6 +194,10 @@ interface ChatState {
   recentsFolders: string[]
   initialized: boolean
   createSession: (opts?: { activate?: boolean; title?: string; workingDir?: string }) => string
+  /** 开一条划词侧聊（不抢占当前视图）；摘录随会话行立即落库 */
+  createSideSession: (parentSessionId: string, quote: SelectionQuote) => string
+  /** 把一条批注显式提交回主对话（只有用户点「提交批注」才会走到这里） */
+  addAnnotation: (sessionId: string, annotation: SessionAnnotation) => void
   setActiveSession: (id: string) => void
   addMessage: (sessionId: string, message: Message) => void
   updateMessage: (sessionId: string, messageId: string, updates: Partial<Message>) => void
@@ -197,6 +209,15 @@ interface ChatState {
   setStreaming: (streaming: boolean, sessionId?: string) => void
   setSessionStatus: (sessionId: string, status: SessionStatus | null) => void
   deleteSession: (id: string) => void
+  /**
+   * 会话分叉：从锚点消息复制有序前缀到新会话并直接打开它；源会话保持原样。
+   * 失败时返回原因码（不抛），界面按原因出文案。
+   */
+  forkSession: (sessionId: string, anchorMessageId: string) => Promise<{ ok: true; sessionId: string } | { ok: false; error: ForkError }>
+  /** 归档会话（运行中拒绝）；成功时若归档的是当前会话，自动顶上另一个活动会话 */
+  archiveSession: (sessionId: string) => Promise<{ ok: true } | { ok: false; error: 'session-busy' | 'not-found' | 'persist-failed' }>
+  /** 恢复归档会话并直接打开 */
+  restoreSession: (sessionId: string) => Promise<{ ok: true } | { ok: false; error: 'not-found' | 'persist-failed' }>
   compactSession: (sessionId: string, newMessages: Message[], deleteBeforeId: string) => void
   enqueueQueuedMessage: (sessionId: string, item: QueuedMessageItem) => void
   removeQueuedMessage: (sessionId: string, id: string) => void
@@ -276,6 +297,29 @@ function restoreWorkDirs(row: SessionRow): { workingDir?: string; defaultWorkDir
     defaultWorkDir = `${base}${sep}${formatTimestamp(row.created_at)}`
   }
   return { workingDir, defaultWorkDir }
+}
+
+/** 会话行上本特性新增的字段（SessionRow 的超集；dbCreateSession 是整行 JSON 合并，无需迁移） */
+type PersistedSessionRow = SessionRow & SessionSideRowFields
+
+/** 内存会话 → 落库行。所有 dbCreateSession 调用点共用同一份编码，摘录 / 批注不会漏带 */
+function sessionRow(session: Session, updatedAt: number): PersistedSessionRow {
+  return {
+    id: session.id,
+    title: session.title,
+    created_at: session.createdAt,
+    updated_at: updatedAt,
+    working_dir: session.workingDir ?? null,
+    default_work_dir: session.defaultWorkDir ?? null,
+    harness_mode: session.harnessMode ?? 'default',
+    ...(typeof session.archivedAt === 'number' ? { archived_at: session.archivedAt } : {}),
+    ...encodeSessionSideFields(session),
+  }
+}
+
+/** 落库行 → 会话上本特性新增的字段（老行没有这些键，一律缺省） */
+function sideFieldsOf(row: SessionRow): ReturnType<typeof decodeSessionSideFields> {
+  return decodeSessionSideFields(row as unknown as Record<string, unknown>)
 }
 
 const createEmptySession = (): Session => {
@@ -390,8 +434,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           cloudMessageBatch = await Promise.all(rows.slice(index, index + batchSize).map((session) => ipc.dbGetMessages(session.id)))
         }
         const msgRows = cloudRemote ? cloudMessageBatch[index % batchSize] : await ipc.dbGetMessages(row.id)
-        // 空会话不再落库，DB 里的空壳全是遗留垃圾，启动时直接清掉
-        if (msgRows.length === 0 && row.title === NEW_SESSION_TITLE) {
+        // 空会话不再落库，DB 里的空壳全是遗留垃圾，启动时直接清掉。
+        // 归档会话例外：它是用户显式留下的记录，哪怕此刻没有消息也不能被当垃圾清掉。
+        if (msgRows.length === 0 && row.title === NEW_SESSION_TITLE && typeof row.archived_at !== 'number' && !isSideSessionRow(row as unknown as Record<string, unknown>)) {
           if (!isCloudRemoteMode()) logPersistenceFailure('delete empty session', ipc.dbDeleteSession(row.id))
           continue
         }
@@ -402,6 +447,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           createdAt: row.created_at,
           updatedAt: row.updated_at,
           harnessMode: normalizeHarnessMode(row.harness_mode),
+          ...(typeof row.archived_at === 'number' ? { archivedAt: row.archived_at } : {}),
+          ...sideFieldsOf(row),
           ...restoreWorkDirs(row),
         })
         if (isCloudRemoteMode()) preparedCloudSessions.add(row.id)
@@ -457,8 +504,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           continue
         }
         // title 仍为'新会话'的 DB 会话：空会话不再落库，这些是遗留垃圾，
-        // 拉消息确认后直接删除（有消息的'新会话'正常保留）
-        if (row.title === NEW_SESSION_TITLE) {
+        // 拉消息确认后直接删除（有消息的'新会话'正常保留）；归档会话不参与清理
+        if (row.title === NEW_SESSION_TITLE && typeof row.archived_at !== 'number' && !isSideSessionRow(row as unknown as Record<string, unknown>)) {
           const msgRows = await ipc.dbGetMessages(row.id)
           if (msgRows.length === 0) {
             const latest = get()
@@ -479,6 +526,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             createdAt: row.created_at,
             updatedAt: row.updated_at,
             harnessMode: normalizeHarnessMode(row.harness_mode),
+            ...(typeof row.archived_at === 'number' ? { archivedAt: row.archived_at } : {}),
+            ...sideFieldsOf(row),
             workingDir: restored.workingDir || local?.workingDir,
             defaultWorkDir: restored.defaultWorkDir || local?.defaultWorkDir,
           })
@@ -498,6 +547,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             createdAt: row.created_at,
             updatedAt: row.updated_at,
             harnessMode: normalizeHarnessMode(row.harness_mode),
+            ...(typeof row.archived_at === 'number' ? { archivedAt: row.archived_at } : {}),
+            ...sideFieldsOf(row),
             workingDir: restored.workingDir || local?.workingDir,
             defaultWorkDir: restored.defaultWorkDir || local?.defaultWorkDir,
           })
@@ -597,7 +648,45 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }),
       }))
     }
+    emitSessionHook('session.start', {
+      sessionId: session.id,
+      workingDir: get().sessions.find((s) => s.id === session.id)?.workingDir ?? '',
+    })
     return session.id
+  },
+
+  createSideSession: (parentSessionId, quote) => {
+    const parent = get().sessions.find((s) => s.id === parentSessionId)
+    const now = Date.now()
+    const session: Session = {
+      id: `side-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      // 标题永远不是「新会话」哨兵值：空会话清理按标题判定，侧聊不能被当成垃圾
+      title: deriveSideSessionTitle(quote.text),
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+      harnessMode: parent?.harnessMode ?? 'default',
+      ...(parent?.workingDir ? { workingDir: parent.workingDir } : {}),
+      ...(parent?.defaultWorkDir ? { defaultWorkDir: parent.defaultWorkDir } : {}),
+      kind: 'side',
+      parentSessionId,
+      selectionQuote: quote,
+    }
+    set((state) => ({ sessions: [session, ...state.sessions] }))
+    // 立刻落库：摘录是这条侧聊的全部意义所在，不能等首条消息才写
+    logPersistenceFailure('create side session row', ipc.dbCreateSession(sessionRow(session, now)), session.id)
+    return session.id
+  },
+
+  addAnnotation: (sessionId, annotation) => {
+    const session = get().sessions.find((s) => s.id === sessionId)
+    if (!session) return
+    const now = Date.now()
+    const annotations = [...(session.annotations ?? []), annotation]
+    set((state) => ({
+      sessions: state.sessions.map((s) => (s.id === sessionId ? { ...s, annotations, updatedAt: now } : s)),
+    }))
+    logPersistenceFailure('save annotation', ipc.dbCreateSession(sessionRow({ ...session, annotations }, now)))
   },
 
   setActiveSession: (id) => {
@@ -634,15 +723,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // defaultWorkDir 也无法恢复，重启后 AI 的默认工作目录会漂移。
     const sessionBefore = get().sessions.find((s) => s.id === sessionId)
     if (sessionBefore && sessionBefore.messages.length === 1) {
-      logPersistenceFailure('create session row', ipc.dbCreateSession({
-        id: sessionId,
-        title: sessionBefore.title,
-        created_at: sessionBefore.createdAt,
-        updated_at: now,
-        working_dir: sessionBefore.workingDir ?? null,
-        default_work_dir: sessionBefore.defaultWorkDir ?? null,
-        harness_mode: sessionBefore.harnessMode ?? 'default',
-      }), sessionId)
+      logPersistenceFailure('create session row', ipc.dbCreateSession(sessionRow(sessionBefore, now)), sessionId)
     }
     logPersistenceFailure('add message', ipc.dbAddMessage(messageToRow(message, sessionId)), sessionId)
     // Auto-update session title from first user message
@@ -727,6 +808,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setStreaming: (streaming, sessionId) => {
     const sid = sessionId || get().activeSessionId
     if (!sid) return
+    // 只在「本来就在流式」时才算一次回合结束：setStreaming(false) 常被防御性重复调用
+    if (!streaming && get().streamingSessionIds.has(sid)) {
+      const finished = get().sessions.find((s) => s.id === sid)
+      if (finished) {
+        const lastAssistant = [...finished.messages].reverse().find((m) => m.role === 'assistant')
+        emitSessionHook('assistant.turn.finished', {
+          sessionId: sid,
+          messageId: lastAssistant?.id,
+          workingDir: finished.workingDir ?? '',
+        })
+      }
+    }
     set((state) => {
       const next = new Set(state.streamingSessionIds)
       if (streaming) {
@@ -768,15 +861,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 刚选中的目录先显示、随后又被同步清掉。首条消息落库时会带上 workingDir。
     const session = get().sessions.find((s) => s.id === sessionId)
     if (session && session.messages.length > 0) {
-      logPersistenceFailure('update session working dir', ipc.dbCreateSession({
-        id: sessionId,
-        title: session.title,
-        created_at: session.createdAt,
-        updated_at: now,
-        working_dir: dir,
-        default_work_dir: session.defaultWorkDir ?? null,
-        harness_mode: session.harnessMode ?? 'default',
-      }))
+      logPersistenceFailure('update session working dir', ipc.dbCreateSession(sessionRow({ ...session, workingDir: dir }, now)))
     }
   },
 
@@ -801,7 +886,102 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await ipc.dbSetRecents(next).catch(() => { /* 持久化失败不阻塞 UI */ })
   },
 
-  deleteSession: (id) =>
+  /**
+   * 会话分叉：宿主按锚点复制有序前缀到新会话（单事务），成功后把新会话拉进内存并直接打开。
+   * 源会话一行不改；运行控制器、排队、审批授权与后台任务都不跟着走。
+   */
+  forkSession: async (sessionId, anchorMessageId) => {
+    const state = get()
+    // 正在生成/压缩/撤回的会话尾部是不完整的：此时分叉等于把半截片段交给模型
+    if (
+      state.streamingSessionIds.has(sessionId) ||
+      state.compactingSessionIds.has(sessionId) ||
+      state.stoppingSessionIds.has(sessionId) ||
+      state.rewindingSessionIds.has(sessionId)
+    ) {
+      return { ok: false, error: 'session-busy' as ForkError }
+    }
+    try {
+      // 先把防抖未落的写入推平：并发校验按持久化行算，内存里多出来的尾巴会让版本对不上
+      await flushSessionMessageWrites(sessionId)
+      const rows = await ipc.dbGetMessages(sessionId)
+      const result = await ipc.dbForkSession({
+        sessionId,
+        anchorMessageId,
+        expectedHistoryVersion: forkHistoryVersion(rows),
+      })
+      await get().syncFromDb()
+      set({ activeSessionId: result.sessionId })
+      return { ok: true, sessionId: result.sessionId }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { ok: false, error: forkErrorFromMessage(message) }
+    }
+  },
+
+  /**
+   * 归档会话：只打归档标记并落库，不走删除流程（消息、标题、工作目录、快照全部保留）。
+   * 运行中的会话拒绝归档 —— 否则任务入口会突然从列表里消失，用户失去停止它的入口。
+   */
+  archiveSession: async (sessionId) => {
+    const state = get()
+    if (
+      state.streamingSessionIds.has(sessionId) ||
+      state.compactingSessionIds.has(sessionId) ||
+      state.stoppingSessionIds.has(sessionId) ||
+      state.rewindingSessionIds.has(sessionId)
+    ) {
+      return { ok: false, error: 'session-busy' as const }
+    }
+    if (!state.sessions.some((session) => session.id === sessionId)) return { ok: false, error: 'not-found' as const }
+    const archivedAt = Date.now()
+    try {
+      await ipc.dbSetSessionArchived(sessionId, archivedAt)
+    } catch {
+      return { ok: false, error: 'persist-failed' as const }
+    }
+    const next = get()
+    const replacement = pickReplacementSessionId(next.sessions, sessionId)
+    set((current) => ({
+      sessions: current.sessions.map((session) =>
+        session.id === sessionId ? { ...session, archivedAt } : session,
+      ),
+      // 归档的若是当前会话：先顶上同项目的活动会话，没有就退回列表首位，都没有则新建
+      ...(current.activeSessionId === sessionId
+        ? { activeSessionId: replacement ?? current.activeSessionId }
+        : {}),
+    }))
+    if (get().activeSessionId === sessionId) get().createSession({ activate: true })
+    return { ok: true as const }
+  },
+
+  /** 恢复归档会话并直接打开；恢复后刷新 updated_at，让它回到活动列表顶部 */
+  restoreSession: async (sessionId) => {
+    if (!get().sessions.some((session) => session.id === sessionId)) return { ok: false, error: 'not-found' as const }
+    try {
+      await ipc.dbSetSessionArchived(sessionId, null)
+    } catch {
+      return { ok: false, error: 'persist-failed' as const }
+    }
+    const now = Date.now()
+    set((current) => ({
+      sessions: current.sessions
+        .map((session) => {
+          if (session.id !== sessionId) return session
+          const { archivedAt: _archived, ...rest } = session
+          return { ...rest, updatedAt: now }
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+      activeSessionId: sessionId,
+    }))
+    return { ok: true as const }
+  },
+
+  deleteSession: (id) => {
+    const endingSession = get().sessions.find((s) => s.id === id)
+    if (endingSession) emitSessionHook('session.end', { sessionId: id, workingDir: endingSession.workingDir ?? '' })
+    // 主会话被删时，它名下那些看不见的侧聊一并回收，否则摘录与对话会永远留在库里
+    const orphanSideIds = get().sessions.filter((s) => s.kind === 'side' && s.parentSessionId === id).map((s) => s.id)
     set((state) => {
       if (state.rewindingSessionIds.has(id)) return state
       cancelPendingMessageWrites(id)
@@ -820,6 +1000,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 宿主模式下同样要请主进程回收该会话的运行态：事件环、消息镜像与含 apiKey 的设置快照，
       // 否则 sessions / contexts / snapshots 只增不减，删掉的会话仍替用户留着这些。
       ipc.agentDropSession(id)
+      abortSessionSubagents(id)
+      abortWorkflowRunsForSession(id)
+      cancelLocalPermissions(id)
       // 该会话若还挂着未回答的 question：resolve 掉（空答案）。否则工具侧
       // await requestQuestion 的 Promise 永不返回，ReAct 循环闭包与
       // interactive-store 的 resolver 条目永久悬挂。
@@ -871,7 +1054,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : null
             : state.activeSessionId,
       }
-    }),
+    })
+    for (const sideId of orphanSideIds) get().deleteSession(sideId)
+  },
 
   compactSession: (sessionId, newMessages, deleteBeforeId) => {
     // 1. Update in-memory state

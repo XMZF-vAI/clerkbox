@@ -27,6 +27,7 @@ import { useGlobalShortcuts } from './hooks/use-global-shortcuts'
 import { VibeResourceBoundary } from './components/vibe/VibeErrorBoundary'
 import VibeSessionDrawer from './components/vibe/VibeSessionDrawer'
 import SharedStateNotice from './components/remote/SharedStateNotice'
+import ShareDialog from './components/share/ShareDialog'
 import { startWorkbenchSync } from './lib/workbench-sync'
 import { loadSharedWorkbenchHydrationStores, startWorkbenchHydrationRecovery, type WorkbenchHydrationState } from './lib/workbench-hydration'
 
@@ -304,6 +305,8 @@ export default function App() {
         {/* 命令面板（Ctrl/Cmd+K）：全局可用，WebUI 模式同样生效 */}
         <CommandPalette />
         <SharedStateNotice />
+        {/* 会话分享：全局单例，入口在对话页与工作台文件面板 */}
+        <ShareDialog />
         <Suspense fallback={null}>{content}</Suspense>
         {/* 定时任务执行宿主：全局唯一实例，队首任务到点即在此运行（onboarding 完成后） */}
         {!cloudRemote && hasCompletedOnboarding && headTaskRun && (

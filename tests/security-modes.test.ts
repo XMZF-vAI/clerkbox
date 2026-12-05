@@ -81,8 +81,9 @@ describe('manual 档的写确认（变更前确认语义）', () => {
   it('manual 档每一次写文件都先问：走统一 askPermission（卡优先、原生框 fallback）', () => {
     expect(loop).toContain("approvalMode === 'manual' && !ruleAllows && workingDir")
     expect(loop).toContain("reason: 'file-write' as const")
-    expect(loop).toContain('askPermission(ports, {')
-    expect(loop).toContain('ports.permission.confirmInChat ? await ports.permission.confirmInChat(request) : null')
+    expect(loop).toContain('const approval = await ask({')
+    expect(loop).toContain('await ports.permission.confirmInChat?.(...args)')
+    expect(loop).toContain('return inChat ?? (await ports.permission.confirm(...args))')
   })
 
   it('auto/full 档不新增写确认（语义不变）', () => {

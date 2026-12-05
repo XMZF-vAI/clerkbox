@@ -50,6 +50,20 @@ describe('WorkflowJournal', () => {
     expect(entries[0]!.payload).toEqual({ id: 'wf-2-b', status: 'completed' })
   })
 
+  it('快速推送同一运行的进度后，落盘保留最新终态与完整产物', async () => {
+    const journal = new WorkflowJournal(dir)
+    const runId = 'wf-many-checkpoints'
+    const progress = Array.from({ length: 50 }, (_, index) => journal.put({
+      ...makeEntry(runId),
+      status: 'running',
+      payload: { step: index, text: 'progress '.repeat(index) },
+    }))
+    const final = { status: 'completed', artifacts: [{ content: 'final '.repeat(3000) }] }
+    await Promise.all([...progress, journal.put(makeEntry(runId, { payload: final }))])
+    expect(await journal.list()).toMatchObject([{ runId, status: 'completed', payload: final }])
+    expect(fs.readdirSync(dir)).toEqual([runId + '.json'])
+  })
+
   it('非法 runId 拒写；目录缺失 list 返回空', async () => {
     const journal = new WorkflowJournal(dir)
     await journal.put(makeEntry('../../etc/passwd'))

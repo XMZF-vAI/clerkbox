@@ -16,6 +16,15 @@ import { ipcMain } from 'electron'
 import { spawn } from 'child_process'
 import * as path from 'path'
 import * as fs from 'fs'
+import type { WorkspaceTarget } from '../src/types/workspace-target'
+import { assertCapability } from '../src/agent-core/workspace-target'
+import { requireWorkspaceBackend } from './workspace-backends'
+import { workspaceTargets } from './workspace-targets'
+
+/** 写类 git 操作在远端目标上同样要过能力闸（不支持就如实报错，不静默改本机仓库）。 */
+function assertGitCapability(target: WorkspaceTarget, capability: 'git.read' | 'git.write'): void {
+  assertCapability(target, capability)
+}
 import type {
   GitBranchIssueCode,
   GitBranchListResult,
@@ -37,7 +46,7 @@ import type {
 
 // ── 执行器 ──
 
-interface RunResult {
+export interface RunResult {
   code: number
   stdout: string
   stderr: string
@@ -46,14 +55,29 @@ interface RunResult {
 /** 单条 git 命令的默认超时；push 慢走 10 分钟（与 ZCode 同档） */
 const GIT_TIMEOUT_MS = 15_000
 const GIT_DIFF_TIMEOUT_MS = 20_000
-const GIT_ADD_TIMEOUT_MS = 30_000
-const GIT_COMMIT_TIMEOUT_MS = 60_000
+export const GIT_ADD_TIMEOUT_MS = 30_000
+export const GIT_COMMIT_TIMEOUT_MS = 60_000
 const GIT_PUSH_TIMEOUT_MS = 600_000
 
 const GIT_OUTPUT_CAP = 512 * 1024
 const GIT_PUSH_OUTPUT_CAP = 8 * 1024 * 1024
 
-function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, maxBuffer = GIT_OUTPUT_CAP): Promise<RunResult> {
+/**
+ * 单条 git 命令的执行入口。target 缺省 = 本机（行为与改动前逐字一致）；
+ * 传入远端目标时整条命令在**目标环境**里跑——失败即显式报错，绝不在本机补跑一次。
+ */
+export function runGit(
+  cwd: string,
+  args: string[],
+  timeoutMs = GIT_TIMEOUT_MS,
+  maxBuffer = GIT_OUTPUT_CAP,
+  target?: WorkspaceTarget,
+): Promise<RunResult> {
+  if (target && target.kind !== 'local') {
+    return requireWorkspaceBackend(target.id, 'git.read')
+      .git.run(args, { cwd, timeoutMs, maxBuffer })
+      .then((res) => ({ code: res.code, stdout: res.stdout, stderr: res.stderr }))
+  }
   return new Promise((resolve) => {
     let settled = false
     // core.quotepath=false：非 ASCII 文件名保持原样输出而不是八进制转义
@@ -130,23 +154,48 @@ function isGitInstalled(): Promise<boolean> {
 
 // ── 路径与参数安全 ──
 
-function assertAbsDir(workDir: string): void {
+function assertAbsDir(workDir: string, target?: WorkspaceTarget): void {
+  // 远端目标的路径命名空间是 POSIX：Windows 盘符路径必须在这里就被拒，而不是被 git 当成相对路径。
+  if (target && target.kind !== 'local') {
+    if (!workDir.startsWith('/')) throw new Error('workDir must be a POSIX absolute path on this target')
+    return
+  }
   if (!path.isAbsolute(workDir)) throw new Error('workDir must be an absolute path')
 }
 
+/** 纯字符串的 POSIX 规范化（远端目标不碰本机 fs，也不解析符号链接）。 */
+function normalizePosix(value: string): string {
+  const segments: string[] = []
+  for (const segment of value.split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') { segments.pop(); continue }
+    segments.push(segment)
+  }
+  return `/${segments.join('/')}`
+}
+
 /** 仓库根相对路径的消毒：拒绝绝对路径与越出仓库根的 ../ 路径（后续喂给 git -- path） */
-function assertPathInRoot(root: string, relPath: string): void {
+function assertPathInRoot(root: string, relPath: string, target?: WorkspaceTarget): void {
+  if (target && target.kind !== 'local') {
+    const base = normalizePosix(root)
+    const abs = normalizePosix(`${base}/${relPath}`)
+    if (abs !== base && !abs.startsWith(`${base}/`)) {
+      throw new Error('Path escapes repository root')
+    }
+    return
+  }
   const abs = path.resolve(root, relPath)
   if (abs !== root && !abs.startsWith(root + path.sep)) {
     throw new Error('Path escapes repository root')
   }
 }
 
-async function resolveRepoRoot(workDir: string): Promise<string | null> {
-  const res = await runGit(workDir, ['rev-parse', '--show-toplevel'])
+async function resolveRepoRoot(workDir: string, target?: WorkspaceTarget): Promise<string | null> {
+  const res = await runGit(workDir, ['rev-parse', '--show-toplevel'], GIT_TIMEOUT_MS, GIT_OUTPUT_CAP, target)
   if (res.code !== 0) return null
   const root = res.stdout.trim()
-  return root ? path.normalize(root) : null
+  if (!root) return null
+  return target && target.kind !== 'local' ? normalizePosix(root) : path.normalize(root)
 }
 
 // ── 纯解析函数（导出供单测）──
@@ -341,7 +390,9 @@ const emptySummary: GitStatusSummary = {
 /** status 的 in-flight 去重：分支芯片与审查面板同时挂载时只跑一套 git 命令 */
 const statusInFlight = new Map<string, Promise<GitStatusResult>>()
 
-async function countUntrackedLines(root: string, relPath: string): Promise<number | null> {
+async function countUntrackedLines(root: string, relPath: string, target?: WorkspaceTarget): Promise<number | null> {
+  // 行数统计要读文件正文：远端目标走 files 后端，本机仍走 fs。
+  if (target && target.kind !== 'local') return countRemoteLines(root, relPath, target)
   try {
     const abs = path.resolve(root, relPath)
     if (!abs.startsWith(root + path.sep) && abs !== root) return null
@@ -363,13 +414,53 @@ async function countUntrackedLines(root: string, relPath: string): Promise<numbe
   }
 }
 
-async function getStatus(workDir: string): Promise<GitStatusResult> {
-  const summary: GitStatusSummary = { ...emptySummary, isGitAvailable: await isGitInstalled() }
+/** 远端未跟踪文件的行数：读正文走 files 后端（严格 UTF-8），失败如实返回 null。 */
+async function countRemoteLines(root: string, relPath: string, target: WorkspaceTarget): Promise<number | null> {
+  try {
+    const backend = requireWorkspaceBackend(target.id, 'files.read')
+    const text = await backend.files.readText(`${root.replace(/\/+$/, '')}/${relPath}`)
+    let lines = 0
+    for (const char of text) if (char === '\n') lines++
+    if (text.length > 0 && !text.endsWith('\n')) lines++
+    return lines
+  } catch {
+    return null
+  }
+}
+
+/** 远端未跟踪文件的补丁：与本机同口径的全加号 patch，体积超限/二进制如实回报不可用。 */
+async function buildRemoteUntrackedPatch(root: string, relPath: string, target: WorkspaceTarget): Promise<GitDiffResult> {
+  try {
+    assertPathInRoot(root, relPath, target)
+    const backend = requireWorkspaceBackend(target.id, 'files.read')
+    const content = await backend.files.readText(`${root.replace(/\/+$/, '')}/${relPath}`)
+    if (content.length > UNTRACKED_READ_CAP) return { path: relPath, availability: 'unavailable', patch: null }
+    if (content.includes('\u0000')) return { path: relPath, availability: 'binary', patch: null }
+    const lines = content.split('\n')
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
+    let patch =
+      `diff --git a/${relPath} b/${relPath}\n` +
+      'new file mode 100644\n' +
+      '--- /dev/null\n' +
+      `+++ b/${relPath}\n` +
+      `@@ -0,0 +1,${lines.length} @@\n`
+    for (const line of lines) patch += `+${line}\n`
+    return { path: relPath, availability: 'patch', patch }
+  } catch {
+    return { path: relPath, availability: 'unavailable', patch: null }
+  }
+}
+
+async function getStatus(workDir: string, target?: WorkspaceTarget): Promise<GitStatusResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  const remote = !!target && target.kind !== 'local'
+  const summary: GitStatusSummary = { ...emptySummary, isGitAvailable: remote ? true : await isGitInstalled() }
   if (!summary.isGitAvailable) return { summary, unstaged: [], staged: [] }
   let root: string | null = null
   try {
-    assertAbsDir(workDir)
-    root = await resolveRepoRoot(workDir)
+    assertAbsDir(workDir, target)
+    root = await resolveRepoRoot(workDir, target)
   } catch {
     return { summary, unstaged: [], staged: [] }
   }
@@ -377,9 +468,9 @@ async function getStatus(workDir: string): Promise<GitStatusResult> {
   summary.isRepository = true
 
   const [statusRes, unstagedStat, stagedStat] = await Promise.all([
-    runGit(root, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']),
-    runGit(root, ['diff', '--numstat', '-z', '--find-renames'], GIT_DIFF_TIMEOUT_MS),
-    runGit(root, ['diff', '--cached', '--numstat', '-z', '--find-renames'], GIT_DIFF_TIMEOUT_MS),
+    git(root, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']),
+    git(root, ['diff', '--numstat', '-z', '--find-renames'], GIT_DIFF_TIMEOUT_MS),
+    git(root, ['diff', '--cached', '--numstat', '-z', '--find-renames'], GIT_DIFF_TIMEOUT_MS),
   ])
   if (statusRes.code !== 0) {
     summary.isRepository = false
@@ -423,7 +514,7 @@ async function getStatus(workDir: string): Promise<GitStatusResult> {
         removed: num?.removed ?? null,
       }
       if (rec.unstagedKind === 'untracked' && change.added === null) {
-        change.added = await countUntrackedLines(root, rec.path)
+        change.added = await countUntrackedLines(root, rec.path, target)
       }
       unstaged.push(change)
     }
@@ -437,9 +528,10 @@ async function getStatus(workDir: string): Promise<GitStatusResult> {
   return { summary, unstaged, staged }
 }
 
-async function buildUntrackedPatch(root: string, relPath: string): Promise<GitDiffResult> {
+async function buildUntrackedPatch(root: string, relPath: string, target?: WorkspaceTarget): Promise<GitDiffResult> {
+  if (target && target.kind !== 'local') return buildRemoteUntrackedPatch(root, relPath, target)
   try {
-    assertPathInRoot(root, relPath)
+    assertPathInRoot(root, relPath, target)
     const abs = path.resolve(root, relPath)
     const stat = await fs.promises.stat(abs)
     if (stat.size > UNTRACKED_READ_CAP) {
@@ -466,23 +558,30 @@ async function buildUntrackedPatch(root: string, relPath: string): Promise<GitDi
   }
 }
 
-async function getDiff(workDir: string, relPath: string, source: GitDiffSource): Promise<GitDiffResult> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function getDiff(workDir: string, relPath: string, source: GitDiffSource, target?: WorkspaceTarget): Promise<GitDiffResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) return { path: relPath, availability: 'unavailable', patch: null }
-  assertPathInRoot(root, relPath)
+  assertPathInRoot(root, relPath, target)
   if (source === 'unstaged') {
     // 未跟踪文件在 diff 里没有输出，单独拼一份全加号 patch
-    const ls = await runGit(root, ['ls-files', '--', relPath])
+    const ls = await git(root, ['ls-files', '--', relPath])
     if (ls.code !== 0 || !ls.stdout.trim()) {
-      return buildUntrackedPatch(root, relPath)
+      return buildUntrackedPatch(root, relPath, target)
     }
   }
   const args =
     source === 'staged'
       ? ['diff', '--cached', '--no-ext-diff', '--no-color', '--find-renames', '--', relPath]
       : ['diff', '--no-ext-diff', '--no-color', '--find-renames', '--', relPath]
-  const res = await runGit(root, args, GIT_DIFF_TIMEOUT_MS)
+  return readPatch(root, relPath, args, target)
+}
+
+/** 跑一条单文件 diff 并归一成 GitDiffResult（失败 / 二进制 / 超长截断都在这里收敛） */
+async function readPatch(root: string, relPath: string, args: string[], target?: WorkspaceTarget): Promise<GitDiffResult> {
+  const res = await runGit(root, args, GIT_DIFF_TIMEOUT_MS, GIT_OUTPUT_CAP, target)
   if (res.code !== 0) return { path: relPath, availability: 'unavailable', patch: null }
   let patch = res.stdout
   if (/^Binary files .* differ$/m.test(patch)) {
@@ -494,14 +593,60 @@ async function getDiff(workDir: string, relPath: string, source: GitDiffSource):
   return { path: relPath, availability: 'patch', patch }
 }
 
-async function getBranches(workDir: string): Promise<GitBranchListResult> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+/** 空树对象：仓库还没有任何提交（unborn HEAD）时 HEAD 解析不出来，拿它当基准才能得到「工作区 vs 空」的补丁 */
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
+/**
+ * 「提交所选」的真实 diff —— 提交说明生成（及任何需要预览「这次提交到底会带上什么」的地方）专用。
+ *
+ * 口径必须与 commit() 逐字对齐，否则模型会照着一份和实际提交不一样的 diff 写说明：
+ * commit() 先 `git add -- <paths>` 再 `git commit -m <msg> -- <paths>`，落地的是
+ * **所选路径的工作区内容 vs HEAD**，与暂存区里选没选中无关。
+ *
+ * 于是这里用 `git diff HEAD -- <path>`（工作区 vs HEAD），**不能**用：
+ *   - `--cached`（暂存区 vs HEAD）：部分暂存时会漏掉未暂存的那半；
+ *   - 裸 `diff`（工作区 vs 暂存区）：已暂存的改动完全看不到；
+ *   - 两者拼接：同一处改动在两侧各出现一次，且合并结果不等于将提交的内容。
+ * 混合勾选（一个文件既有已暂存又有未暂存改动）在这个口径下天然正确。
+ *
+ * 未跟踪文件 git diff 不输出，沿用 buildUntrackedPatch 拼全加号 patch
+ * （与 status 的 `--untracked-files=all` 同口径，忽略项不会出现在弹窗里）。
+ */
+async function getCommitDiff(workDir: string, paths: string[], target?: WorkspaceTarget): Promise<GitDiffResult[]> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
+  if (!root) throw new Error('not a git repository')
+  const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : []
+  if (list.length === 0) return []
+  for (const p of list) assertPathInRoot(root, p, target)
+
+  const headRes = await git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'])
+  const base = headRes.code === 0 ? 'HEAD' : EMPTY_TREE
+
+  const others = await git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...list])
+  const untracked = new Set(others.code === 0 ? others.stdout.split('\0').filter(Boolean) : [])
+
+  return Promise.all(
+    list.map((p) =>
+      untracked.has(p)
+        ? buildUntrackedPatch(root, p, target)
+        : readPatch(root, p, ['diff', base, '--no-ext-diff', '--no-color', '--find-renames', '--', p], target),
+    ),
+  )
+}
+
+async function getBranches(workDir: string, target?: WorkspaceTarget): Promise<GitBranchListResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   const empty: GitBranchListResult = { headRefType: 'branch', currentBranchName: null, branches: [] }
   if (!root) return empty
   const [headRes, refsRes] = await Promise.all([
-    runGit(root, ['symbolic-ref', '-q', '--short', 'HEAD']),
-    runGit(
+    git(root, ['symbolic-ref', '-q', '--short', 'HEAD']),
+    git(
       root,
       [
         'for-each-ref',
@@ -540,7 +685,11 @@ async function mutateBranch(
   workDir: string,
   branchName: string,
   action: 'switch' | 'create-and-switch',
+  target?: WorkspaceTarget,
 ): Promise<GitBranchMutationResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+
   const fail = (issues: GitBranchMutationResult['issues']): GitBranchMutationResult => ({
     ok: false,
     action,
@@ -549,8 +698,8 @@ async function mutateBranch(
     created: false,
     issues,
   })
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) {
     return fail([{ code: 'not-a-repository', message: 'not a git repository' }])
   }
@@ -561,7 +710,7 @@ async function mutateBranch(
     action === 'create-and-switch'
       ? ['switch', '--no-guess', '-c', branchName]
       : ['switch', '--no-guess', branchName]
-  const res = await runGit(root, args, GIT_ADD_TIMEOUT_MS)
+  const res = await git(root, args, GIT_ADD_TIMEOUT_MS)
   if (res.code === 0) {
     return { ok: true, action, branchName, didChange: true, created: action === 'create-and-switch', issues: [] }
   }
@@ -576,13 +725,15 @@ function clampGraphParams(maxCount: number, skip: number): { maxCount: number; s
   return { maxCount: mc, skip: sk }
 }
 
-async function getCommitGraph(workDir: string, maxCount: number, skip: number): Promise<GitCommitGraphResult> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function getCommitGraph(workDir: string, maxCount: number, skip: number, target?: WorkspaceTarget): Promise<GitCommitGraphResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) return { commits: [], hasMore: false }
   const params = clampGraphParams(maxCount, skip)
   // 多取一条判断 hasMore；刻意不用 --all，避免把隐藏 ref（如 rewind/checkpoint）卷进图谱
-  const res = await runGit(
+  const res = await git(
     root,
     [
       'log',
@@ -617,56 +768,62 @@ async function getCommitGraph(workDir: string, maxCount: number, skip: number): 
   return { commits: commits.slice(0, params.maxCount), hasMore }
 }
 
-async function stagePaths(workDir: string, paths: string[]): Promise<void> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function stagePaths(workDir: string, paths: string[], target?: WorkspaceTarget): Promise<void> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) throw new Error('not a git repository')
   const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : []
   if (list.length === 0) return
-  for (const p of list) assertPathInRoot(root, p)
-  const res = await runGit(root, ['add', '--', ...list], GIT_ADD_TIMEOUT_MS)
+  for (const p of list) assertPathInRoot(root, p, target)
+  const res = await git(root, ['add', '--', ...list], GIT_ADD_TIMEOUT_MS)
   if (res.code !== 0) throw new Error(res.stderr.trim() || 'git add failed')
 }
 
-async function commit(workDir: string, message: string, paths: string[]): Promise<GitCommitResult> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function commit(workDir: string, message: string, paths: string[], target?: WorkspaceTarget): Promise<GitCommitResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) throw new Error('not a git repository')
   const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : []
   if (!message.trim()) throw new Error('commit message is empty')
   if (list.length > 0) {
-    for (const p of list) assertPathInRoot(root, p)
+    for (const p of list) assertPathInRoot(root, p, target)
     // 先暂存所选，再 `commit -- paths` 限定提交范围：未选中的已暂存项不会被卷进来
-    const addRes = await runGit(root, ['add', '--', ...list], GIT_ADD_TIMEOUT_MS)
+    const addRes = await git(root, ['add', '--', ...list], GIT_ADD_TIMEOUT_MS)
     if (addRes.code !== 0) throw new Error(addRes.stderr.trim() || 'git add failed')
   }
-  const res = await runGit(root, ['commit', '-m', message, ...(list.length > 0 ? ['--', ...list] : [])], GIT_COMMIT_TIMEOUT_MS)
+  const res = await git(root, ['commit', '-m', message, ...(list.length > 0 ? ['--', ...list] : [])], GIT_COMMIT_TIMEOUT_MS)
   if (res.code !== 0) throw new Error(res.stderr.trim().split('\n').slice(-1)[0] || 'git commit failed')
-  const hash = await runGit(root, ['rev-parse', 'HEAD'])
+  const hash = await git(root, ['rev-parse', 'HEAD'])
   return { commitHash: hash.stdout.trim() }
 }
 
-async function push(workDir: string): Promise<GitPushResult> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function push(workDir: string, target?: WorkspaceTarget): Promise<GitPushResult> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) throw new Error('not a git repository')
-  const head = await runGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const head = await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
   const branchName = head.stdout.trim()
   if (!branchName || branchName === 'HEAD') throw new Error('detached HEAD: nothing to push')
-  const remoteRes = await runGit(root, ['config', '--get', `branch.${branchName}.remote`])
+  const remoteRes = await git(root, ['config', '--get', `branch.${branchName}.remote`])
   let remoteName = remoteRes.stdout.trim()
   let setUpstream = false
   let args: string[]
   if (remoteName) {
     args = ['push']
   } else {
-    const remotes = await runGit(root, ['remote'])
+    const remotes = await git(root, ['remote'])
     remoteName = remotes.stdout.trim().split('\n')[0] || 'origin'
     args = ['push', '--set-upstream', remoteName, branchName]
     setUpstream = true
   }
-  const res = await runGit(root, args, GIT_PUSH_TIMEOUT_MS, GIT_PUSH_OUTPUT_CAP)
-  const trackingRes = await runGit(root, ['config', '--get', `branch.${branchName}.merge`])
+  const res = await git(root, args, GIT_PUSH_TIMEOUT_MS, GIT_PUSH_OUTPUT_CAP)
+  const trackingRes = await git(root, ['config', '--get', `branch.${branchName}.merge`])
   let trackingBranchName: string | null = trackingRes.stdout.trim() || null
   if (trackingBranchName) trackingBranchName = trackingBranchName.replace(/^refs\/heads\//, '')
   if (res.code !== 0) {
@@ -677,13 +834,15 @@ async function push(workDir: string): Promise<GitPushResult> {
   return { branchName, remoteName, setUpstream, trackingBranchName, output }
 }
 
-async function getIdentity(workDir: string): Promise<GitIdentity> {
-  assertAbsDir(workDir)
-  const root = await resolveRepoRoot(workDir)
+async function getIdentity(workDir: string, target?: WorkspaceTarget): Promise<GitIdentity> {
+  const git = (cwd: string, args: string[], timeoutMs?: number, maxBuffer?: number) =>
+    runGit(cwd, args, timeoutMs, maxBuffer, target)
+  assertAbsDir(workDir, target)
+  const root = await resolveRepoRoot(workDir, target)
   if (!root) return { userName: null, userEmail: null }
   const [name, email] = await Promise.all([
-    runGit(root, ['config', 'user.name']),
-    runGit(root, ['config', 'user.email']),
+    git(root, ['config', 'user.name']),
+    git(root, ['config', 'user.email']),
   ])
   return {
     userName: name.code === 0 ? name.stdout.trim() || null : null,
@@ -695,36 +854,57 @@ async function getIdentity(workDir: string): Promise<GitIdentity> {
 
 /**
  * 注册 IPC。宿主模式经 installAgentHostBridge 直调 handlerRegistry（monkey-patch 自动同步）。
- * 十个通道全部不对 WebUI 放行：写通道能改本机仓库与远端，读通道吐本机源码内容，
+ * 十一个通道全部不对 WebUI 放行：写通道能改本机仓库与远端，读通道吐本机源码内容，
  * 见 webui-server.ts REMOTE_INVOKE_BLOCKLIST 的 git 段。
+ *
+ * 每个通道末尾的 targetId 决定 git 在哪个工作区目标上跑（缺省 = 本机）。
+ * 非本机目标必须由桌面主窗口发起，且同样受「已授权 + 已连接 + 能力支持」三道判定约束。
  */
 export function registerGitIpcHandlers(): void {
-  ipcMain.handle('gitGetStatus', (_e, workDir: string) => {
-    const key = String(workDir)
+  const targetOf = (targetId: unknown): WorkspaceTarget | undefined =>
+    targetId === undefined || targetId === null || targetId === '' ? undefined : workspaceTargets.require(String(targetId))
+
+  ipcMain.handle('gitGetStatus', (_e, workDir: string, targetId?: string) => {
+    const target = targetOf(targetId)
+    // 去重键必须带目标 id：同路径的两个目标各有各的仓库状态，共用一个键等于串台
+    const key = `${target?.id ?? 'local'}\u0000${String(workDir)}`
     let inflight = statusInFlight.get(key)
     if (!inflight) {
-      inflight = getStatus(key).finally(() => statusInFlight.delete(key))
+      inflight = getStatus(String(workDir), target).finally(() => statusInFlight.delete(key))
       statusInFlight.set(key, inflight)
     }
     return inflight
   })
-  ipcMain.handle('gitGetDiff', (_e, workDir: string, path: string, source: GitDiffSource) =>
-    getDiff(String(workDir), String(path), source === 'staged' ? 'staged' : 'unstaged'),
+  ipcMain.handle('gitGetDiff', (_e, workDir: string, path: string, source: GitDiffSource, targetId?: string) =>
+    getDiff(String(workDir), String(path), source === 'staged' ? 'staged' : 'unstaged', targetOf(targetId)),
   )
-  ipcMain.handle('gitGetBranches', (_e, workDir: string) => getBranches(String(workDir)))
-  ipcMain.handle('gitSwitchBranch', (_e, workDir: string, branchName: string) =>
-    mutateBranch(String(workDir), String(branchName), 'switch'),
+  ipcMain.handle('gitGetCommitDiff', (_e, workDir: string, paths: string[], targetId?: string) =>
+    getCommitDiff(String(workDir), paths, targetOf(targetId)),
   )
-  ipcMain.handle('gitCreateBranchAndSwitch', (_e, workDir: string, branchName: string) =>
-    mutateBranch(String(workDir), String(branchName), 'create-and-switch'),
+  ipcMain.handle('gitGetBranches', (_e, workDir: string, targetId?: string) => getBranches(String(workDir), targetOf(targetId)))
+  ipcMain.handle('gitSwitchBranch', (_e, workDir: string, branchName: string, targetId?: string) =>
+    mutateBranch(String(workDir), String(branchName), 'switch', targetOf(targetId)),
   )
-  ipcMain.handle('gitGetCommitGraph', (_e, workDir: string, maxCount: number, skip: number) =>
-    getCommitGraph(String(workDir), Number(maxCount), Number(skip)),
+  ipcMain.handle('gitCreateBranchAndSwitch', (_e, workDir: string, branchName: string, targetId?: string) =>
+    mutateBranch(String(workDir), String(branchName), 'create-and-switch', targetOf(targetId)),
   )
-  ipcMain.handle('gitStagePaths', (_e, workDir: string, paths: string[]) => stagePaths(String(workDir), paths))
-  ipcMain.handle('gitCommit', (_e, workDir: string, message: string, paths: string[]) =>
-    commit(String(workDir), String(message), paths),
+  ipcMain.handle('gitGetCommitGraph', (_e, workDir: string, maxCount: number, skip: number, targetId?: string) =>
+    getCommitGraph(String(workDir), Number(maxCount), Number(skip), targetOf(targetId)),
   )
-  ipcMain.handle('gitPush', (_e, workDir: string) => push(String(workDir)))
-  ipcMain.handle('gitGetIdentity', (_e, workDir: string) => getIdentity(String(workDir)))
+  ipcMain.handle('gitStagePaths', (_e, workDir: string, paths: string[], targetId?: string) => {
+    const target = targetOf(targetId)
+    if (target) assertGitCapability(target, 'git.write')
+    return stagePaths(String(workDir), paths, target)
+  })
+  ipcMain.handle('gitCommit', (_e, workDir: string, message: string, paths: string[], targetId?: string) => {
+    const target = targetOf(targetId)
+    if (target) assertGitCapability(target, 'git.write')
+    return commit(String(workDir), String(message), paths, target)
+  })
+  ipcMain.handle('gitPush', (_e, workDir: string, targetId?: string) => {
+    const target = targetOf(targetId)
+    if (target) assertGitCapability(target, 'git.write')
+    return push(String(workDir), target)
+  })
+  ipcMain.handle('gitGetIdentity', (_e, workDir: string, targetId?: string) => getIdentity(String(workDir), targetOf(targetId)))
 }

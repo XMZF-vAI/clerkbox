@@ -97,6 +97,18 @@ export class CheckpointStore {
       console.error('[checkpoint] removeSession failed:', err)
     }
   }
+
+  /**
+   * 把一批快照正文复制到另一个会话目录（会话分叉用）。
+   * 源正文缺失时跳过：分叉本身必须成立，缺正文只让分叉后的文件回滚 fail-closed。
+   */
+  async copyRefs(fromSessionId: string, toSessionId: string, refs: string[]): Promise<void> {
+    for (const ref of refs) {
+      const content = await this.get(fromSessionId, ref)
+      if (content === null) continue
+      await this.put(toSessionId, ref, content)
+    }
+  }
 }
 
 let instance: CheckpointStore | null = null

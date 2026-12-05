@@ -16,6 +16,17 @@ trigger_keywords: [PDF, pdf, 提取文本, 合并PDF, 拆分, 水印, OCR, 表�
 
 A comprehensive toolkit for PDF manipulation through Python and shell utilities. Consult `advanced-reference.md` for extended capabilities (pypdfium2, JavaScript ecosystems, performance guidance). When form-filling is required, follow the workflow described in `form-filling-guide.md`.
 
+## Tool Resolution (ClerkBox desktop)
+
+Whenever a command-line tool is needed (`pdftotext`, `pdftoppm`, `pdfinfo`, `qpdf`), resolve it through ClerkBox first:
+
+1. If `$CLERKBOX_DOCUMENT_TOOLS_MANIFEST` is set, read that JSON file.
+2. If `tools.<id>.disabled` is `true`, **do not use the tool at all** — report that it is disabled in Settings → Document tools and stop. A disabled tool must never be used, even when it is on `PATH`.
+3. If `tools.<id>.managedPath` points at an existing file, use that absolute path (the officially managed version).
+4. Otherwise use the system tool on `PATH`, exactly as before.
+
+Tool ids: `poppler` (pdftoppm / pdftotext / pdfinfo). Python libraries (pypdf, pdfplumber, reportlab, pypdfium2) are unaffected.
+
 ## Getting Started
 
 ```python

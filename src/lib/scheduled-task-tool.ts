@@ -6,6 +6,7 @@ import {
   readTaskStoreSnapshot,
   scheduleForModel,
 } from './scheduled-task-proposal'
+import { scheduleFingerprint } from './scheduled-task-claim'
 import type { TaskProposalAction } from '../types/scheduled-task'
 import type { ToolDefinition } from '../types/agent'
 import type { ToolContext } from './tool-registry'
@@ -48,7 +49,7 @@ export const SCHEDULE_TOOLS: ToolDefinition[] = [
       "Create or change the user's scheduled tasks: recurring prompts the app runs on a clock while it is open. " +
       'Every write here only SUBMITS A PROPOSAL that the user must approve on the Scheduled Tasks page — nothing becomes live from this tool alone, so never say "the task is set up"; say it is waiting for approval.\n' +
       'Usage:\n' +
-      '- Schedule = a recurring period plus a local clock time: kind "daily" | "weekdays" | "weekly" (needs weekday 0=Sunday…6=Saturday) | "monthly" (needs month_day 1-28), with hour 0-23 and minute 0-59. One-off runs ("in 20 minutes", "tomorrow 09:00") do not exist here: tell the user that plainly instead of inventing a plan.\n' +
+      '- Schedule has three shapes. Recurring on a local clock: kind "daily" | "weekdays" | "weekly" (needs weekday 0=Sunday…6=Saturday) | "monthly" (needs month_day 1-28), with hour 0-23 and minute 0-59. One-off: kind "once" with at as an absolute moment (epoch milliseconds or an ISO 8601 string) — it fires exactly once and disables itself after a successful run. Fixed gap: kind "interval" with every_minutes (clamped to 1 minute … 30 days) and an optional anchor_at (defaults to now). Never invent another shape.\n' +
       '- Always call action="list" before create (to avoid a duplicate plan) and before update/delete/set_enabled (it is the only source of task_id).\n' +
       '- prompt is what the future run receives verbatim, in a fresh session with no memory of this conversation: write it self-contained (goal, paths, expected output).\n' +
       '- update replaces the whole task content, so pass the complete new name, prompt and schedule. It changes nothing else: the enabled switch, the model override and the working directory all stay as they are (passing working_dir on update is ignored). Use set_enabled to toggle the switch.\n' +
@@ -68,15 +69,28 @@ export const SCHEDULE_TOOLS: ToolDefinition[] = [
         },
         schedule: {
           type: 'object',
-          description: 'Recurring plan with a local clock time (required for create/update)',
+          description: 'When the task fires (required for create/update)',
           properties: {
-            kind: { type: 'string', enum: ['daily', 'weekdays', 'weekly', 'monthly'], description: 'Repeat period' },
+            kind: {
+              type: 'string',
+              enum: ['daily', 'weekdays', 'weekly', 'monthly', 'once', 'interval'],
+              description: 'daily | weekdays | weekly | monthly (recurring, local clock) | once (single absolute moment) | interval (fixed gap)',
+            },
             weekday: { type: 'number', description: '0=Sunday … 6=Saturday (required when kind=weekly)' },
             month_day: { type: 'number', description: '1-28 (required when kind=monthly)' },
-            hour: { type: 'number', description: '0-23' },
-            minute: { type: 'number', description: '0-59' },
+            hour: { type: 'number', description: '0-23 (recurring kinds only)' },
+            minute: { type: 'number', description: '0-59 (recurring kinds only)' },
+            at: {
+              type: 'string',
+              description: 'Absolute moment for kind=once: epoch milliseconds or an ISO 8601 string such as 2026-12-05T09:00:00.000Z',
+            },
+            every_minutes: { type: 'number', description: 'Gap in minutes for kind=interval (clamped to 1 minute … 30 days)' },
+            anchor_at: {
+              type: 'string',
+              description: 'Optional start of the interval series for kind=interval (epoch milliseconds or ISO 8601); defaults to now',
+            },
           },
-          required: ['kind', 'hour', 'minute'],
+          required: ['kind'],
         },
         working_dir: {
           type: 'string',
@@ -141,15 +155,8 @@ export async function executeScheduledTaskTool(
   if (action === 'create') {
     const draft = parseTaskDraft(args)
     if (!draft.ok) return draft.error
-    const duplicate = tasks.find(
-      (task) =>
-        task.enabled &&
-        task.schedule.kind === draft.value.schedule.kind &&
-        task.schedule.hour === draft.value.schedule.hour &&
-        task.schedule.minute === draft.value.schedule.minute &&
-        (task.schedule.weekday ?? -1) === (draft.value.schedule.weekday ?? -1) &&
-        (task.schedule.monthDay ?? -1) === (draft.value.schedule.monthDay ?? -1),
-    )
+    const fingerprint = scheduleFingerprint(draft.value.schedule)
+    const duplicate = tasks.find((task) => task.enabled && scheduleFingerprint(task.schedule) === fingerprint)
     const added = await appendProposal({
       action: 'create',
       draft: draft.value,

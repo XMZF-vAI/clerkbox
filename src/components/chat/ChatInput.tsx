@@ -1,8 +1,11 @@
-import { useState, useRef, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, useEffect, useLayoutEffect } from 'react'
+import { useState, useRef, useId, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, useEffect, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Plug, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
+import ReasoningEffortSlider from './ReasoningEffortSlider'
+import VoiceInputButton from './VoiceInputButton'
+import CommandTaskTray from './CommandTaskTray'
 import { useJouleStore } from '../../stores/joule-store'
 import { canSelectJouleModel } from '../../lib/joule-models'
 import { useChatStore, EMPTY_CHAT_DRAFT, hasChatDraft, type QueuedMessageItem } from '../../stores/chat-store'
@@ -13,11 +16,14 @@ import { useUIStore } from '../../stores/ui-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import JOULE_MARK from '../../assets/joule-mark.png'
 import { HARNESS_MODE_METAS, normalizeHarnessMode } from '../../lib/harness-modes'
-import type { MessageAttachment, MessageSkillSnapshot, TaskMode, HarnessMode } from '../../types/agent'
+import { isMacPlatform } from '../../lib/commands'
+import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode, HarnessMode } from '../../types/agent'
 import type { FileEntry, WebUICapabilities } from '../../types/ipc'
 import ConfirmDialog from '../ui/ConfirmDialog'
+import ClerkBoxMascot, { type ClerkBoxMood } from '../ui/ClerkBoxMascot'
 import BranchSwitcher from '../git/BranchSwitcher'
 import WorkSkillSwitcher from './WorkSkillSwitcher'
+import { resolveAgentPhase, useAgentActivity } from './AgentStatusIndicator'
 import { useIsMobile } from '../../hooks/use-mobile'
 import { useShallow } from 'zustand/react/shallow'
 import { useComposerQueueStore, EMPTY_QUEUE_OPERATIONS, mutateComposerQueue, refreshComposerQueue, recoverComposerQueue } from '../../lib/composer-queue'
@@ -164,6 +170,24 @@ function QueuedAttachmentBadges({ item, vibe }: { item: QueuedMessageItem; vibe:
   )
 }
 
+function ComposerMascot({ sessionId, messages, isStreaming }: {
+  sessionId: string
+  messages: Message[]
+  isStreaming: boolean
+}) {
+  const activity = useAgentActivity(sessionId, isStreaming)
+  const hasError = useChatStore((state) => Boolean(state.sessionErrors[sessionId]) || state.sessionStatus[sessionId] === 'error')
+  const phase = activity.active ? resolveAgentPhase(messages, activity).key : null
+  let mood: ClerkBoxMood = 'idle'
+  if (phase === 'shell.waitingApproval') mood = 'warning'
+  else if (phase === 'shell.waitingAnswer' || phase === 'chat.stopping') mood = 'waiting'
+  else if (phase === 'chat.thinkingInProgress' || phase === 'chat.retrying') mood = 'thinking'
+  else if (phase) mood = 'working'
+  else if (hasError) mood = 'error'
+
+  return <ClerkBoxMascot mood={mood} className="pointer-events-none absolute bottom-full left-1 mb-1 h-8 w-8" />
+}
+
 interface ChatInputProps {
   sessionId: string
   onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[]) => Promise<boolean>
@@ -178,10 +202,11 @@ interface ChatInputProps {
   onEnqueueQueued?: () => void
   variant?: 'default' | 'welcome'
   vibe?: boolean
+  showMascot?: boolean
 }
 
-export default function ChatInput({ sessionId, onSend, onManualCompact, isCompacting, isStopping, onStop, isStreaming, onSendNow, onEnqueueQueued, variant = 'default', vibe = false }: ChatInputProps) {
-  const { t } = useTranslation()
+export default function ChatInput({ sessionId, onSend, onManualCompact, isCompacting, isStopping, onStop, isStreaming, onSendNow, onEnqueueQueued, variant = 'default', vibe = false, showMascot = true }: ChatInputProps) {
+  const { t, i18n } = useTranslation()
   const cloudRemote = isCloudRemoteMode()
   const cloudFilesEnabled = !cloudRemote || getRemoteBootstrap()?.capabilities.files === true
   const [remoteConnected, setRemoteConnected] = useState(() => !cloudRemote || getRemoteConnection().state === 'connected')
@@ -204,9 +229,24 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const [queueRecoveryId, setQueueRecoveryId] = useState<string | null>(null)
   const toolbarRef = useComposerToolbarFit()
   const { content, taskMode, compactMode, attachments } = draft
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const setContent = (value: string | ((current: string) => string)) => {
     const current = useChatStore.getState().drafts[sessionId] ?? EMPTY_CHAT_DRAFT
     useChatStore.getState().updateDraft(sessionId, { content: typeof value === 'function' ? value(current.content) : value })
+  }
+  const insertVoiceText = (text: string, selection: { start: number; end: number }) => {
+    const current = useChatStore.getState().drafts[sessionId]?.content ?? ''
+    const start = Math.max(0, Math.min(selection.start, current.length))
+    const end = Math.max(start, Math.min(selection.end, current.length))
+    const next = `${current.slice(0, start)}${text}${current.slice(end)}`
+    setContent(next)
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current
+      if (!textarea) return
+      const caret = start + text.length
+      textarea.focus()
+      textarea.setSelectionRange(caret, caret)
+    })
   }
   const setTaskMode = (value: TaskMode | null) => useChatStore.getState().updateDraft(sessionId, { taskMode: value })
   const setCompactMode = (value: boolean) => useChatStore.getState().updateDraft(sessionId, { compactMode: value })
@@ -261,7 +301,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const webuiUploadEnabled = isWebUIMode && cloudFilesEnabled
   const hostFolderEnabled = isWebUIMode && cloudFilesEnabled
   const remoteUploadLimit = webuiCapabilities?.maxUploadBytes || FALLBACK_WEBUI_UPLOAD_LIMIT
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
   // 只订阅输入区实际使用的字段，避免聊天流式更新或无关设置变化重绘整个输入面板。
   const settings = useSettingsStore(useShallow((s) => ({
     mcpServers: s.mcpServers,
@@ -274,8 +313,9 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     model: s.model,
     // 通用模式下占位符换成工作导向文案
     interfaceMode: s.interfaceMode,
+    sendShortcut: s.sendShortcut,
+    showExecutionMascot: s.showExecutionMascot,
     updateSettings: s.updateSettings,
-    setProviderModels: s.setProviderModels,
     activateModel: s.activateModel,
   })))
   // Joule 账号：只取模型菜单与一次性提示需要的字段
@@ -374,6 +414,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const [commandHighlight, setCommandHighlight] = useState(0)
 
   const [showThinkingMenu, setShowThinkingMenu] = useState(false)
+  const thinkingMenuId = useId()
   const thinkingMenuRef = useRef<HTMLDivElement>(null)
   const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
   // 按字段订阅：skills 用于下拉菜单展示所有已安装技能，sessionSkillIds 用于判断激活态
@@ -809,11 +850,19 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   }
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const isEnter = e.key === 'Enter'
+    if (isEnter && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) return
+    const modifierEnter = settings.sendShortcut === 'modifier-enter'
+    const sendOnEnter = isEnter && !e.shiftKey && (!modifierEnter || (
+      !e.altKey && (isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)
+    ))
     // /goal 带参快捷解析：`/goal <条件>` / `/goal clear` 直接回车发送（对齐 Claude Code 一行式输入），
     // 绕过命令菜单（菜单 Enter 会把文本清成芯片模式）。无参数的 /goal 落回菜单选中 Goal 芯片。
-    if (e.key === 'Enter' && !e.nativeEvent.isComposing && showCommandMenu && /^\/goal\s+\S/i.test(content)) {
-      e.preventDefault()
-      handleSend()
+    if (isEnter && showCommandMenu && /^\/goal\s+\S/i.test(content)) {
+      if (sendOnEnter) {
+        e.preventDefault()
+        handleSend()
+      }
       return
     }
     // 命令菜单打开时：↑↓ 导航、Enter 选中、Esc 关闭（优先于发送逻辑）
@@ -828,7 +877,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         setCommandHighlight((commandSafeHighlight - 1 + commandFlatCount) % commandFlatCount)
         return
       }
-      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      if (isEnter && !e.shiftKey) {
         e.preventDefault()
         if (commandSafeHighlight < filteredCommands.length) {
           selectCommandItem('command', filteredCommands[commandSafeHighlight].id)
@@ -845,7 +894,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         return
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (sendOnEnter) {
       e.preventDefault()
       handleSend()
     }
@@ -995,8 +1044,10 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const imageSupported = activeModel?.supportsImages ?? false
   const reasoningEfforts = activeModel?.reasoningEfforts ?? []
   const hasReasoningLevels = reasoningEfforts.length > 0
-  const selectedReasoningEffort = activeModel?.reasoningEffort ?? settings.reasoningEffort ?? reasoningEfforts[0]
-  const currentEffortIndex = Math.max(0, selectedReasoningEffort ? reasoningEfforts.indexOf(selectedReasoningEffort) : 0)
+  const selectedReasoningEffort = [activeModel?.reasoningEffort, settings.reasoningEffort]
+    .find((effort) => effort !== undefined && reasoningEfforts.includes(effort)) ?? reasoningEfforts[0]
+  const currentEffortIndex = selectedReasoningEffort ? reasoningEfforts.indexOf(selectedReasoningEffort) : 0
+  const effortLabel = selectedReasoningEffort ? t(`chat.reasoningEffort.${selectedReasoningEffort}`) : ''
 
   const toggleThinking = () => {
     if (!thinkingSupported || thinkingAlwaysOn) return
@@ -1004,11 +1055,20 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   }
 
   const setReasoningEffort = (index: number) => {
-    if (!activeProvider || !activeModel) return
     const effort = reasoningEfforts[index]
-    const models = activeProvider.models.map((m) => m.id === activeModel.id ? { ...m, reasoningEffort: effort } : m)
-    settings.setProviderModels(activeProvider.id, models)
-    settings.updateSettings({ reasoningEffort: effort, enableThinking: true })
+    if (!thinkingSupported || !effort || !activeProvider || !activeModel) return
+    const state = useSettingsStore.getState()
+    if (state.activeProviderId !== activeProvider.id || state.activeModelId !== activeModel.id) return
+    const provider = state.providers.find((item) => item.id === activeProvider.id)
+    const model = provider?.models.find((item) => item.id === activeModel.id)
+    if (!provider || !model?.supportsThinking || !model.reasoningEfforts?.includes(effort)) return
+    if (state.enableThinking && state.reasoningEffort === effort && model.reasoningEffort === effort) return
+    const models = provider.models.map((item) => item.id === model.id ? { ...item, reasoningEffort: effort } : item)
+    state.updateSettings({
+      providers: state.providers.map((item) => item.id === provider.id ? { ...item, models } : item),
+      reasoningEffort: effort,
+      enableThinking: true,
+    })
   }
 
   const handleSelectModel = (providerId: string, modelId: string) => {
@@ -1168,6 +1228,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
   return (
     <div className={outerClass} style={outerStyle}>
+      {showMascot && settings.showExecutionMascot && (
+        <div className="relative mx-auto max-w-5xl">
+          <ComposerMascot sessionId={sessionId} messages={currentSession?.messages ?? []} isStreaming={Boolean(isStreaming)} />
+        </div>
+      )}
       {feedback && (
         <div role="alert" className={`mx-auto mb-3 flex max-w-5xl items-start gap-2 rounded-md3-sm border px-3 py-2.5 text-ui-sm ${vibe ? 'border-white/20 bg-black/40 text-white' : 'border-md-error/20 bg-md-error/5 text-md-error'}`}>
           <TriangleAlert size={16} className="mt-0.5 shrink-0" />
@@ -1547,6 +1612,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             onInput={handleInput}
             onPaste={handlePaste}
             aria-label={t('chat.messageInputAria')}
+            enterKeyHint={settings.sendShortcut === 'modifier-enter' ? 'enter' : 'send'}
             placeholder={isCompacting
               ? t('chat.compactingContext')
               : compactMode
@@ -1976,50 +2042,38 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             )}
           </div>
 
-          {/* Thinking mode + reasoning effort */}
+          {/* Thinking and model-specific effort share one toolbar entry. */}
           <div className="relative flex items-center" ref={thinkingMenuRef}>
             <button
+              ref={thinkingTriggerRef}
               type="button"
-              onClick={toggleThinking}
-              disabled={!thinkingSupported || thinkingAlwaysOn}
-              className={`h-8 max-md:h-11 flex items-center gap-1 px-2 flex-shrink-0 rounded-l-md3-sm transition-colors ${
+              onClick={hasReasoningLevels ? () => setShowThinkingMenu((open) => !open) : toggleThinking}
+              disabled={!thinkingSupported || (!hasReasoningLevels && thinkingAlwaysOn)}
+              className={`md-focus flex h-8 shrink-0 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:h-11 ${
                 thinkingActive
-                  ? vibe
-                    ? 'bg-md-tertiary/30 text-md-tertiary'
-                    : 'bg-md-tertiary/20 text-md-tertiary'
+                  ? 'bg-md-tertiary/20 text-md-tertiary hover:bg-md-tertiary/25'
                   : vibe
-                    ? 'hover:bg-white/15 text-white/70 disabled:opacity-30'
-                    : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant disabled:opacity-30'
+                    ? 'text-white/75 hover:bg-white/15 disabled:opacity-30'
+                    : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer disabled:opacity-30'
               }`}
-              title={thinkingAlwaysOn ? t('chat.thinkingAlwaysOn') : thinkingSupported ? t('chat.thinkingToggle') : t('chat.thinkingUnsupported')}
-              aria-pressed={thinkingActive}
-              aria-label={thinkingAlwaysOn ? t('chat.thinkingAlwaysOn') : t('chat.thinkingToggle')}
+              title={!thinkingSupported
+                ? t('chat.thinkingUnsupported')
+                : hasReasoningLevels
+                  ? `${t('chat.thinkingLevel')} · ${thinkingActive ? effortLabel : t('chat.thinkingOff')}`
+                  : t(thinkingAlwaysOn ? 'chat.thinkingAlwaysOn' : 'chat.thinkingToggle')}
+              aria-label={t(!thinkingSupported ? 'chat.thinkingUnsupported' : hasReasoningLevels ? 'chat.thinkingLevel' : thinkingAlwaysOn ? 'chat.thinkingAlwaysOn' : 'chat.thinkingToggle')}
+              aria-pressed={hasReasoningLevels ? undefined : thinkingActive}
+              aria-expanded={hasReasoningLevels ? showThinkingMenu : undefined}
+              aria-controls={hasReasoningLevels && showThinkingMenu ? thinkingMenuId : undefined}
             >
-              <Brain size={16} />
+              <Brain size={16} aria-hidden />
+              {hasReasoningLevels && (
+                <>
+                  <span className="chat-toolbar-label text-ui-xs">{thinkingActive ? effortLabel : t('chat.thinkingOff')}</span>
+                  <ChevronDown size={11} aria-hidden className={`chat-toolbar-chevron motion-safe:transition-transform ${showThinkingMenu ? 'rotate-180' : ''}`} />
+                </>
+              )}
             </button>
-            {hasReasoningLevels && (
-              <button
-                ref={thinkingTriggerRef}
-                type="button"
-                onClick={() => setShowThinkingMenu((v) => !v)}
-                disabled={!thinkingSupported}
-                className={`chat-toolbar-thinking-level h-8 max-md:h-11 flex items-center gap-1 px-1.5 flex-shrink-0 rounded-r-md3-sm transition-colors ${
-                  thinkingActive
-                    ? vibe
-                      ? 'bg-md-tertiary/30 text-md-tertiary'
-                      : 'bg-md-tertiary/20 text-md-tertiary'
-                    : vibe
-                      ? 'text-white/70 disabled:opacity-30'
-                      : 'text-dark-onSurfaceVariant disabled:opacity-30'
-                }`}
-                title={t('chat.thinkingLevel')}
-                aria-expanded={showThinkingMenu}
-                aria-controls="chat-reasoning-menu"
-              >
-                <span className="chat-toolbar-label text-ui-xs capitalize">{reasoningEfforts[currentEffortIndex]}</span>
-                <ChevronDown size={11} className={`chat-toolbar-chevron transition-transform ${showThinkingMenu ? 'rotate-180' : ''}`} />
-              </button>
-            )}
             {showThinkingMenu && thinkingSupported && hasReasoningLevels && (
               <>
                 <div
@@ -2027,44 +2081,33 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowThinkingMenu(false)}
                   aria-hidden
                 />
-                <div id="chat-reasoning-menu" className={`absolute bottom-full mb-1 left-0 w-64 p-3 rounded-md3-md z-50
-                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:mb-0 max-md:w-full max-md:p-4
-                  max-md:rounded-t-2xl max-md:rounded-b-none max-md:border-t max-md:border-dark-onSurfaceVariant/15
-                  max-md:z-[66] max-md:pb-[calc(env(safe-area-inset-bottom)+16px)] ${
-                  vibe ? 'liquid-glass-strong' : 'bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/10 shadow-elevation-3'
-                }`}>
-                  <div className="hidden max-md:flex justify-center pt-0 pb-3 -mt-1 flex-shrink-0" aria-hidden>
-                    <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
-                  </div>
-                  <div className="flex items-center justify-between mb-2 text-xs max-md:text-sm">
-                    <span>{t('chat.thinkingLevel')}</span>
+                <div id={thinkingMenuId} role="group" aria-label={t('chat.thinkingLevel')} className="reasoning-popover absolute bottom-full left-0 z-50 mb-1.5 w-64 rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHigh p-2.5 text-dark-onSurface
+                  max-md:fixed max-md:inset-x-2 max-md:bottom-2 max-md:z-[66] max-md:mx-auto max-md:mb-[env(safe-area-inset-bottom)] max-md:w-auto max-md:max-w-72">
+                  <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="text-ui-xs font-semibold">{t('chat.thinkingLevel')}</span>
+                      {thinkingActive && <span className="rounded-md3-xs bg-md-tertiary/15 px-2 py-0.5 text-ui-xs font-semibold text-md-tertiary">{effortLabel}</span>}
+                    </div>
                     {thinkingAlwaysOn ? (
-                      <span className="px-2 py-0.5 max-md:py-1.5 max-md:px-3 rounded-full text-[10px] max-md:text-xs bg-md-tertiary/20 text-md-tertiary">
-                        {t('chat.thinkingAlwaysOn')}
-                      </span>
+                      <span className="text-ui-xs opacity-75">{t('chat.thinkingAlwaysOn')}</span>
                     ) : (
                       <button
                         type="button"
                         onClick={toggleThinking}
-                        className={`px-2 py-0.5 max-md:py-1.5 max-md:px-3 rounded-full text-[10px] max-md:text-xs ${settings.enableThinking ? 'bg-md-tertiary/20 text-md-tertiary' : 'bg-dark-surfaceContainer text-dark-onSurfaceVariant'}`}
+                        role="switch"
+                        aria-label={t('chat.thinkingToggle')}
+                        aria-checked={thinkingActive}
+                        className={`md-focus min-h-7 rounded-full px-2 text-ui-xs max-md:min-h-11 ${
+                          thinkingActive ? 'bg-md-tertiary/20 text-md-tertiary' : 'bg-md-tertiary/10 hover:bg-md-tertiary/15'
+                        }`}
                       >
-                        {settings.enableThinking ? t('chat.thinkingOn') : t('chat.thinkingOff')}
+                        {thinkingActive ? t('chat.thinkingOn') : t('chat.thinkingOff')}
                       </button>
                     )}
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.max(0, reasoningEfforts.length - 1)}
-                    step={1}
-                    value={currentEffortIndex}
-                    onChange={(e) => setReasoningEffort(Number(e.target.value))}
-                    aria-label={t('chat.thinkingLevel')}
-                    className="w-full accent-md-tertiary max-md:h-2"
-                  />
-                  <div className="mt-1 flex justify-between text-[9px] max-md:text-xs text-dark-onSurfaceVariant/70">
-                    {reasoningEfforts.map((effort) => <span key={effort} className="capitalize">{effort}</span>)}
-                  </div>
+                  {reasoningEfforts.length > 1 && (
+                    <ReasoningEffortSlider efforts={reasoningEfforts} index={currentEffortIndex} active={thinkingActive} onSelect={setReasoningEffort} />
+                  )}
                 </div>
               </>
             )}
@@ -2340,6 +2383,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           {/* Spacer to push send button to the right */}
           <div className="flex-1" />
 
+          {!isWelcome && <CommandTaskTray sessionId={sessionId} vibe={vibe} />}
+
           {isStreaming && (content.trim() || attachments.length > 0) && (
             <button type="button" onClick={handleSend}
               disabled={!remoteConnected || submitting || rewinding || queueDraftBlocked || isStopping}
@@ -2348,6 +2393,18 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               {submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />}
               <span className="chat-toolbar-label">{t('chat.queueMessageAria')}</span>
             </button>
+          )}
+
+          {!isWebUIMode && (
+            <VoiceInputButton
+              textareaRef={textareaRef}
+              sessionId={sessionId}
+              language={i18n.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'}
+              vibe={vibe}
+              disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
+              onInsert={insertVoiceText}
+              onError={setFeedback}
+            />
           )}
 
           {/* Send / Stop button */}

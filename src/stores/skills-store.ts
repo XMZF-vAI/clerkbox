@@ -142,6 +142,10 @@ interface SkillsState {
   installCustomSkill: (filePath: string) => Promise<{ success: boolean; error?: string }>
   /** 发现 .claude/skills/ 标准路径下的技能（全局 + 项目级），slug+source 去重后追加 */
   discoverStandardSkills: (workingDir: string) => Promise<void>
+  /** 注册包命名空间下的技能；ID 或 slug 已被占用时抛错（绝不覆盖） */
+  addPluginSkill: (skill: SkillDefinition) => Promise<void>
+  /** 撤销包命名空间下的技能（含全局技能库副本） */
+  removePluginSkill: (id: string) => Promise<void>
 }
 
 const generateSkillId = (mpSkill: SkillsMPSkill): string => {
@@ -575,6 +579,26 @@ export const useSkillsStore = create<SkillsState>()(
         } catch (e) {
           console.error('[skills-store] discoverStandardSkills failed:', e)
         }
+      },
+
+      addPluginSkill: async (skill: SkillDefinition) => {
+        const current = get().skills
+        if (current.some((item) => item.id === skill.id || item.slug === skill.slug)) {
+          throw new Error(`skill "${skill.slug}" is already registered`)
+        }
+        set((state) => ({ skills: [...state.skills, skill] }))
+        await writeGlobalSkillCopy(skill)
+      },
+
+      removePluginSkill: async (id: string) => {
+        const skill = get().skills.find((item) => item.id === id)
+        if (!skill) return
+        const removed = await removeGlobalSkillCopy(skill.slug)
+        if (!removed) throw new Error(`failed to remove skill "${skill.slug}" from the global library`)
+        set((state) => ({
+          skills: state.skills.filter((item) => item.id !== id),
+          sessionSkillIds: state.sessionSkillIds.filter((sid) => sid !== id),
+        }))
       },
     }),
     {

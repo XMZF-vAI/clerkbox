@@ -4,10 +4,17 @@ import { useTranslation } from 'react-i18next'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { Message } from '../../types/agent'
 import { isRewindableUserMessage, lastRewindableTurnIndex } from '../../lib/rewind'
+import { clearMessageFocus, peekMessageFocus, subscribeMessageFocus } from '../../lib/message-focus'
+import { parseCommandTaskNotices, type CommandTaskNotice } from '../../lib/command-task-notices'
+import { CommandTaskNoticesContext } from '../../lib/command-tasks'
 import MessageItem from './MessageItem'
 import { AssistantTurnStream } from './AssistantTurnStream'
+import AnnotationCards from './AnnotationCards'
+import SelectionQuoteTrigger from './SelectionQuoteTrigger'
 import AgentStatusIndicator, { useAgentActivity } from './AgentStatusIndicator'
 import RewindActions from './RewindActions'
+import { useChatStore } from '../../stores/chat-store'
+import { groupAnnotationsByMessage, type SessionAnnotation } from '../../lib/selection-quote'
 import {
   VIRTUALIZE_MIN_TURNS,
   VIRTUAL_OVERSCAN,
@@ -94,6 +101,7 @@ export function groupIntoTurns(messages: Message[]): Turn[] {
     // 它虽是 user 角色（要进模型上下文），但绝不能按 user 消息切轮——
     // 否则每条通知都把进行中的工作拦腰截断，折叠头会出现在莫名其妙的位置。
     if (msg.isSubAgentNotice) {
+      if (parseCommandTaskNotices(msg).inlineOnly) continue
       turns.push({ userMsg: msg, aiMessages: [], turnId: msg.id })
       continue
     }
@@ -109,24 +117,6 @@ export function groupIntoTurns(messages: Message[]): Turn[] {
   return turns
 }
 
-/**
- * 吸顶条的步数：只回扫当前这一轮（遇到上一条用户消息就停）。
- * 不做 useMemo —— 它每 token 随 messages 求值，但一轮的消息数量是个位数到几十，
- * 而整列扫描才是长会话里真正会累积的成本。
- */
-function tailTurnStepCount(messages: Message[]): number {
-  let count = 0
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]
-    if (!m) break
-    if (m.isSubAgentNotice) continue
-    if (m.role === 'user') break
-    if (m.isSubAgentCard) count += 1
-    else count += m.toolCalls?.filter((tc) => tc.name !== 'spawn_agent').length ?? 0
-  }
-  return count
-}
-
 /** Turn panel - 用户气泡 + 助手会话流（ZCode 层级：全行平铺，无回合级折叠头） */
 type TurnPanelProps = {
   turn: Turn
@@ -137,6 +127,8 @@ type TurnPanelProps = {
   /** 这一轮是不是「最后一条可撤回的用户消息」——撤回/编辑的唯一合法锚点 */
   canRewindAnchor: boolean
   onResend: (content: string, anchor: Message) => void
+  /** 原消息 id → 批注（由 MessageList 按 annotations 记忆化；流式期间身份不变，不破坏行级 memo） */
+  annotationMap?: Map<string, SessionAnnotation[]>
 }
 
 function areTurnPanelPropsEqual(previous: TurnPanelProps, next: TurnPanelProps): boolean {
@@ -147,6 +139,7 @@ function areTurnPanelPropsEqual(previous: TurnPanelProps, next: TurnPanelProps):
     previous.sessionId !== next.sessionId ||
     previous.canRewindAnchor !== next.canRewindAnchor ||
     previous.onResend !== next.onResend ||
+    previous.annotationMap !== next.annotationMap ||
     previous.turn.turnId !== next.turn.turnId ||
     previous.turn.userMsg !== next.turn.userMsg ||
     previous.turn.aiMessages.length !== next.turn.aiMessages.length
@@ -158,7 +151,16 @@ function areTurnPanelPropsEqual(previous: TurnPanelProps, next: TurnPanelProps):
   return previous.turn.aiMessages.every((message, index) => message === next.turn.aiMessages[index])
 }
 
-const TurnPanel = memo(function TurnPanel({ turn, vibe, sessionId, canRewindAnchor, onResend, isStreaming }: TurnPanelProps) {
+const TurnPanel = memo(function TurnPanel({ turn, vibe, sessionId, canRewindAnchor, onResend, isStreaming, annotationMap }: TurnPanelProps) {
+  const annotations = useMemo(() => {
+    if (!annotationMap || annotationMap.size === 0) return undefined
+    const list: SessionAnnotation[] = []
+    for (const message of [turn.userMsg, ...turn.aiMessages]) {
+      const found = annotationMap.get(message.id)
+      if (found) list.push(...found)
+    }
+    return list.length > 0 ? list : undefined
+  }, [annotationMap, turn])
   return (
     <div className="flex flex-col gap-4">
       {/* 每条真实用户消息都可撤回；编辑和单独撤销文件仍限定最后一轮。 */}
@@ -178,6 +180,8 @@ const TurnPanel = memo(function TurnPanel({ turn, vibe, sessionId, canRewindAnch
       />
       {/* 助手侧会话流（照抄 ZCode）：思考行 / 正文段 / 工具行按自然顺序平铺，无回合级折叠头 */}
       <AssistantTurnStream messages={turn.aiMessages} vibe={vibe} sessionId={sessionId} />
+      {/* 用户从侧聊显式提交回来的批注：摘录存在主会话行上，原文没了也照常显示 */}
+      {annotations && <AnnotationCards sessionId={sessionId} annotations={annotations} vibe={vibe} />}
     </div>
   )
 }, areTurnPanelPropsEqual)
@@ -263,12 +267,30 @@ function estimateOffsetFor(decision: ScrollRestoreDecision, sizes: number[]): nu
 export default function MessageList({ messages, isStreaming, sessionId, vibe, onResend }: MessageListProps) {
   const { t } = useTranslation()
   const agentActivity = useAgentActivity(sessionId, isStreaming)
+  // 批注随主会话行落库：撤回 / 压缩都不会丢，这里只是把它按原消息分好组
+  const annotations = useChatStore((s) => s.sessions.find((session) => session.id === sessionId)?.annotations)
+  const annotationMap = useMemo(() => groupAnnotationsByMessage(annotations ?? []), [annotations])
+  // 原消息已经不存在的批注没有可挂载的行：统一落在时间线尾部（卡片自带「链接已断」标记）
+  const orphanAnnotations = useMemo(() => {
+    if (!annotations || annotations.length === 0) return undefined
+    const known = new Set(messages.map((message) => message.id))
+    const list = annotations.filter((annotation) => !known.has(annotation.messageId))
+    return list.length > 0 ? list : undefined
+  }, [annotations, messages])
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const scrollRafRef = useRef<number | null>(null)
   const touchYRef = useRef<number | null>(null)
 
   const turns = useMemo(() => groupIntoTurns(messages), [messages])
+  const commandNotices = useMemo(() => {
+    const tasks = new Map<string, CommandTaskNotice>()
+    for (const message of messages) {
+      if (!message.isSubAgentNotice) continue
+      for (const task of parseCommandTaskNotices(message).tasks) tasks.set(task.id, task)
+    }
+    return tasks
+  }, [messages])
   const turnSizes = useMemo(() => turnSizeEstimates(turns), [turns])
 
   const [scrollPlan] = useState(() => planInitialScroll(turns, peekSessionScroll(sessionId)))
@@ -366,6 +388,48 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       getRowObserver().unobserve(node)
     }
   }, [getRowObserver])
+
+  // 搜索命中 / 会话目录点击：滚到目标消息所在的 turn。
+  // 目标可能还没水合进 turns（切会话后历史是异步拉的），虚拟行也可能还没挂载，
+  // 所以订阅请求 + 逐帧重试，直到真的把那一行对到视口顶部才消费掉请求。
+  useEffect(() => {
+    let raf = 0
+    let attempts = 0
+    const attempt = () => {
+      const request = peekMessageFocus()
+      if (!request || request.sessionId !== sessionId) return
+      const index = turnsRef.current.findIndex(
+        (turn) => turn.userMsg.id === request.messageId || turn.aiMessages.some((m) => m.id === request.messageId),
+      )
+      const el = scrollRef.current
+      if (index < 0 || !el) {
+        if (attempts++ < 30) raf = requestAnimationFrame(attempt)
+        return
+      }
+      const row = el.querySelector<HTMLElement>(`[data-turn-index="${index}"]`)
+      if (!row) {
+        virtualizer.scrollToIndex(index, { align: 'start' })
+        if (attempts++ < 30) raf = requestAnimationFrame(attempt)
+        return
+      }
+      clearMessageFocus()
+      // 定位是显式阅读动作：交出跟随权，否则下一帧流式/贴底逻辑会把视口拽回底部
+      followingRef.current = false
+      setAwayFromBottom(true)
+      programmaticUntilRef.current = Date.now() + 400
+      el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top
+    }
+    attempt()
+    const unsubscribe = subscribeMessageFocus(() => {
+      cancelAnimationFrame(raf)
+      attempts = 0
+      attempt()
+    })
+    return () => {
+      cancelAnimationFrame(raf)
+      unsubscribe()
+    }
+  }, [sessionId, turns, virtualizer])
 
   // 测高补偿裁决：following 中 / 恢复期 / 宽度重排窗内一律不补偿（贴底与补偿互不打架）；
   // 其余沿用「整行在视口上方才补偿」的口径，防止下方行长高把视口往下拽。
@@ -570,7 +634,10 @@ if (messages.length === 0) {
   // overflow-clip：根自身不可滚，且不再把内层 scroller 的内容高度传播给祖先
   // （传播会让外层 overflow-hidden 祖先也获得假 scrollHeight，bug 换层复发）
   return (
+    <CommandTaskNoticesContext.Provider value={commandNotices}>
     <div className="relative flex-1 min-h-0 flex flex-col overflow-clip">
+      {/* 划词追问入口：只认本时间线内的选区，弹出的按钮走 portal，不占布局 */}
+      <SelectionQuoteTrigger sessionId={sessionId} containerRef={scrollRef} />
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-4 pb-6">
         {/* 行距由每行自身的 pt-6 承载（rem，随字号缩放），两条分支共用，切换时总高不变 */}
         <div
@@ -594,6 +661,7 @@ if (messages.length === 0) {
                     sessionId={sessionId}
                     canRewindAnchor={turn.userMsg.id === rewindAnchorId}
                     onResend={onResend}
+                    annotationMap={annotationMap}
                   />
                 </div>
               ))
@@ -607,6 +675,7 @@ if (messages.length === 0) {
                     sessionId={sessionId}
                     canRewindAnchor={turn.userMsg.id === rewindAnchorId}
                     onResend={onResend}
+                    annotationMap={annotationMap}
                   />
                 </div>
               ))}
@@ -626,6 +695,7 @@ if (messages.length === 0) {
               sessionId={sessionId}
               canRewindAnchor={liveTurn.userMsg.id === rewindAnchorId}
               onResend={onResend}
+              annotationMap={annotationMap}
             />
           </div>
         )}
@@ -636,27 +706,13 @@ if (messages.length === 0) {
             <AgentStatusIndicator messages={messages} sessionId={sessionId} activity={agentActivity} vibe={vibe} />
           </div>
         )}
+        {orphanAnnotations && (
+          <div className="pt-6">
+            <AnnotationCards sessionId={sessionId} annotations={orphanAnnotations} vibe={vibe} />
+          </div>
+        )}
         <div ref={bottomRef} className="pt-6" />
       </div>
-      {/*
-        流式期间用户上翻时，顶部吸一条工作状态 —— 底部那条指示器已经被滚出视口，
-        没有它就没有任何进度可读。用 absolute 浮层而不是 sticky：sticky 会进滚动流，
-        虚拟列表的行高口径就多算一份。整条只在会话活动期间挂载，
-        两处耗时都取同一条活动消息的时间戳，重新挂载也保持同一起点。
-      */}
-      {agentActivity.active && (
-        <div
-          aria-hidden={!awayFromBottom}
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center gap-2.5 px-4 pb-3 pt-1.5 transition-opacity duration-200 ${
-            awayFromBottom ? 'opacity-100' : 'opacity-0'
-          } ${vibe ? 'bg-gradient-to-b from-black/60 to-transparent' : 'bg-gradient-to-b from-dark-surface/95 to-transparent'}`}
-        >
-          <AgentStatusIndicator messages={messages} sessionId={sessionId} activity={agentActivity} vibe={vibe} variant="dots" />
-          <span className={`font-mono text-[11px] tabular-nums ${vibe ? 'text-white/45' : 'text-dark-onSurfaceVariant/55'}`}>
-            {t('chat.stepCount', { count: tailTurnStepCount(messages) })}
-          </span>
-        </div>
-      )}
       {/* 流式期间用户上翻：底部中央悬浮「回到底部」按钮 */}
       {awayFromBottom && agentActivity.active && (
         <button
@@ -674,5 +730,6 @@ if (messages.length === 0) {
         </button>
       )}
     </div>
+    </CommandTaskNoticesContext.Provider>
   )
 }

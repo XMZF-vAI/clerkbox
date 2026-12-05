@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, CircleAlert, ExternalLink, Globe, Loader2, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, CircleAlert, ExternalLink, Globe, History, Loader2, RotateCw, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { useStore } from 'zustand'
 import { ipc } from '../../lib/ipc-client'
+import { browserRecentPages, committedBrowserPage, EMPTY_RECENT_PAGES } from './browser-recent-pages'
+import BrowserViewportToolbar, { useWorkbenchTabId } from './BrowserViewportToolbar'
 
 /** webview 元素上我们实际用到的最小能力面（避免在渲染层引入 electron 类型） */
 interface WebviewEl extends HTMLElement {
@@ -13,6 +16,8 @@ interface WebviewEl extends HTMLElement {
   getURL(): string
   canGoBack(): boolean
   canGoForward(): boolean
+  /** 设备预览与导出要把 guest id 报给主进程，主进程据此确认 guest 归属 */
+  getWebContentsId?(): number
 }
 
 // 常规桌面 Chrome UA：部分站点会因 Electron UA 拒绝渲染
@@ -49,14 +54,24 @@ export default function BrowserPanel({
   initialUrl,
   active,
   onOpenNewTab,
+  sessionId,
 }: {
   vibe?: boolean
   initialUrl?: string
   active: boolean
   onOpenNewTab?: (url: string) => void
+  sessionId?: string
 }) {
   const { t } = useTranslation()
+  // A background navigation still belongs to the conversation that opened this tab.
+  const historySessionId = useRef(sessionId).current
+  const recentPages = useStore(browserRecentPages, (state) => (
+    state.groups.find((group) => group.sessionId === historySessionId)?.urls ?? EMPTY_RECENT_PAGES
+  ))
   const webviewRef = useRef<WebviewEl | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  // 视口选择按标签保存：WorkbenchPanel 没传 tab.id，从标签按钮的 data-panel-tab 反查
+  const tabId = useWorkbenchTabId(rootRef)
   const addressRef = useRef<HTMLInputElement>(null)
   const [input, setInput] = useState(initialUrl || '')
   const [currentUrl, setCurrentUrl] = useState('')
@@ -92,6 +107,13 @@ export default function BrowserPanel({
       setLoading(false)
       syncNavState()
     }
+    const onCommittedNavigation = (event: Event) => {
+      const navigation = event as Event & { url?: string; isMainFrame?: boolean; httpResponseCode?: number }
+      if (navigation.type === 'did-navigate-in-page' && navigation.isMainFrame !== true) return
+      onNavEnd()
+      const url = committedBrowserPage(navigation)
+      if (historySessionId && url) browserRecentPages.getState().record(historySessionId, url)
+    }
     // 拦截非 http(s) 跳转（页面内链接指向 file:// 等协议时阻止）
     const onWillNavigate = (e: Event) => {
       const url = (e as Event & { url?: string }).url || ''
@@ -109,20 +131,20 @@ export default function BrowserPanel({
     wv.addEventListener('dom-ready', onDomReady)
     wv.addEventListener('did-start-loading', onNavStart)
     wv.addEventListener('did-stop-loading', onNavEnd)
-    wv.addEventListener('did-navigate', onNavEnd)
-    wv.addEventListener('did-navigate-in-page', onNavEnd)
+    wv.addEventListener('did-navigate', onCommittedNavigation)
+    wv.addEventListener('did-navigate-in-page', onCommittedNavigation)
     wv.addEventListener('will-navigate', onWillNavigate)
     wv.addEventListener('did-fail-load', onLoadFailed)
     return () => {
       wv.removeEventListener('dom-ready', onDomReady)
       wv.removeEventListener('did-start-loading', onNavStart)
       wv.removeEventListener('did-stop-loading', onNavEnd)
-      wv.removeEventListener('did-navigate', onNavEnd)
-      wv.removeEventListener('did-navigate-in-page', onNavEnd)
+      wv.removeEventListener('did-navigate', onCommittedNavigation)
+      wv.removeEventListener('did-navigate-in-page', onCommittedNavigation)
       wv.removeEventListener('will-navigate', onWillNavigate)
       wv.removeEventListener('did-fail-load', onLoadFailed)
     }
-  }, [onOpenNewTab, syncNavState])
+  }, [historySessionId, syncNavState])
 
   useEffect(() => {
     if (!active || !onOpenNewTab) return
@@ -166,7 +188,7 @@ export default function BrowserPanel({
   }`
 
   return (
-    <div className="flex h-full min-h-0 flex-col" onKeyDown={(event) => {
+    <div ref={rootRef} className="flex h-full min-h-0 flex-col" onKeyDown={(event) => {
       if (active && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l') {
         event.preventDefault()
         addressRef.current?.focus()
@@ -174,7 +196,7 @@ export default function BrowserPanel({
       }
     }}>
       {/* 工具栏 */}
-      <div className={`flex items-center gap-1 px-2 py-1.5 border-b ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
+      <div className="flex items-center gap-1 px-2 pt-1.5 pb-1">
         <button type="button" className={iconBtn} disabled={!ready || !canBack} onClick={() => webviewRef.current?.goBack()} aria-label={t('workbench.browserBack')} title={t('workbench.browserBack')}>
           <ArrowLeft size={15} />
         </button>
@@ -217,6 +239,11 @@ export default function BrowserPanel({
         </button>
       </div>
 
+      {/* 设备预览与导出：视口选择按标签保存，切标签 / 切会话回来仍然生效 */}
+      <div className={`flex items-center gap-1 border-b px-2 pb-1.5 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
+        <BrowserViewportToolbar tabId={tabId} webviewRef={webviewRef} vibe={vibe} />
+      </div>
+
       {/* 页面区 */}
       <div className="relative min-h-0 flex-1">
         <webview
@@ -237,11 +264,35 @@ export default function BrowserPanel({
             <button type="button" onClick={() => navigate(loadError.url || input || currentUrl || navSrc)} className="md-focus flex min-h-9 shrink-0 items-center gap-2 rounded-md3-sm border border-dark-onSurfaceVariant/20 px-4 py-2 hover:bg-dark-surfaceContainerHigh transition-colors"><RotateCw size={14} aria-hidden />{t('common.retry')}</button>
           </div>
         )}
-        {!currentUrl && !loading && !loadError && (
-          <div className={`pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center text-ui-sm leading-relaxed ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
-            <Globe size={28} aria-hidden />
-            <span>{t('workbench.browserEmpty')}</span>
-          </div>
+        {(!currentUrl || currentUrl === 'about:blank') && !loading && !loadError && (
+          historySessionId && recentPages.length > 0 ? (
+            <section aria-label={t('workbench.browserRecentPages')} className="absolute inset-0 overflow-y-auto px-4 py-5">
+              <div className={`mx-auto max-w-md ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
+                <h3 className="mb-2 flex items-center gap-2 px-2 text-ui-xs font-medium">
+                  <History size={15} aria-hidden />
+                  {t('workbench.browserRecentPages')}
+                </h3>
+                <ul className={`divide-y border-y ${vibe ? 'divide-white/10 border-white/10' : 'divide-dark-onSurfaceVariant/10 border-dark-onSurfaceVariant/10'}`}>
+                  {recentPages.map((url) => (
+                    <li key={url} className="flex min-w-0 items-center gap-1 py-0.5">
+                      <button type="button" onClick={() => navigate(url)} title={url} className={`md-focus flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md3-sm px-2 text-left text-ui-xs ${vibe ? 'hover:bg-white/10 hover:text-white' : 'hover:bg-dark-surfaceContainerHigh hover:text-dark-onSurface'}`}>
+                        <Globe size={14} className="shrink-0 opacity-60" aria-hidden />
+                        <span className="truncate">{url.replace(/^https?:\/\//, '')}</span>
+                      </button>
+                      <button type="button" onClick={() => browserRecentPages.getState().remove(historySessionId, url)} className={iconBtn} aria-label={t('workbench.browserRemoveRecentPage', { url })} title={t('workbench.browserRemoveRecentPage', { url })}>
+                        <X size={14} aria-hidden />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </section>
+          ) : (
+            <div className={`pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center text-ui-sm leading-relaxed ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
+              <Globe size={28} aria-hidden />
+              <span>{t('workbench.browserEmpty')}</span>
+            </div>
+          )
         )}
       </div>
     </div>

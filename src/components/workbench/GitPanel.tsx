@@ -20,11 +20,25 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Sparkles,
+  X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
+import { useSettingsStore } from '../../stores/settings-store'
+import {
+  buildCommitDiffText,
+  computeCommitFingerprint,
+  decideMessageOverwrite,
+  hasModelConfig,
+  isStaleCommitResult,
+  requestCommitMessage,
+  sanitizeDiffForPrompt,
+} from '../../lib/commit-message'
 import type { GitDiffResult, GitFileChange, GitStatusSummary } from '../../types/ipc'
 import DiffView from '../git/DiffView'
+import WorktreePanel from '../git/WorktreePanel'
+import { useChatStore } from '../../stores/chat-store'
 import { emitGitRefresh, useGitStatus } from '../git/use-git'
 
 type SourceId = 'unstaged' | 'staged'
@@ -87,6 +101,14 @@ function KindBadge({ change }: { change: GitFileChange }) {
 
 // ── 提交弹窗 ──
 
+/** 生成说明的提示态（都只是提示，生成永不代替用户提交） */
+type GenerateNotice =
+  | { kind: 'noModel' }
+  | { kind: 'nothing' }
+  | { kind: 'truncated' }
+  | { kind: 'kept' }
+  | { kind: 'failed'; error: string }
+
 function CommitDialog({
   workDir,
   changes,
@@ -101,8 +123,37 @@ function CommitDialog({
   const [selected, setSelected] = useState<Set<string>>(() => new Set(changes.map((c) => c.path)))
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
+  const [generating, setGenerating] = useState(false)
+  const [notice, setNotice] = useState<GenerateNotice | null>(null)
   const messageRef = useRef<HTMLTextAreaElement>(null)
   const dialogRef = useModalAccessibility(() => { if (!busy) onClose() }, messageRef)
+
+  // ── 生成说明的竞态守卫 ──
+  // 输入框当前值与「上一次生成结果」都放 ref：响应到达时读的是**此刻**的真实值，
+  // 而不是发起那次点击时闭包里的旧值——否则慢响应会覆盖用户刚敲的字。
+  const messageValueRef = useRef('')
+  const lastGeneratedRef = useRef<string | null>(null)
+  /** 单调递增序号：每次发起 / 取消 / 输入变更都 +1，对不上的响应一律作废 */
+  const serialRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
+  const inputsRef = useRef({ workDir, selected })
+  inputsRef.current = { workDir, selected }
+
+  const selectedKey = useMemo(() => [...selected].sort().join('\n'), [selected])
+
+  // 目录或勾选变了：在途结果对应的已不是现在的输入，立刻中止并作废
+  useEffect(() => {
+    serialRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+    setGenerating(false)
+  }, [workDir, selectedKey])
+
+  // 弹窗卸载：别让慢响应回来写一个已经不存在的输入框
+  useEffect(() => () => {
+    serialRef.current += 1
+    abortRef.current?.abort()
+  }, [])
 
   const allSelected = selected.size === changes.length
   const toggleAll = () => {
@@ -115,6 +166,88 @@ function CommitDialog({
       else next.add(path)
       return next
     })
+  }
+
+  const cancelGeneration = () => {
+    serialRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+    setGenerating(false)
+  }
+
+  /**
+   * 生成提交说明：只填输入框，绝不提交。
+   * 每次发起都换一个序号 + AbortController，响应回来先过「序号 + 指纹」双闸再决定写不写。
+   */
+  const generate = async () => {
+    // 防连点：上一次还没结束就忽略
+    if (generating || abortRef.current) return
+    const paths = [...selected]
+    if (paths.length === 0) return
+    const settings = useSettingsStore.getState()
+    const modelSettings = {
+      model: settings.model,
+      baseUrl: settings.baseUrl,
+      apiKey: settings.apiKey,
+      apiCompat: settings.apiCompat,
+      directFetch: settings.directFetch,
+    }
+    if (!hasModelConfig(modelSettings)) {
+      setNotice({ kind: 'noModel' })
+      return
+    }
+
+    serialRef.current += 1
+    const serial = serialRef.current
+    const controller = new AbortController()
+    abortRef.current = controller
+    setGenerating(true)
+    setNotice(null)
+
+    let diffText = ''
+    try {
+      const files = await ipc.gitGetCommitDiff(workDir, paths)
+      if (serial !== serialRef.current || controller.signal.aborted) return
+      const built = buildCommitDiffText(files)
+      if (!built.hasChange) {
+        setNotice({ kind: 'nothing' })
+        return
+      }
+      if (built.truncated) setNotice({ kind: 'truncated' })
+      // 脱敏：当前 apiKey 逐字替换 + 常见密钥形态兜底 + 系统信封防伪
+      diffText = sanitizeDiffForPrompt(built.text, [modelSettings.apiKey])
+      const generated = await requestCommitMessage(modelSettings, diffText, controller.signal)
+
+      // 指纹 = 目录 + 勾选 + 实际发出去的 diff；与「此刻的输入」对不上就是过期结果
+      const requestFingerprint = computeCommitFingerprint(workDir, paths, diffText)
+      const currentFingerprint = computeCommitFingerprint(
+        inputsRef.current.workDir,
+        [...inputsRef.current.selected],
+        diffText,
+      )
+      if (isStaleCommitResult(
+        { serial, fingerprint: requestFingerprint },
+        { serial: serialRef.current, fingerprint: currentFingerprint },
+      )) return
+
+      // 手写内容保护：输入框里有用户自己敲的字时只提示、不覆盖
+      if (decideMessageOverwrite(messageValueRef.current, lastGeneratedRef.current) === 'keep') {
+        setNotice({ kind: 'kept' })
+        return
+      }
+      lastGeneratedRef.current = generated
+      messageValueRef.current = generated
+      setMessage(generated)
+    } catch (err) {
+      // 被取消 / 被更新的请求顶掉：静默丢弃，不弹错误
+      if (serial !== serialRef.current || controller.signal.aborted) return
+      setNotice({ kind: 'failed', error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      if (serial === serialRef.current) {
+        abortRef.current = null
+        setGenerating(false)
+      }
+    }
   }
 
   const submit = async () => {
@@ -186,16 +319,37 @@ function CommitDialog({
             ref={messageRef}
             aria-label={t('git.commitMessagePlaceholder')}
             value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            onChange={(e) => { messageValueRef.current = e.target.value; setMessage(e.target.value) }}
             placeholder={t('git.commitMessagePlaceholder')}
             rows={3}
             className="md-focus mt-4 w-full resize-none rounded-md3-md border border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer px-3 py-2 text-ui-sm outline-none focus:border-md-primary/50 placeholder:text-dark-onSurfaceVariant/40"
           />
+          {notice && (
+            <p
+              role={notice.kind === 'failed' ? 'alert' : 'status'}
+              className="mt-2 break-all rounded-md3-sm bg-dark-surfaceContainerHigh px-2.5 py-1.5 text-ui-xs text-dark-onSurfaceVariant"
+            >
+              {notice.kind === 'noModel' && t('git.generateNoModel')}
+              {notice.kind === 'nothing' && t('git.generateNothing')}
+              {notice.kind === 'truncated' && t('git.generateTruncated')}
+              {notice.kind === 'kept' && t('git.generateKeptManual')}
+              {notice.kind === 'failed' && t('git.generateFailed', { error: notice.error })}
+            </p>
+          )}
           {failure && (
             <p role="alert" className="mt-2 break-all rounded-md3-sm bg-md-error/10 px-2.5 py-1.5 text-ui-xs text-md-error">{failure}</p>
           )}
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 py-4 border-t border-dark-onSurfaceVariant/10">
+          <button
+            type="button"
+            onClick={() => { if (generating) cancelGeneration(); else void generate() }}
+            disabled={busy || (!generating && selected.size === 0)}
+            className="md-focus mr-auto flex min-h-9 items-center gap-1.5 rounded-md3-sm px-3 py-2 text-ui-xs text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh transition-colors disabled:opacity-40"
+          >
+            {generating ? <X size={13} /> : <Sparkles size={13} />}
+            {generating ? t('git.generateCancel') : t('git.generateMessage')}
+          </button>
           <button
             type="button"
             onClick={onClose}
@@ -326,6 +480,7 @@ export default function GitPanel({
 }) {
   const { t } = useTranslation()
   const { data, loading, error, refresh } = useGitStatus(workDir)
+  const activeSessionId = useChatStore((s) => s.activeSessionId)
   const [source, setSource] = useState<SourceId>('unstaged')
   const [expanded, setExpanded] = useState<string | null>(null)
   const [diffs, setDiffs] = useState<Record<string, GitDiffResult | 'loading'>>({})
@@ -476,6 +631,7 @@ export default function GitPanel({
       </div>
 
       {/* 分支行 */}
+      <WorktreePanel sessionId={activeSessionId} />
       {summary?.isRepository && (
         <div
           className={`flex h-8 shrink-0 items-center gap-2 border-b px-3 text-ui-xs ${

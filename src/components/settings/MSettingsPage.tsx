@@ -1,7 +1,7 @@
 import { useState, useEffect, useId, useRef } from 'react'
 import {
-  Cpu, Palette, RotateCcw, Check, AlertCircle, Info, ChevronRight, Settings as SettingsIcon,
-  User, Languages, FileText, Plug, ArrowLeft, Smartphone, Monitor, LogIn, ExternalLink,
+  Cpu, Palette, RotateCcw, Check, AlertCircle, ChevronRight, Settings, X,
+  User, Languages, ArrowLeft, Monitor, LogIn, ExternalLink,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
@@ -11,15 +11,21 @@ import { MACARON_PRESETS, schemeSwatches, UI_SCALE_OPTIONS } from '../../lib/the
 import { SUPPORTED_LANGUAGES } from '../../i18n'
 import ProvidersSection from './ProvidersSection'
 import McpSection from './McpSection'
+import PluginBundlesSection from './PluginBundlesSection'
+import SessionHooksSection from './SessionHooksSection'
+import DocumentToolsSection from './DocumentToolsSection'
+import WorkspaceTargetsSection from './WorkspaceTargetsSection'
 import TokenUsageStats from './TokenUsageStats'
+import SettingsSearch, { SETTINGS_SEARCH_HIGHLIGHT_CLASS, useSettingsSearchNavigation, type SettingsSearchDestination } from './SettingsSearch'
+import { SETTINGS_GROUPS, SETTINGS_ICONS, type SettingsTab as Tab } from './settings-navigation'
+import AgentSettingsSection from './AgentSettingsSection'
+import ShortcutsSection from './ShortcutsSection'
 import ConfirmDialog from '../ui/ConfirmDialog'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 import { ipc } from '../../lib/ipc-client'
 
 import APP_ICON from '../../assets/icon.png'
 import JOULE_MARK from '../../assets/joule-mark.png'
-
-type Tab = 'api' | 'mcp' | 'general' | 'appearance' | 'account' | 'about'
 
 const THEME_LABEL_KEY: Record<string, string> = {
   light: 'settings.appearance.light',
@@ -70,8 +76,14 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
   const [showResetConfirmation, setShowResetConfirmation] = useState(false)
   const titleId = useId()
   const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const inDetail = tabStack.length > 0
+  const { contentRef, searchRef, setDestination } = useSettingsSearchNavigation(inDetail ? activeTab : 'root')
   const dialogRef = useModalAccessibility(() => {
-    if (tabStack.length > 0) setTabStack([])
+    if (searchRef.current?.dismiss()) return
+    if (inDetail) {
+      setDestination(null)
+      setTabStack([])
+    }
     else onClose()
   }, closeButtonRef)
 
@@ -110,45 +122,27 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
   }
 
   const openTab = (tab: Tab) => {
+    setDestination(null)
     setActiveTab(tab)
     setTabStack((prev) => [...prev, tab])
   }
 
   const goBack = () => {
+    setDestination(null)
     setTabStack((prev) => prev.slice(0, -1))
   }
 
-  // ── 列表分组（仿 Android 设置的多组卡片） ──
-  const groups: { key: string; items: { tab: Tab; icon: typeof Cpu; label: string; hint: string }[] }[] = [
-    {
-      key: 'model',
-      items: [
-        { tab: 'api', icon: Cpu, label: t('settings.tabs.api'), hint: activeLabel },
-        { tab: 'mcp', icon: Plug, label: t('settings.tabs.mcp'), hint: t('settings.mcpListHint') },
-      ],
-    },
-    {
-      key: 'app',
-      items: [
-        { tab: 'general', icon: SettingsIcon, label: t('settings.tabs.general'), hint: t('settings.generalTitleHint') },
-        { tab: 'appearance', icon: Palette, label: t('settings.tabs.appearance'), hint: t('settings.appearance.themeMode') },
-      ],
-    },
-    {
-      key: 'account',
-      items: [
-        { tab: 'account', icon: User, label: t('settings.tabs.account'), hint: t('settings.accountMobileOnlyHint') },
-      ],
-    },
-    {
-      key: 'system',
-      items: [
-        { tab: 'about', icon: Info, label: t('settings.tabs.about'), hint: `v${__APP_VERSION__}` },
-      ],
-    },
-  ]
+  const goToSearchResult = (destination: SettingsSearchDestination) => {
+    if (destination.tab !== 'root') openTab(destination.tab)
+    setDestination(destination)
+  }
 
-  const inDetail = tabStack.length > 0
+  const listDetails: Partial<Record<Tab, string>> = {
+    api: activeLabel,
+    appearance: t(THEME_LABEL_KEY[settings.theme] ?? THEME_LABEL_KEY.system),
+    account: t('settings.accountMobileOnlyHint'),
+    about: `v${__APP_VERSION__}`,
+  }
 
   return (
     <div
@@ -173,7 +167,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
           </button>
         ) : (
           <div className="w-11 h-11 flex items-center justify-center text-md-primary">
-            <Smartphone size={20} />
+            <Settings size={20} aria-hidden />
           </div>
         )}
         <h2 id={titleId} className="flex-1 text-ui-base font-semibold truncate">
@@ -187,38 +181,49 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
           title={t('common.close')}
           className="w-11 h-11 flex items-center justify-center rounded-md3-sm hover:bg-dark-surfaceContainerHigh transition-colors text-dark-onSurfaceVariant"
         >
-          <span className="text-ui-xl leading-none">×</span>
+          <X size={20} aria-hidden />
         </button>
       </div>
 
+      {!inDetail && (
+        <div className="relative z-10 shrink-0 bg-dark-surface px-3 pt-3">
+          <SettingsSearch ref={searchRef} mobile electron={isElectronMode} onSelect={goToSearchResult} />
+        </div>
+      )}
+
       {/* 内容区：根列表 / 详情 二选一 */}
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain bg-dark-surface">
+      <div ref={contentRef} className={`flex-1 min-h-0 overflow-y-auto overscroll-contain bg-dark-surface ${SETTINGS_SEARCH_HIGHLIGHT_CLASS}`}>
         {!inDetail ? (
-          <div className="px-3 py-4 space-y-6">
-            {groups.map((group) => (
-              <section key={group.key} className="overflow-hidden rounded-md3-lg border border-dark-onSurfaceVariant/10">
-                {group.items.map((item, idx) => (
+          <div className="mx-auto max-w-screen-md space-y-6 px-4 py-5">
+            {SETTINGS_GROUPS.map((group) => (
+              <section key={group.key} className="space-y-1.5">
+                <h3 className="px-2 text-ui-xs font-semibold text-dark-onSurfaceVariant">{t(`settings.navigationGroups.${group.key}`)}</h3>
+                <div className="divide-y divide-dark-onSurfaceVariant/10 rounded-md3-sm border border-dark-onSurfaceVariant/15">
+                {group.tabs.map((tab) => {
+                  const Icon = SETTINGS_ICONS[tab]
+                  return (
                   <button
-                    key={item.tab}
+                    key={tab}
                     type="button"
-                    onClick={() => openTab(item.tab)}
-                    className={`md-focus w-full flex items-center gap-3 px-4 py-4 bg-dark-surface transition-colors hover:bg-dark-surfaceContainer active:bg-dark-surfaceContainerHigh text-left ${
-                      idx === 0 ? 'rounded-t-md3-md' : ''
-                    } ${idx === group.items.length - 1 ? 'rounded-b-md3-md' : 'border-b border-dark-onSurfaceVariant/5'}`}
+                    onClick={() => openTab(tab)}
+                    className="md-focus flex min-h-14 w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-dark-surfaceContainer active:bg-dark-surfaceContainerHigh"
                   >
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md3-sm bg-dark-surfaceContainer text-dark-onSurfaceVariant" aria-hidden><item.icon size={18} /></span>
+                    <Icon size={18} className="shrink-0 text-md-primary" aria-hidden />
                     <div className="flex-1 min-w-0">
-                      <div className="text-ui-sm font-medium text-dark-onSurface truncate">{item.label}</div>
-                      <div className="text-ui-xs text-dark-onSurfaceVariant/70 truncate mt-0.5">{item.hint}</div>
+                      <div className="text-ui-sm font-medium text-dark-onSurface">{t(`settings.tabs.${tab}`)}</div>
+                      <div className="mt-0.5 break-words text-ui-xs text-dark-onSurfaceVariant">{listDetails[tab] ?? t(`settings.sectionDescriptions.${tab}`)}</div>
                     </div>
-                    <ChevronRight size={18} className="text-dark-onSurfaceVariant/40 flex-shrink-0" />
+                    <ChevronRight size={16} className="shrink-0 text-dark-onSurfaceVariant" aria-hidden />
                   </button>
-                ))}
+                  )
+                })}
+                </div>
               </section>
             ))}
             {/* 重置按钮：作为单独一项卡片 */}
             <section>
               <button
+                data-settings-search-target="reset"
                 type="button"
                 onClick={() => setShowResetConfirmation(true)}
                 className="w-full flex items-center gap-3 px-4 py-3.5 bg-dark-surfaceContainer rounded-md3-md transition-colors active:bg-dark-surfaceContainerHigh text-left"
@@ -230,11 +235,11 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
           </div>
         ) : (
           <div className="px-4 py-5 max-w-screen-md mx-auto">
-            <p className="mb-5 border-b border-dark-onSurfaceVariant/10 pb-4 text-ui-sm leading-relaxed text-dark-onSurfaceVariant">{t(`settings.sectionDescriptions.${activeTab}`)}</p>
+            <p data-settings-search-target="section" tabIndex={-1} className="mb-5 border-b border-dark-onSurfaceVariant/10 pb-4 text-ui-sm leading-relaxed text-dark-onSurfaceVariant">{t(`settings.sectionDescriptions.${activeTab}`)}</p>
             {/* 详情：与桌面 SettingsPage 完全一致，只是放在滚动容器内 */}
             {activeTab === 'api' && (
               <div className="space-y-5">
-                <div className="flex flex-wrap items-center gap-3 px-4 py-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                <div data-settings-search-target="api-connection" tabIndex={-1} className="flex flex-wrap items-center gap-3 px-4 py-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                   <Cpu size={16} className="text-md-primary flex-shrink-0" />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
@@ -264,15 +269,21 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                 {testStatus === 'error' && (
                   <span role="alert" className="flex items-center gap-1 text-ui-sm text-md-error max-w-full truncate"><AlertCircle size={14} /> {testError}</span>
                 )}
-                <ProvidersSection />
+                <div data-settings-search-target="providers" tabIndex={-1}><ProvidersSection /></div>
               </div>
             )}
 
             {activeTab === 'mcp' && <McpSection />}
+            {activeTab === 'plugins' && (
+              <div className="space-y-6">
+                <PluginBundlesSection />
+                <SessionHooksSection />
+              </div>
+            )}
 
             {activeTab === 'general' && (
               <div className="space-y-5">
-                <div>
+                <div data-settings-search-target="language">
                   <label className="flex items-center gap-2 text-ui-sm font-medium mb-2">
                     <Languages size={14} />
                     {t('settings.general.languageTitle')}
@@ -297,39 +308,9 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
-                  <div className="flex items-center gap-2">
-                    <FileText size={14} className="text-md-primary flex-shrink-0" />
-                    <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.agentsMdTitle')}</span>
-                  </div>
-                  <p className="text-ui-xs text-dark-onSurfaceVariant/70 leading-relaxed">
-                    {t('settings.general.agentsMdDesc')}
-                  </p>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.agentsMdEnabled}
-                      onChange={(e) => settings.updateSettings({ agentsMdEnabled: e.target.checked })}
-                      className="accent-md-primary"
-                    />
-                    <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.agentsMdToggle')}</span>
-                  </label>
-                  {settings.agentsMdEnabled && (
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={settings.claudeMdCompat}
-                        onChange={(e) => settings.updateSettings({ claudeMdCompat: e.target.checked })}
-                        className="accent-md-primary"
-                      />
-                      <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.claudeMdCompat')}</span>
-                    </label>
-                  )}
-                </div>
-
                 {/* 窗口与托盘（窄屏桌面窗口可见；WebUI 浏览器模式隐藏） */}
                 {isElectronMode && (
-                  <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                  <div data-settings-search-target="tray" tabIndex={-1} className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                     <div className="flex items-center gap-2">
                       <Monitor size={14} className="text-md-primary flex-shrink-0" />
                       <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.trayTitle')}</span>
@@ -392,13 +373,20 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 )}
 
-                <TokenUsageStats />
               </div>
+            )}
+
+            {activeTab === 'agent' && <AgentSettingsSection desktop={isElectronMode} />}
+            {activeTab === 'documentTools' && <DocumentToolsSection />}
+            {activeTab === 'workspaceTargets' && <WorkspaceTargetsSection />}
+            {activeTab === 'shortcuts' && <ShortcutsSection />}
+            {activeTab === 'usage' && (
+              <div data-settings-search-target="token-usage" tabIndex={-1}><TokenUsageStats /></div>
             )}
 
             {activeTab === 'appearance' && (
               <div className="space-y-6">
-                <div>
+                <div data-settings-search-target="theme">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.themeMode')}</label>
                   <div className="flex gap-2">
                     {(['light', 'dark', 'system'] as const).map((theme) => (
@@ -418,7 +406,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="font">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.fontTitle')}</label>
                   <div className="flex gap-2">
                     {(['default', 'serif'] as const).map((font) => (
@@ -438,7 +426,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="ui-scale">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.uiScaleTitle')}</label>
                   <p className="text-ui-xs text-dark-onSurfaceVariant/60 mt-0.5 mb-2">
                     {t('settings.appearance.uiScaleDesc')}
@@ -462,7 +450,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="colors">
                   <label className="text-ui-sm font-medium block">{t('settings.appearance.macaronTitle')}</label>
                   <p className="text-ui-xs text-dark-onSurfaceVariant/60 mt-0.5 mb-3">
                     {t('settings.appearance.macaronDesc')}
@@ -545,7 +533,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
             {activeTab === 'account' && (
               <div className="space-y-4">
                 {/* Joule 账号：紧凑状态卡 + 仪表盘入口 */}
-                <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                <div data-settings-search-target="joule" tabIndex={-1} className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                   <div className="flex items-center gap-2">
                     <img src={JOULE_MARK} alt="" className="w-[15px] h-[15px] rounded-[4px] flex-shrink-0" />
                     <span className="text-ui-sm font-medium text-dark-onSurface">{t('joule.accountTitle')}</span>

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   MessageSquare,
   Settings,
@@ -20,6 +20,8 @@ import {
   Search,
   CircleHelp,
   Bot,
+  Archive,
+  ArchiveRestore,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useChatStore } from '../../stores/chat-store'
@@ -27,6 +29,7 @@ import ConfirmDialog from '../ui/ConfirmDialog'
 import RemoteAccessDialog from '../remote/RemoteAccessDialog'
 import BotsDialog from '../bots/BotsDialog'
 import ModeToggle from './ModeToggle'
+import SessionDetailsCard from './SessionDetailsCard'
 import { isWebUIMode } from '../../lib/ipc-client'
 import { isCloudRemoteMode } from '../../remote/browser'
 
@@ -38,6 +41,7 @@ import { useScheduledTasksStore } from '../../stores/scheduled-tasks-store'
 import { useAccountStore, avatarColorFor, initialOf } from '../../stores/account-store'
 import { useIsMobile } from '../../hooks/use-mobile'
 import { formatShortcut } from '../../lib/commands'
+import { filterArchivedSessions } from '../../lib/session-archive'
 import { usePermissionStore } from '../../stores/permission-store'
 import { useInteractiveStore } from '../../stores/interactive-store'
 
@@ -51,13 +55,15 @@ interface SidebarProps {
 export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
   const { t } = useTranslation()
   const cloudRemote = isCloudRemoteMode()
-  const { sessions, activeSessionId, createSession, setActiveSession, deleteSession } = useChatStore(
+  const { sessions, activeSessionId, createSession, setActiveSession, deleteSession, archiveSession, restoreSession } = useChatStore(
     useShallow((s) => ({
       sessions: s.sessions,
       activeSessionId: s.activeSessionId,
       createSession: s.createSession,
       setActiveSession: s.setActiveSession,
       deleteSession: s.deleteSession,
+      archiveSession: s.archiveSession,
+      restoreSession: s.restoreSession,
     }))
   )
   // 智能体提交的定时任务提案：确认入口在定时任务页，这里只做计数提醒
@@ -72,11 +78,55 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
   const accountLoggedIn = useAccountStore((s) => s.loggedIn)
   const accountUser = useAccountStore((s) => s.user)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  // ── 归档列表：默认收起，展开后可搜索并逐条恢复 ──
+  const [showArchived, setShowArchived] = useState(false)
+  const [archiveQuery, setArchiveQuery] = useState('')
+  const [archiveNotice, setArchiveNotice] = useState<string | null>(null)
   // ── 任务列表分组：每个 workingDir 一组；null/空 workingDir 归到「默认」组 ──
   // 每组独立折叠状态：Set 里存的是"已折叠"的分组 key，不在 Set 内 = 展开（默认）
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
   // 手机端布局开关：账户入口据此禁用（Hook 必须在组件顶层调用，不能放进事件回调）
   const isMobile = useIsMobile()
+  const sessionDetailsEnabled = !isMobile && !collapsed
+  const sessionDetailsId = useId()
+  const [sessionDetails, setSessionDetails] = useState<{ id: string; anchor: HTMLButtonElement } | null>(null)
+  const detailsTimer = useRef<number | undefined>(undefined)
+  const detailsCardHovered = useRef(false)
+  const cancelDetailsTimer = useCallback(() => window.clearTimeout(detailsTimer.current), [])
+  const dismissSessionDetails = useCallback(() => {
+    cancelDetailsTimer()
+    detailsCardHovered.current = false
+    setSessionDetails(null)
+  }, [cancelDetailsTimer])
+  const showSessionDetails = (id: string, anchor: HTMLButtonElement) => {
+    if (!sessionDetailsEnabled) return
+    cancelDetailsTimer()
+    setSessionDetails((current) => current?.id === id ? current : null)
+    detailsTimer.current = window.setTimeout(() => {
+      if (anchor.isConnected) setSessionDetails({ id, anchor })
+    }, 300)
+  }
+  const scheduleDetailsDismissal = () => {
+    cancelDetailsTimer()
+    detailsTimer.current = window.setTimeout(dismissSessionDetails, 150)
+  }
+
+  useEffect(() => cancelDetailsTimer, [cancelDetailsTimer])
+  useEffect(() => {
+    if (!sessionDetailsEnabled) {
+      dismissSessionDetails()
+      return
+    }
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') dismissSessionDetails()
+    }
+    window.addEventListener('keydown', handleEscape)
+    window.addEventListener('resize', dismissSessionDetails)
+    return () => {
+      window.removeEventListener('keydown', handleEscape)
+      window.removeEventListener('resize', dismissSessionDetails)
+    }
+  }, [sessionDetailsEnabled, dismissSessionDetails])
 
   // ── 远程访问弹窗（WebUI 与 IM 机器人的入口都搬进了弹窗，侧栏只管开关）──
   const [remoteAccessOpen, setRemoteAccessOpen] = useState(false)
@@ -89,7 +139,9 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
   //   - 组内按 updatedAt 降序；分组按组内最近活跃时间戳降序
   // 排除空会话：未发过消息的不算"任务"（与历史行为一致）
   const groups = useMemo(() => {
-    const visible = sessions.filter((s) => s.messages.length > 0)
+    // 归档会话不进任务列表：它们在下方可搜索的归档区里单独呈现
+    // 划词侧聊不是「任务」：它的入口在原文里，侧栏不该再列一条
+    const visible = sessions.filter((s) => s.kind !== 'side' && s.messages.length > 0 && typeof s.archivedAt !== 'number')
     const byKey = new Map<string, { key: string; label: string; sessions: typeof visible }>()
     for (const s of visible) {
       const dir = (s.workingDir || '').trim()
@@ -109,7 +161,21 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
   }, [sessions, t])
 
   const activeGroupKey = sessions.find((session) => session.id === activeSessionId)?.workingDir?.trim() || 'default'
-  // 仅在切换任务/工作目录时自动展开；流式消息更新不能反复展开用户刚折叠的分组。
+  const archivedCount = useMemo(() => sessions.filter((s) => s.kind !== 'side' && typeof s.archivedAt === 'number').length, [sessions])
+  const archivedSessions = useMemo(() => filterArchivedSessions(sessions.filter((s) => s.kind !== 'side'), archiveQuery), [sessions, archiveQuery])
+
+  const handleArchive = async (id: string) => {
+    dismissSessionDetails()
+    const result = await archiveSession(id)
+    // 运行中的会话拒绝归档：任务入口不能突然从列表里消失，用户会失去停止它的入口
+    setArchiveNotice(result.ok ? null : result.error === 'session-busy' ? t('sidebar.archiveBusy') : t('sidebar.archiveFailed'))
+  }
+
+  const handleRestore = async (id: string) => {
+    const result = await restoreSession(id)
+    setArchiveNotice(result.ok ? null : t('sidebar.archiveFailed'))
+    if (result.ok) onNavigate?.()
+  }  // 仅在切换任务/工作目录时自动展开；流式消息更新不能反复展开用户刚折叠的分组。
   useEffect(() => {
     if (!activeSessionId) return
     setCollapsedGroups((prev) => (prev.has(activeGroupKey) ? new Set([...prev].filter((key) => key !== activeGroupKey)) : prev))
@@ -267,24 +333,25 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
         <div className="flex min-w-0 items-center gap-2.5">
           <img src={APP_ICON} alt="" className="w-8 h-8 rounded-md3-sm shrink-0" />
           <div className="min-w-0">
-            <span className="text-ui-sm font-semibold text-dark-onSurface">ClerkBox</span>
-            <p className="text-ui-xs text-dark-onSurfaceVariant/60">{t('shell.workspace')}</p>
+            <span className="block truncate text-ui-sm font-semibold text-dark-onSurface">ClerkBox</span>
+            <p className="truncate text-ui-xs text-dark-onSurfaceVariant/60">
+              {t('shell.workspace')}
+              {isWebUIMode && <span className="text-md-tertiary"> · Web UI</span>}
+            </p>
           </div>
-          {isWebUIMode && (
-            <span className="px-1.5 py-0.5 rounded-md3-xs bg-md-tertiary/15 text-md-tertiary text-ui-xs font-medium whitespace-nowrap">
-              Web UI
-            </span>
-          )}
         </div>
-        {/* 移动端抽屉关闭按钮 */}
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-label={t('common.close')}
-          className="md-focus hidden max-md:flex w-11 h-11 -mr-1 shrink-0 items-center justify-center rounded-md3-sm hover:bg-dark-surfaceContainerHigh transition-colors text-dark-onSurfaceVariant"
-        >
-          <X size={18} />
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <ModeToggle compact />
+          {/* 移动端抽屉关闭按钮 */}
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-label={t('common.close')}
+            className="md-focus hidden max-md:flex w-11 h-11 -mr-1 shrink-0 items-center justify-center rounded-md3-sm hover:bg-dark-surfaceContainerHigh transition-colors text-dark-onSurfaceVariant"
+          >
+            <X size={18} />
+          </button>
+        </div>
       </div>
 
       <nav aria-label={t('shell.workspace')} className="shrink-0 px-3 pb-4 flex flex-col gap-1">
@@ -307,7 +374,6 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
           <span className="min-w-0 flex-1 truncate text-left">{t('shell.search')}</span>
           <kbd aria-hidden="true" className="shrink-0 font-sans text-dark-onSurfaceVariant/60 max-md:hidden">{formatShortcut({ key: 'k' })}</kbd>
         </button>
-        <div className="mb-2"><ModeToggle /></div>
         <button
           type="button"
           onClick={() => { setShowScheduledTasks(false); setShowSkillStore(!showSkillStore); onNavigate?.() }}
@@ -350,6 +416,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
           type="button"
           disabled={groups.length === 0}
           onClick={() => {
+            dismissSessionDetails()
             // 有任一分组展开 → 全部折叠；全已折叠 → 全部展开
             const anyExpanded = groups.some((g) => !collapsedGroups.has(g.key))
             setCollapsedGroups(anyExpanded ? new Set(groups.map((g) => g.key)) : new Set())
@@ -362,7 +429,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
         </button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3">
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3" onScroll={dismissSessionDetails}>
         {groups.length === 0 && (
           <div className="rounded-md3-md border border-dashed border-dark-onSurfaceVariant/15 px-3 py-5">
             <MessageSquare size={18} className="mb-3 text-dark-onSurfaceVariant/40" aria-hidden="true" />
@@ -378,7 +445,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
               {/* 分组行 */}
               <button
                 type="button"
-                onClick={() => toggleGroup(group.key)}
+                onClick={() => { dismissSessionDetails(); toggleGroup(group.key) }}
                 className={`md-focus w-full flex min-h-8 items-center gap-2 px-2 py-1.5 max-md:min-h-11 rounded-md3-sm text-ui-xs transition-colors ${
                   groupExpanded
                     ? 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
@@ -412,6 +479,8 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
                       const waitingApproval = !!hostPermissions[s.id]?.length || !!localPermissions[s.id]?.length || sessionStatus[s.id] === 'confirm-danger'
                       const waitingAnswer = !!pendingQuestions[s.id]
                       const statusLabel = waitingApproval ? t('shell.waitingApproval') : waitingAnswer ? t('shell.waitingAnswer') : sessionStatus[s.id] === 'working' ? t('sidebar.statusWorking') : sessionStatus[s.id] === 'error' ? t('sidebar.statusError') : undefined
+                      const showDetails = sessionDetailsEnabled && groupExpanded && sessionDetails?.id === s.id
+                      const title = s.title || t('commandPalette.untitled')
                       return (
                       <div
                         key={s.id}
@@ -423,16 +492,21 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
                       >
                         <button
                           type="button"
-                          onClick={() => { setShowSkillStore(false); setShowScheduledTasks(false); setActiveSession(s.id); onNavigate?.() }}
+                          onClick={() => { dismissSessionDetails(); setShowSkillStore(false); setShowScheduledTasks(false); setActiveSession(s.id); onNavigate?.() }}
                           aria-current={activeSessionId === s.id && !showSkillStore && !showScheduledTasks ? 'page' : undefined}
-                          title={statusLabel ? `${s.title} · ${statusLabel}` : s.title}
+                          aria-describedby={showDetails ? sessionDetailsId : undefined}
+                          title={sessionDetailsEnabled ? undefined : statusLabel ? `${title} · ${statusLabel}` : title}
+                          onPointerEnter={(event) => { if (event.pointerType === 'mouse') showSessionDetails(s.id, event.currentTarget) }}
+                          onPointerLeave={(event) => { if (sessionDetailsEnabled && event.pointerType === 'mouse') scheduleDetailsDismissal() }}
+                          onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showSessionDetails(s.id, event.currentTarget) }}
+                          onBlur={() => { if (!detailsCardHovered.current) dismissSessionDetails() }}
                           className="md-focus min-h-9 flex-1 flex items-center gap-2.5 py-2 pl-3 text-ui-sm text-left min-w-0 rounded-md3-sm max-md:min-h-11"
                         >
                           <span aria-hidden="true" className="shrink-0">
                             {waitingApproval ? <ShieldAlert size={14} className="text-md-askForeground" /> : waitingAnswer ? <CircleHelp size={14} className="text-md-primary" /> : sessionStatus[s.id] === 'working' ? <Loader2 size={14} className="animate-spin motion-reduce:animate-none text-md-primary" /> : sessionStatus[s.id] === 'error' ? <AlertTriangle size={14} className="text-md-error" /> : <MessageSquare size={14} className="text-dark-onSurfaceVariant/60" />}
                           </span>
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate">{s.title || t('commandPalette.untitled')}</span>
+                            <span className="block truncate">{title}</span>
                             {statusLabel && <span className={`mt-0.5 block truncate text-ui-xs ${waitingApproval ? 'text-md-askForeground' : sessionStatus[s.id] === 'error' ? 'text-md-error' : 'text-dark-onSurfaceVariant'}`}>{statusLabel}</span>}
                           </span>
                         </button>
@@ -440,6 +514,19 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation()
+                            void handleArchive(s.id)
+                          }}
+                          className="sidebar-session-delete md-focus w-7 h-8 max-md:w-11 max-md:h-11 flex items-center justify-center rounded-md3-sm text-dark-onSurfaceVariant/60 hover:bg-dark-surfaceContainer hover:text-dark-onSurface transition-opacity flex-shrink-0"
+                          aria-label={t('sidebar.archiveSessionAria')}
+                          title={t('sidebar.archiveSessionAria')}
+                        >
+                          <Archive size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            dismissSessionDetails()
                             setConfirmDeleteId(s.id)
                           }}
                           className="sidebar-session-delete md-focus mr-1 w-7 h-8 max-md:w-11 max-md:h-11 flex items-center justify-center rounded-md3-sm text-dark-onSurfaceVariant/60 hover:bg-md-error/15 hover:text-md-error transition-opacity flex-shrink-0"
@@ -448,6 +535,24 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
                         >
                           <Trash2 size={13} />
                         </button>
+                         {showDetails && (
+                           <SessionDetailsCard
+                             id={sessionDetailsId}
+                             anchor={sessionDetails.anchor}
+                             title={title}
+                             directory={s.workingDir?.trim() || s.defaultWorkDir?.trim()}
+                             updatedAt={s.updatedAt}
+                             status={statusLabel}
+                             onPointerEnter={() => {
+                               detailsCardHovered.current = true
+                               cancelDetailsTimer()
+                             }}
+                             onPointerLeave={() => {
+                               detailsCardHovered.current = false
+                               scheduleDetailsDismissal()
+                             }}
+                           />
+                         )}
                       </div>
                     )})}
                   </div>
@@ -456,6 +561,54 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
             </div>
           )
         })}
+
+        {/* 归档区：默认收起；展开后可搜索并逐条恢复（归档不是删除，消息与目录原样保留） */}
+        {archivedCount > 0 && (
+          <div className="mt-3 border-t border-dark-onSurfaceVariant/10 pt-2">
+            <button
+              type="button"
+              onClick={() => { dismissSessionDetails(); setShowArchived((value) => !value) }}
+              aria-expanded={showArchived}
+              className="md-focus flex min-h-8 w-full items-center gap-2 rounded-md3-sm px-2 py-1.5 text-ui-xs text-dark-onSurfaceVariant/70 transition-colors hover:bg-dark-surfaceContainer max-md:min-h-11"
+            >
+              <Archive size={13} className="flex-shrink-0" />
+              <span className="flex-1 text-left">{t('sidebar.archivedTitle', { count: archivedCount })}</span>
+              <ChevronDown size={12} className={`flex-shrink-0 transition-transform duration-200 ${showArchived ? '' : '-rotate-90'}`} />
+            </button>
+            {showArchived && (
+              <div className="mt-1 flex flex-col gap-1">
+                <input
+                  type="search"
+                  value={archiveQuery}
+                  onChange={(event) => setArchiveQuery(event.target.value)}
+                  placeholder={t('sidebar.archiveSearchPlaceholder')}
+                  aria-label={t('sidebar.archiveSearchPlaceholder')}
+                  className="md-focus min-h-8 w-full rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-transparent px-2 text-ui-xs outline-none max-md:min-h-11"
+                />
+                {archivedSessions.length === 0 && (
+                  <p className="px-2 py-2 text-ui-xs text-dark-onSurfaceVariant/60">{t('sidebar.archiveEmpty')}</p>
+                )}
+                {archivedSessions.map((s) => (
+                  <div key={s.id} className="flex items-center gap-1 rounded-md3-sm px-2 py-1.5 text-ui-sm text-dark-onSurfaceVariant">
+                    <span className="min-w-0 flex-1 truncate">{s.title || t('commandPalette.untitled')}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleRestore(s.id)}
+                      aria-label={t('sidebar.restoreSessionAria')}
+                      title={t('sidebar.restoreSessionAria')}
+                      className="md-focus flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md3-sm text-dark-onSurfaceVariant/60 transition-colors hover:bg-dark-surfaceContainer hover:text-dark-onSurface max-md:h-11 max-md:w-11"
+                    >
+                      <ArchiveRestore size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {archiveNotice && (
+          <p role="alert" className="mt-2 px-2 text-ui-xs text-md-error">{archiveNotice}</p>
+        )}
       </div>
 
       <div className="shrink-0 border-t border-dark-onSurfaceVariant/10 px-3 py-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex flex-col gap-1">

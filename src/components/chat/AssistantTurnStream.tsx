@@ -13,6 +13,7 @@ import type { Message } from '../../types/agent'
 import { MarkdownContent } from './MarkdownContent'
 import MessageItem from './MessageItem'
 import { CopyButton, MessageActions } from './MessageActions'
+import ForkAction from './ForkAction'
 import { ReasoningRow } from './ReasoningRow'
 import { StreamingToolRow, ToolCallRow } from './ToolCallRow'
 import { ToolGroupRow } from './ToolGroupRow'
@@ -209,7 +210,7 @@ export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurn
             return <ReasoningRow key={row.key} message={row.message} vibe={vibe} />
           case 'text':
             return (
-              <div key={row.key} className={`min-w-0 break-words py-1 text-ui-sm leading-relaxed ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
+              <div key={row.key} data-message-id={row.message.id} data-message-role="assistant" className={`min-w-0 break-words py-1 text-ui-sm leading-relaxed ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
                 <MarkdownContent content={row.message.content} vibe={vibe} />
               </div>
             )
@@ -249,6 +250,9 @@ export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurn
             title={mergedIsMoreThanFinal ? t('chat.copyTurn') : undefined}
             vibe={vibe}
           />
+          {finalAssistant && (
+            <ForkAction sessionId={sessionId} anchorMessageId={finalAssistant.id} vibe={vibe} />
+          )}
         </MessageActions>
       )}
     </div>

@@ -411,6 +411,38 @@ export function invalidateAgentBrowserGuest(webContentsId: number): void {
   }
 }
 
+/**
+ * 主窗口下已挂载的 `<webview>` guest：did-attach-webview 时登记，销毁时注销。
+ *
+ * 这是本项目唯一的 guest 归属表 —— 设备预览与导出（electron/browser-viewport.ts）只通过它
+ * 按「调用窗口 id」取 guest，因此既拿不到别的窗口的 guest，也拿不到已经销毁的。
+ */
+const attachedGuests = new Map<number, { hostId: number; guest: WebContents }>()
+
+/** 主进程在 did-attach-webview 里登记 guest 及其宿主窗口 */
+export function registerAttachedGuest(guest: WebContents, host: WebContents): void {
+  attachedGuests.set(guest.id, { hostId: host.id, guest })
+  guest.once('destroyed', () => { attachedGuests.delete(guest.id) })
+}
+
+/** 只认登记在调用窗口名下的 guest：跨窗口与已销毁的 guest 一律 null，调用方按「不可用」处理 */
+export function resolveGuestForHost(hostWebContentsId: number, guestWebContentsId: number): WebContents | null {
+  const entry = attachedGuests.get(guestWebContentsId)
+  if (!entry || entry.hostId !== hostWebContentsId) return null
+  if (entry.guest.isDestroyed()) {
+    attachedGuests.delete(guestWebContentsId)
+    return null
+  }
+  return entry.guest
+}
+
+/** 宿主窗口销毁时清掉它的全部登记，避免残留绑定落到之后新建的 guest 上 */
+export function forgetAttachedGuestsOfHost(hostWebContentsId: number): void {
+  for (const [id, entry] of attachedGuests) {
+    if (entry.hostId === hostWebContentsId) attachedGuests.delete(id)
+  }
+}
+
 export function isAgentBrowserReady(): boolean {
   const active = session
   if (!active) return false

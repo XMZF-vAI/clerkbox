@@ -21,25 +21,50 @@ import type {
   GitIdentity,
   GitPushResult,
   GitStatusResult,
+  GitWorktreeCreateRequest,
+  GitWorktreeCreateResult,
+  GitWorktreePreviewRequest,
+  GitWorktreePreviewResult,
+  GitWorktreeRecordResult,
+  GitWorktreeRemovalCheckRequest,
+  GitWorktreeRemovalCheckResult,
+  GitWorktreeRemoveRequest,
+  GitWorktreeRemoveResult,
+  GlobalShortcutRegistrationResult,
   McpServerConfig,
   McpServerStatus,
   McpToolInfo,
   McpMarketServer,
   MessageRow,
+  MessageSearchHit,
+  WorkspaceFileHit,
   ParseSkillFileResult,
+  PluginBundleReadResult,
   SessionRow,
   SyncPassphraseStatus,
   SystemMediaState,
   TrayConfig,
   TrayLabels,
   UpdaterState,
+  VoiceRecognitionLanguage,
   VibeGlassTrack,
   VibeMediaCommand,
   WebUICapabilities,
   WebUIUploadResult,
+  ShareAttachmentReadResult,
+  ShareCreatePayload,
+  ShareCreateResult,
+  ShareImportPayload,
+  ShareImportResult,
+  ShareSnapshot,
+  ShareSummary,
 } from '../types/ipc'
 import type { MemoryEntry, MessageAttachment } from '../types/agent'
+import type { DocumentToolActionResult, DocumentToolInfo } from '../types/document-tools'
+import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from '../types/command-task'
 import type { JouleLoginResult, JouleStateSnapshot } from '../types/joule'
+import type { WorkspaceTarget, WorkspaceTargetInfo } from '../types/workspace-target'
+import type { BrowserViewportActionResult } from './browser-viewport'
 import type { AgentCommand, AgentCommandResult, AgentEvent, AgentSnapshot } from '../agent-core/protocol'
 import { getRemoteBootstrap, getRemoteStorageScope, invokeRemote, isCloudRemoteMode, subscribeRemoteEvents, subscribeRemoteUiEvents, uploadRemoteFile } from '../remote/browser'
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../remote/protocol'
@@ -467,6 +492,8 @@ async function requestAgentResync(sessionId: string | undefined, sinceSeq: numbe
 const BOTS_DESKTOP_ONLY = { ok: false, error: 'desktop-only' } as const
 
 export const ipc = {
+  supportsCommandTasks: (): boolean =>
+    isHostMode() || (isElectron && typeof window.clerkbox.startCommandTask === 'function'),
   getWebUICapabilities: (): Promise<WebUICapabilities> => {
     if (isElectron) {
       return Promise.resolve({
@@ -511,6 +538,8 @@ export const ipc = {
 
   parseSkillFile: (filePath: string): Promise<ParseSkillFileResult> =>
     isElectron ? window.clerkbox.parseSkillFile(filePath) : webInvoke('parseSkillFile', [filePath]),
+  pluginReadBundle: (dir: string): Promise<PluginBundleReadResult> =>
+    isElectron ? window.clerkbox.pluginReadBundle(dir) : webInvoke('pluginReadBundle', [dir]),
   fileExists: (path: string): Promise<boolean> =>
     isElectron ? window.clerkbox.fileExists(path) : webInvoke('fileExists', [path]),
   // 取 File 的真实磁盘路径：仅 Electron 模式可用（浏览器拿不到本地路径，返回空串）
@@ -539,6 +568,29 @@ export const ipc = {
     isElectron ? window.clerkbox.executeCommandWithShell(command, cwd, shellType, sessionId, timeoutMs) : webInvoke('executeCommandWithShell', [command, cwd, shellType, sessionId, timeoutMs]),
   cancelSessionCommands: (sessionId: string): Promise<{ killed: number }> =>
     isElectron ? window.clerkbox.cancelSessionCommands(sessionId) : webInvoke('cancelSessionCommands', [sessionId]),
+  startCommandTask: (request: CommandTaskRequest): Promise<CommandTaskStartResult> =>
+    isElectron ? window.clerkbox.startCommandTask(request) : webInvoke('startCommandTask', [request]),
+  cancelCommandTaskCall: (call: CommandTaskCall): Promise<boolean> =>
+    isElectron ? window.clerkbox.cancelCommandTaskCall(call) : webInvoke('cancelCommandTaskCall', [call]),
+  waitForCommandTask: (sessionId: string, taskId: string): Promise<CommandTaskSnapshot | undefined> =>
+    isElectron ? window.clerkbox.waitForCommandTask(sessionId, taskId) : webInvoke('waitForCommandTask', [sessionId, taskId]),
+  listCommandTasks: (sessionId: string): Promise<CommandTaskSnapshot[]> => {
+    if (isElectron) return window.clerkbox.listCommandTasks?.(sessionId) ?? Promise.resolve([])
+    return isCloudRemoteMode() ? webInvoke('listCommandTasks', [sessionId]) : Promise.resolve([])
+  },
+  stopCommandTask: (sessionId: string, taskId: string): Promise<boolean> => {
+    if (isElectron) return window.clerkbox.stopCommandTask?.(sessionId, taskId) ?? Promise.resolve(false)
+    return isCloudRemoteMode() ? webInvoke('stopCommandTask', [sessionId, taskId]) : Promise.resolve(false)
+  },
+  onCommandTaskChanged: (callback: (task: CommandTaskSnapshot) => void): (() => void) =>
+    isElectron ? window.clerkbox.onCommandTaskChanged?.(callback) ?? (() => {}) : () => {},
+  // 系统全局快捷键：只有桌面主窗口有主进程 globalShortcut，WebUI / 远控一律不注册（返回空结果）
+  registerGlobalShortcuts: (bindings: Array<{ id: string; accelerator: string }>): Promise<GlobalShortcutRegistrationResult> =>
+    isElectron
+      ? window.clerkbox.registerGlobalShortcuts?.(bindings) ?? Promise.resolve({ registered: [], failed: [] })
+      : Promise.resolve({ registered: [], failed: [] }),
+  onGlobalShortcut: (callback: (commandId: string) => void): (() => void) =>
+    isElectron ? window.clerkbox.onGlobalShortcut?.(callback) ?? (() => {}) : () => {},
   webSearch: (query: string, count?: number): Promise<Array<{ title: string; snippet: string; url: string }> | { error: string }> =>
     isElectron ? window.clerkbox.webSearch(query, count) : webInvoke('webSearch', [query, count]),
   webFetch: (url: string, maxLength?: number): Promise<{ content: string; url: string } | { error: string }> =>
@@ -624,6 +676,15 @@ export const ipc = {
     isElectron ? window.clerkbox.agentBrowserCommand(command) : webInvoke('agentBrowser:command', [command]),
   agentBrowserReady: (): Promise<boolean> =>
     isElectron ? window.clerkbox.agentBrowserReady() : webInvoke('agentBrowser:ready'),
+  // 设备预览与导出：WebUI / 远控没有原生保存对话框，主进程也把这条通道列进了黑名单。
+  // 这里直接回 not_available，而不是去戳一次注定 403 的 /api/invoke。
+  browserViewportAction: (request: unknown): Promise<BrowserViewportActionResult> =>
+    isElectron
+      ? window.clerkbox.browserViewportAction(request)
+      : Promise.resolve({
+          ok: false,
+          error: { code: 'not_available', message: 'Device preview and export are only available in the desktop window.' },
+        }),
 agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.agentBrowserEnsurePanel(sessionId) : webInvoke('agentBrowser:ensurePanel'),
   onAgentBrowserEnsurePanel: (callback: (sessionId: string | null) => void) =>
@@ -645,6 +706,15 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.saveApiKey(id, apiKey) : webInvoke('saveApiKey', [id, apiKey]),
   removeApiKey: (id: string): Promise<void> =>
     isElectron ? window.clerkbox.removeApiKey(id) : webInvoke('removeApiKey', [id]),
+
+  voiceRecognitionStatus: (): Promise<boolean> => {
+    if (!isElectron) return Promise.resolve(false)
+    return window.clerkbox.voiceRecognitionStatus()
+  },
+  recognizeVoice: (audio: Uint8Array, language: VoiceRecognitionLanguage): Promise<{ text: string }> => {
+    if (!isElectron) return Promise.reject(new Error('Voice recognition is desktop-only'))
+    return window.clerkbox.recognizeVoice(audio, language)
+  },
 
   // ── Joule 账号 ──
   // 设备码登录只在桌面端可用；WebUI 远程视图不接触本机凭据（主进程黑名单也会拒绝）。
@@ -707,6 +777,8 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.dbUpdateSessionTitle(id, title, updatedAt) : webInvoke('dbUpdateSessionTitle', [id, title, updatedAt]),
   dbDeleteSession: (id: string): Promise<void> =>
     isElectron ? window.clerkbox.dbDeleteSession(id) : webInvoke('dbDeleteSession', [id]),
+  dbSetSessionArchived: (id: string, archivedAt: number | null): Promise<void> =>
+    isElectron ? window.clerkbox.dbSetSessionArchived(id, archivedAt) : webInvoke('dbSetSessionArchived', [id, archivedAt]),
   dbGetAllSessions: (): Promise<SessionRow[]> =>
     isElectron ? window.clerkbox.dbGetAllSessions() : webInvoke('dbGetAllSessions'),
   dbGetRecents: (): Promise<string[]> =>
@@ -721,6 +793,10 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.dbUpdateMessage(id, content, toolCalls, toolResults, thinkingContent, finishReason) : webInvoke('dbUpdateMessage', [id, content, toolCalls, toolResults, thinkingContent, finishReason]),
   dbGetMessages: (sessionId: string): Promise<MessageRow[]> =>
     isElectron ? window.clerkbox.dbGetMessages(sessionId) : webInvoke('dbGetMessages', [sessionId]),
+  dbSearchMessages: (query: string, limit?: number): Promise<MessageSearchHit[]> =>
+    isElectron ? window.clerkbox.dbSearchMessages(query, limit) : webInvoke('dbSearchMessages', [query, limit]),
+  searchWorkspaceFiles: (request: { root: string; query: string; limit?: number }): Promise<WorkspaceFileHit[]> =>
+    isElectron ? window.clerkbox.searchWorkspaceFiles(request) : webInvoke('searchWorkspaceFiles', [request]),
   dbDeleteMessagesBefore: (sessionId: string, beforeId: string): Promise<void> =>
     isElectron ? window.clerkbox.dbDeleteMessagesBefore(sessionId, beforeId) : webInvoke('dbDeleteMessagesBefore', [sessionId, beforeId]),
   dbClearMessages: (sessionId: string): Promise<void> =>
@@ -732,6 +808,13 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.dbDeleteMessagesFrom(sessionId, fromId) : webInvoke('dbDeleteMessagesFrom', [sessionId, fromId]),
   dbPatchMessage: (id: string, patch: Record<string, unknown>): Promise<void> =>
     isElectron ? window.clerkbox.dbPatchMessage(id, patch) : webInvoke('dbPatchMessage', [id, patch]),
+  // 会话分叉：宿主模式（主进程编排）直调 handlerRegistry，渲染层/远程走 invoke
+  dbForkSession: (request: {
+    sessionId: string
+    anchorMessageId: string
+    expectedHistoryVersion?: string
+  }): Promise<{ sessionId: string; anchorMessageId: string }> =>
+    isElectron ? window.clerkbox.dbForkSession(request) : webInvoke('dbForkSession', [request]),
   ckptPut: (sessionId: string, ref: string, content: string): Promise<void> =>
     isElectron ? window.clerkbox.ckptPut(sessionId, ref, content) : webInvoke('ckptPut', [sessionId, ref, content]),
   ckptGet: (sessionId: string, ref: string): Promise<string | null> =>
@@ -749,30 +832,46 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.workflowJournalSweep() : webInvoke('workflowJournalSweep', []),
 
   // ── Git（编程模式：分支/审查/图谱；WebUI 侧全部列入黑名单，走 webInvoke 会被 403 拒绝）──
-  gitGetStatus: (workDir: string): Promise<GitStatusResult> =>
-    isElectron ? window.clerkbox.gitGetStatus(workDir) : webInvoke('gitGetStatus', [workDir]),
-  gitGetDiff: (workDir: string, path: string, source: GitDiffSource): Promise<GitDiffResult> =>
-    isElectron ? window.clerkbox.gitGetDiff(workDir, path, source) : webInvoke('gitGetDiff', [workDir, path, source]),
-  gitGetBranches: (workDir: string): Promise<GitBranchListResult> =>
-    isElectron ? window.clerkbox.gitGetBranches(workDir) : webInvoke('gitGetBranches', [workDir]),
-  gitSwitchBranch: (workDir: string, branchName: string): Promise<GitBranchMutationResult> =>
-    isElectron ? window.clerkbox.gitSwitchBranch(workDir, branchName) : webInvoke('gitSwitchBranch', [workDir, branchName]),
-  gitCreateBranchAndSwitch: (workDir: string, branchName: string): Promise<GitBranchMutationResult> =>
+  gitGetStatus: (workDir: string, targetId?: string): Promise<GitStatusResult> =>
+    isElectron ? window.clerkbox.gitGetStatus(workDir, targetId) : webInvoke('gitGetStatus', [workDir, targetId]),
+  gitGetDiff: (workDir: string, path: string, source: GitDiffSource, targetId?: string): Promise<GitDiffResult> =>
+    isElectron ? window.clerkbox.gitGetDiff(workDir, path, source, targetId) : webInvoke('gitGetDiff', [workDir, path, source, targetId]),
+  gitGetCommitDiff: (workDir: string, paths: string[], targetId?: string): Promise<GitDiffResult[]> =>
+    isElectron ? window.clerkbox.gitGetCommitDiff(workDir, paths, targetId) : webInvoke('gitGetCommitDiff', [workDir, paths, targetId]),
+  gitGetBranches: (workDir: string, targetId?: string): Promise<GitBranchListResult> =>
+    isElectron ? window.clerkbox.gitGetBranches(workDir, targetId) : webInvoke('gitGetBranches', [workDir, targetId]),
+  gitSwitchBranch: (workDir: string, branchName: string, targetId?: string): Promise<GitBranchMutationResult> =>
+    isElectron ? window.clerkbox.gitSwitchBranch(workDir, branchName, targetId) : webInvoke('gitSwitchBranch', [workDir, branchName, targetId]),
+  gitCreateBranchAndSwitch: (workDir: string, branchName: string, targetId?: string): Promise<GitBranchMutationResult> =>
     isElectron
-      ? window.clerkbox.gitCreateBranchAndSwitch(workDir, branchName)
-      : webInvoke('gitCreateBranchAndSwitch', [workDir, branchName]),
-  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number): Promise<GitCommitGraphResult> =>
+      ? window.clerkbox.gitCreateBranchAndSwitch(workDir, branchName, targetId)
+      : webInvoke('gitCreateBranchAndSwitch', [workDir, branchName, targetId]),
+  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number, targetId?: string): Promise<GitCommitGraphResult> =>
     isElectron
-      ? window.clerkbox.gitGetCommitGraph(workDir, maxCount, skip)
-      : webInvoke('gitGetCommitGraph', [workDir, maxCount, skip]),
-  gitStagePaths: (workDir: string, paths: string[]): Promise<void> =>
-    isElectron ? window.clerkbox.gitStagePaths(workDir, paths) : webInvoke('gitStagePaths', [workDir, paths]),
-  gitCommit: (workDir: string, message: string, paths: string[]): Promise<GitCommitResult> =>
-    isElectron ? window.clerkbox.gitCommit(workDir, message, paths) : webInvoke('gitCommit', [workDir, message, paths]),
-  gitPush: (workDir: string): Promise<GitPushResult> =>
-    isElectron ? window.clerkbox.gitPush(workDir) : webInvoke('gitPush', [workDir]),
-  gitGetIdentity: (workDir: string): Promise<GitIdentity> =>
-    isElectron ? window.clerkbox.gitGetIdentity(workDir) : webInvoke('gitGetIdentity', [workDir]),
+      ? window.clerkbox.gitGetCommitGraph(workDir, maxCount, skip, targetId)
+      : webInvoke('gitGetCommitGraph', [workDir, maxCount, skip, targetId]),
+  gitStagePaths: (workDir: string, paths: string[], targetId?: string): Promise<void> =>
+    isElectron ? window.clerkbox.gitStagePaths(workDir, paths, targetId) : webInvoke('gitStagePaths', [workDir, paths, targetId]),
+  gitCommit: (workDir: string, message: string, paths: string[], targetId?: string): Promise<GitCommitResult> =>
+    isElectron ? window.clerkbox.gitCommit(workDir, message, paths, targetId) : webInvoke('gitCommit', [workDir, message, paths, targetId]),
+  gitPush: (workDir: string, targetId?: string): Promise<GitPushResult> =>
+    isElectron ? window.clerkbox.gitPush(workDir, targetId) : webInvoke('gitPush', [workDir, targetId]),
+  gitGetIdentity: (workDir: string, targetId?: string): Promise<GitIdentity> =>
+    isElectron ? window.clerkbox.gitGetIdentity(workDir, targetId) : webInvoke('gitGetIdentity', [workDir, targetId]),
+
+  // ── 每任务独立 Git worktree（WebUI 侧全部列入黑名单，走 webInvoke 会被 403 拒绝）──
+  gitWorktreePreview: (request: GitWorktreePreviewRequest): Promise<GitWorktreePreviewResult> =>
+    isElectron ? window.clerkbox.gitWorktreePreview(request) : webInvoke('gitWorktreePreview', [request]),
+  gitWorktreeCreate: (request: GitWorktreeCreateRequest): Promise<GitWorktreeCreateResult> =>
+    isElectron ? window.clerkbox.gitWorktreeCreate(request) : webInvoke('gitWorktreeCreate', [request]),
+  gitWorktreeGet: (sessionId: string): Promise<GitWorktreeRecordResult> =>
+    isElectron ? window.clerkbox.gitWorktreeGet(sessionId) : webInvoke('gitWorktreeGet', [sessionId]),
+  gitWorktreeCheckRemoval: (request: GitWorktreeRemovalCheckRequest): Promise<GitWorktreeRemovalCheckResult> =>
+    isElectron
+      ? window.clerkbox.gitWorktreeCheckRemoval(request)
+      : webInvoke('gitWorktreeCheckRemoval', [request]),
+  gitWorktreeRemove: (request: GitWorktreeRemoveRequest): Promise<GitWorktreeRemoveResult> =>
+    isElectron ? window.clerkbox.gitWorktreeRemove(request) : webInvoke('gitWorktreeRemove', [request]),
 
   // .clerkbox operations
   initClerkbox: (projectDir: string): Promise<void> =>
@@ -974,9 +1073,24 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
   agentMemorySave: (scope: 'user' | 'project', slug: string, content: string, workingDir?: string): Promise<{ ok: boolean; error?: string }> =>
     isElectron ? window.clerkbox.agentMemorySave(scope, slug, content, workingDir) : webInvoke('agentMemorySave', [scope, slug, content, workingDir]),
 
+  // 工作区目标：仅桌面端。远控浏览器一律不可用——配对决定谁操控宿主，
+  // 目标决定任务在哪里运行，两条轴各自授权，不能互相借用。
+  workspaceListTargets: (): Promise<WorkspaceTargetInfo[]> =>
+    isElectron ? window.clerkbox.workspaceListTargets() : Promise.resolve([]),
+  workspaceListWslDistros: (): Promise<string[]> =>
+    isElectron ? window.clerkbox.workspaceListWslDistros() : Promise.resolve([]),
+  workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
+    isElectron ? window.clerkbox.workspaceProbeHostKey(target) : Promise.resolve({ ok: false, code: 'workspace-target-unauthorized' }),
+  workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
+    isElectron ? window.clerkbox.workspaceAuthorizeTarget(target) : Promise.reject(new Error('Workspace targets are desktop-only')),
+  workspaceRevokeTarget: (targetId: string): Promise<void> =>
+    isElectron ? window.clerkbox.workspaceRevokeTarget(targetId) : Promise.resolve(),
+  workspaceSetSessionTarget: (sessionId: string, targetId: string | null): Promise<void> =>
+    isElectron ? window.clerkbox.workspaceSetSessionTarget(sessionId, targetId) : Promise.resolve(),
+
   // 工作台终端在主机执行；已配对的公网浏览器通过设备隔离的 PTY 使用。
-  ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number }): Promise<{ ok: boolean }> =>
-    isElectron ? window.clerkbox.ptyCreate(info) : isCloudRemoteMode() ? webInvoke('ptyCreate', [{ ...info, id: remoteTerminalId(info.id) }]) : Promise.reject(new Error('Terminal is desktop-only')),
+  ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number; targetId?: string }): Promise<{ ok: boolean }> =>
+    isElectron ? window.clerkbox.ptyCreate(info) : isCloudRemoteMode() ? webInvoke('ptyCreate', [{ ...info, id: remoteTerminalId(info.id), targetId: undefined }]) : Promise.reject(new Error('Terminal is desktop-only')),
   ptyInput: (id: string, data: string): void => {
     if (isElectron) window.clerkbox.ptyInput(id, data)
     else if (isCloudRemoteMode()) void webInvoke('ptyInput', [remoteTerminalId(id), data]).catch(error => console.warn('[terminal] input failed:', error))
@@ -1011,6 +1125,42 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron
       ? window.clerkbox.diagExport()
       : Promise.resolve({ error: 'Diagnostics export is desktop-only' }),
+
+  // 文档工具：整组通道在 WebUI 的 /api/invoke 黑名单里，浏览器端一律按「仅桌面端」处理
+  documentToolsList: (): Promise<DocumentToolInfo[]> =>
+    isElectron ? window.clerkbox.documentToolsList() : Promise.resolve([]),
+  documentToolsDownload: (toolId: string): Promise<DocumentToolActionResult> =>
+    isElectron
+      ? window.clerkbox.documentToolsDownload(toolId)
+      : Promise.resolve({ ok: false, code: 'desktop-only', message: 'Document tools are desktop-only' }),
+  documentToolsActivate: (toolId: string, version: string): Promise<DocumentToolActionResult> =>
+    isElectron
+      ? window.clerkbox.documentToolsActivate(toolId, version)
+      : Promise.resolve({ ok: false, code: 'desktop-only', message: 'Document tools are desktop-only' }),
+  documentToolsRollback: (toolId: string): Promise<DocumentToolActionResult> =>
+    isElectron
+      ? window.clerkbox.documentToolsRollback(toolId)
+      : Promise.resolve({ ok: false, code: 'desktop-only', message: 'Document tools are desktop-only' }),
+  documentToolsSetDisabled: (toolId: string, disabled: boolean): Promise<DocumentToolActionResult> =>
+    isElectron
+      ? window.clerkbox.documentToolsSetDisabled(toolId, disabled)
+      : Promise.resolve({ ok: false, code: 'desktop-only', message: 'Document tools are desktop-only' }),
+
+  // ── 会话分享：整组通道在 WebUI 的 /api/invoke 黑名单里，浏览器端一律按「仅桌面端」处理 ──
+  shareCreate: (payload: ShareCreatePayload): Promise<ShareCreateResult> =>
+    isElectron ? window.clerkbox.shareCreate(payload) : Promise.reject(new Error('Sharing is desktop-only')),
+  shareList: (): Promise<ShareSummary[]> =>
+    isElectron ? window.clerkbox.shareList() : Promise.resolve([]),
+  shareRevoke: (shareId: string): Promise<void> =>
+    isElectron ? window.clerkbox.shareRevoke(shareId) : Promise.reject(new Error('Sharing is desktop-only')),
+  shareRead: (token: string): Promise<ShareSnapshot> =>
+    isElectron ? window.clerkbox.shareRead(token) : Promise.reject(new Error('Sharing is desktop-only')),
+  shareReadAttachment: (token: string, attachmentId: string): Promise<ShareAttachmentReadResult> =>
+    isElectron
+      ? window.clerkbox.shareReadAttachment(token, attachmentId)
+      : Promise.reject(new Error('Sharing is desktop-only')),
+  shareImport: (payload: ShareImportPayload): Promise<ShareImportResult> =>
+    isElectron ? window.clerkbox.shareImport(payload) : Promise.reject(new Error('Sharing is desktop-only')),
 }
 
 /** WebUI 模式下返回的「不支持更新」状态快照 */

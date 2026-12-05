@@ -32,6 +32,19 @@ function assistantWithTools(calls: ToolCall[], over: Partial<Message> = {}): Mes
 }
 
 describe('行流顺序', () => {
+  it('后台命令保留独立终端行，完成状态有自己的位置', () => {
+    const setup = call('execute_command', { command: 'npm prep' })
+    const server = call('execute_command', { command: 'npm start' })
+    const check = call('execute_command', { command: 'npm verify' })
+    const toolResults = [
+      { toolCallId: setup.id, content: 'ok' },
+      { toolCallId: server.id, content: 'The command reached its foreground wait budget of 1s and moved to the background. Task ID: 503c4fac-1cb7-48dd-ac49-a58470c67ea9.' },
+      { toolCallId: check.id, content: 'ok' },
+    ]
+    const rows = buildStreamRows([assistantWithTools([setup, server, check], { toolResults })])
+    expect(rows.map((row) => row.kind === 'tool' ? row.item.call.id : row.kind)).toEqual([setup.id, server.id, check.id])
+  })
+
   it('一条助手消息摊成 思考 → 正文 → 工具行', () => {
     const c = call('execute_command', { command: 'npm test' })
     const rows = buildStreamRows([msg({ role: 'assistant', thinkingContent: '想一想', content: '说一段', toolCalls: [c], toolResults: [{ toolCallId: c.id, content: 'ok' }] })])

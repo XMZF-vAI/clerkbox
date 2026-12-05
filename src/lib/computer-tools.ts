@@ -150,9 +150,9 @@ const computerTools: ToolDefinition[] = [
   {
     name: 'computer_wait',
     description:
-      'Pause for a fixed number of milliseconds.\n' +
+      'Wait briefly for a desktop interface to react to a Computer Use action.\n' +
       'Usage:\n' +
-      '- Use after an action that triggers slow work, instead of clicking again into a still-loading window.\n' +
+      '- Use after a GUI action such as clicking or opening an app while the window is still loading. For background shell commands, rely on the command task completion notification.\n' +
       `- Default ${AGENT_ACTION_LIMITS.computerWaitDefaultMs}ms, max ${AGENT_ACTION_LIMITS.computerWaitMaxMs}ms.`,
     parameters: {
       type: 'object',

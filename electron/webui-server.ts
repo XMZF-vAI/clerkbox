@@ -7,6 +7,8 @@ import * as dgram from 'dgram'
 import { isIPv4 } from 'net'
 import { app } from 'electron'
 import { BOTS_IPC_CHANNELS } from './im-bots/types'
+import { handleShareHttpRequest } from './share-service'
+import type { ShareService } from '../src/lib/share-store'
 
 /**
  * WebUI 服务器：把 ClerkBox 的完整界面通过 HTTP 暴露给浏览器。
@@ -40,6 +42,9 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'loadApiKeys',
   'saveApiKey',
   'removeApiKey',
+  // 桌面麦克风识别只允许 Electron 主窗口调用。
+  'voiceRecognitionStatus',
+  'recognizeVoice',
   // Joule 账号：设备码流程与凭据写入属于本机能力，远程视图不接触
   'jouleStartLogin',
   'jouleCancelLogin',
@@ -51,6 +56,11 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'executeCommand',
   'executeCommandWithShell',
   'cancelSessionCommands',
+  'startCommandTask',
+  'cancelCommandTaskCall',
+  'waitForCommandTask',
+  'listCommandTasks',
+  'stopCommandTask',
   // 文件删除（改动回滚收掉本轮新建的文件）：按调用方给定的路径删本机文件，
   // 与 executeCommand 同档危险，不对远程暴露。
   'deleteFile',
@@ -74,6 +84,9 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   // 技能目录整目录写入 / 删除
   'writeSkillDir',
   'removeSkillDir',
+  // 组合插件读盘：按调用方给定的目录整目录读本机文件（含 manifest 与组件文件），
+  // 与 readFile / listDir 同档，远程视图没有正当调用方。
+  'pluginReadBundle',
   // Agent 宿主通道：ipcMain.handle 被 monkey-patch 自动同步进 handlerRegistry（见 main.ts
   // 的 patchedHandle），所以 agent:* 从 /api/invoke 天然可达。这里按能力划线：
   // - agent:command 是 ReAct 编排总入口，拿到它等于「以用户身份驱动本机 agent」（等同 RCE），
@@ -104,6 +117,9 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'getLanAddresses',
   // 诊断导出（弹保存对话框属桌面端交互，远程调用无意义）
   'diagExport',
+  // 系统全局快捷键：注册的是操作系统级组合键，远程持 token 者一旦能注册就能在本机
+  // 失焦时劫持按键；本机主窗口走 ipcRenderer（另有 sender 校验），不受影响。
+  'shortcuts:register-global',
   // 消息撤回 / 改动回滚：ckpt* 三个通道能按调用方给定的名字往本机写文件，
   // dbDeleteMessagesFrom / dbPatchMessage 能截断与改写任意消息行。
   // 远程视图本来就不能跑 agent（agent:command 在黑名单），也就永远不会产生或消费快照，
@@ -118,6 +134,15 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'workflowJournalSweep',
   'dbDeleteMessagesFrom',
   'dbPatchMessage',
+  // 会话分叉：能按调用方给定的锚点在本机凭空造出新会话并复制历史，
+  // 远程视图没有正当调用方（分叉入口只存在于本地消息操作菜单），一律拒绝。
+  'dbForkSession',
+  // 会话归档：归档是本机侧栏的组织动作，远程视图只读会话列表，不代用户改归档状态。
+  'dbSetSessionArchived',
+  // 搜索：对话正文搜索要扫描全库内容，工作区文件搜索要读本机文件正文，
+  // 两者都是「读本机数据」的面，远程视图没有正当调用方。
+  'dbSearchMessages',
+  'searchWorkspaceFiles',
   // Agent 动作通道：agentBrowser:command 能让远程调用方驱动本机 Agent 浏览器
   // （导航任意 http(s)、点页面、填表单），computerUse:command 更进一步——它合成的是
   // 用户真实桌面上的鼠标键盘事件，能在任何应用里点击、输入、启动程序。
@@ -126,6 +151,10 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'agentBrowser:command',
   'agentBrowser:ensurePanel',
   'computerUse:command',
+  // 内置浏览器设备预览与导出：PNG / PDF 导出等于把本机浏览器里的页面正文（含登录态下的内容）
+  // 整页抓出来再按调用方指定的位置落盘，setViewport 还能改本机 guest 的视口。远程视图既没有
+  // 原生保存对话框（handler 内 event===null 直接 not_available），也没有任何正当调用方。
+  'browserViewport:action',
   // computerUse:endControl 会把本机「正在操控你的电脑」浮块撤下来。
   // 看着无害，但它证明远端能指挥本机桌面能力的状态机 —— 与 command 同档，一并挡掉。
   'computerUse:endControl',
@@ -135,6 +164,7 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   // 这里整组拦住兜底，与「远程不跑 agent（agent:command 在列）」同一条防线。
   'gitGetStatus',
   'gitGetDiff',
+  'gitGetCommitDiff',
   'gitGetBranches',
   'gitSwitchBranch',
   'gitCreateBranchAndSwitch',
@@ -143,6 +173,23 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'gitCommit',
   'gitPush',
   'gitGetIdentity',
+  // 工作区目标（SSH / WSL）：授权一个目标等于把「任务能在哪台机器上跑」的决定权交出去，
+  // 探测主机指纹会连到调用方指定的主机，读目标列表会泄露内网拓扑。
+  // 设备配对与工作区目标是两条独立的轴，远程配对一律不获得目标授权。
+  'workspaceListTargets',
+  'workspaceListWslDistros',
+  'workspaceProbeHostKey',
+  'workspaceAuthorizeTarget',
+  'workspaceRevokeTarget',
+  'workspaceSetSessionTarget',
+  // 每任务独立 Git worktree：create/remove 直接在本机磁盘上建目录、删目录并跑 git，
+  // 拿到它等于「持 token 即可在任意可写路径拉起工作树 / 删掉工作树」——与 executeCommand
+  // 同档。preview/get/checkRemoval 同样封：它们回吐仓库根、分支与本机目录布局。
+  'gitWorktreePreview',
+  'gitWorktreeCreate',
+  'gitWorktreeGet',
+  'gitWorktreeCheckRemoval',
+  'gitWorktreeRemove',
   // IM 机器人管理面（bots:*）：整组桌面专属，一条都不放。
   // main.ts 把每个 ipcMain.handle 同步进 handlerRegistry（见 patchedHandle），所以「在
   // im-bots/index.ts 里加一个 handler」等于「顺手把这条通道开放给局域网 /api/invoke」。
@@ -157,6 +204,24 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   // 上游地址与 API Key（IM bot 会照着这份快照跑任务）。只有本地窗口可推，
   // handler 内还有一道 event===null 拒收，这里拦在 /api/invoke 入口更早。
   'agent:push-settings',
+  // 文档工具管理面（documentTools:*）：download 写盘、activate / rollback 改生效版本、
+  // setDisabled 改用户开关；连 list 也要起子进程探测系统工具版本并回吐本机绝对路径。
+  // 整组都是本机能力，远程视图没有正当调用方，一条都不放。
+  'documentTools:list',
+  'documentTools:download',
+  'documentTools:activate',
+  'documentTools:rollback',
+  'documentTools:setDisabled',
+  // 会话分享（整组）：创建要写不可变选集并读本机附件字节，读取会把分享正文与附件整份
+  // 交给调用方，导入更会在本机凭空造出一个新会话。远控视图一律不许碰——分享的读取面
+  // 是那条**刻意公开**的只读 HTTP 路由（/share/<token>），它自己校验令牌、有效期与撤销，
+  // 与 /api/invoke 这条「持 WebUI token 即本机」的面完全是两回事。
+  'shareCreate',
+  'shareList',
+  'shareRevoke',
+  'shareRead',
+  'shareReadAttachment',
+  'shareImport',
 ]
 
 /**
@@ -470,8 +535,26 @@ export function stopWebUI(): void {
 }
 
 // ── 请求分发 ──
+/** 由 main.ts 注入；未注入时 /share/* 一律 404（fail-closed，不回落到静态资源） */
+let shareService: ShareService | null = null
+
+export function setShareService(service: ShareService | null): void {
+  shareService = service
+}
+
 function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
   const url = new URL(req.url || '/', `http://localhost:${currentPort}`)
+
+  // 公开只读分享路由：凭据是分享令牌本身，不是 WebUI token。
+  // 有效期与撤销状态由分享服务在每次读取正文与每个附件时重新判定。
+  if (url.pathname.startsWith('/share/')) {
+    if (!shareService) {
+      sendJson(res, 404, { error: 'Not found' })
+      return
+    }
+    void handleShareHttpRequest(shareService, req, res)
+    return
+  }
 
   // API 路由需要 token 认证
   if (url.pathname.startsWith('/api/')) {

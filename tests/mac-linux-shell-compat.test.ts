@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect } from 'vitest'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
+import { resolveCommandShell } from '../electron/command-tasks'
 
 /**
  * macOS / Linux 兼容性回归（3.5.1 shell 与搜索工具链纯 Windows 实现）。
@@ -59,30 +60,35 @@ describe('P0-1 executeCommandWithShell 在 POSIX 上兜底到 /bin/sh', () => {
     mainSrc.indexOf("'executeCommandWithShell'"),
     mainSrc.indexOf('// Web search (Bing)'),
   )
-  it('handler 内按 process.platform 分支，且非 win32 用 /bin/sh -c', () => {
-    expect(handler).toContain("process.platform === 'win32'")
-    expect(handler).toContain("'/bin/sh'")
-    expect(handler).toContain("['-c', command]")
+  const originalPlatform = process.platform
+  const setPlatform = (platform: NodeJS.Platform) => {
+    Object.defineProperty(process, 'platform', { value: platform })
+  }
+  afterEach(() => setPlatform(originalPlatform))
+
+  it('旧命令执行入口复用后台执行器的 shell 选择逻辑', () => {
+    expect(handler).toContain('resolveCommandShell(command, shellType)')
   })
-  it('POSIX 分支不注入 Windows 语法（chcp / >nul / & { }）', () => {
-    // 只取 else 分支里到 shellArgs 赋值为止的代码，排除后面共享的 spawn/promise 部分；
-    // 再去掉注释行，避免注释里提到这些词导致误判。
-    const elseStart = handler.indexOf('} else {')
-    const branch = handler.slice(elseStart, handler.indexOf('const MAX_BUFFER', elseStart))
-    const codeOnly = branch.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
-    expect(codeOnly).not.toContain('chcp 65001')
-    expect(codeOnly).not.toContain('>nul')
-    expect(codeOnly).toContain("shellArgs = ['-c', command]")
+  it.each(['darwin', 'linux'] as const)('%s 按指定 shell 执行，并为旧 Windows 值回退到 sh', (platform) => {
+    setPlatform(platform)
+    const command = 'echo clerkbox'
+    expect(resolveCommandShell(command, 'cmd')).toEqual({ shellPath: '/bin/sh', shellArgs: ['-c', command] })
+    expect(resolveCommandShell(command, 'powershell')).toEqual({ shellPath: '/bin/sh', shellArgs: ['-c', command] })
+    expect(resolveCommandShell(command, 'sh')).toEqual({ shellPath: '/bin/sh', shellArgs: ['-c', command] })
+    expect(resolveCommandShell(command, 'bash')).toEqual({ shellPath: '/bin/bash', shellArgs: ['-c', command] })
+    expect(resolveCommandShell(command, 'zsh')).toEqual({ shellPath: '/bin/zsh', shellArgs: ['-c', command] })
   })
   it('Windows 分支仍保留 cmd.exe / powershell.exe 与 chcp（主平台不回归）', () => {
-    expect(handler).toContain("'cmd.exe'")
-    expect(handler).toContain("'powershell.exe'")
-    expect(handler).toContain('chcp 65001')
-  })
-  it('bash/zsh/sh 有显式 POSIX shell 映射', () => {
-    expect(handler).toContain("bash: '/bin/bash'")
-    expect(handler).toContain("zsh: '/bin/zsh'")
-    expect(handler).toContain("sh: '/bin/sh'")
+    setPlatform('win32')
+    const command = 'echo clerkbox'
+    expect(resolveCommandShell(command, 'cmd')).toEqual({
+      shellPath: 'cmd.exe',
+      shellArgs: ['/c', 'chcp 65001 >nul 2>&1 && echo clerkbox'],
+    })
+    expect(resolveCommandShell(command, 'powershell')).toEqual({
+      shellPath: 'powershell.exe',
+      shellArgs: ['-NoProfile', '-Command', expect.stringContaining('chcp 65001 > $null; echo clerkbox')],
+    })
   })
   it('executeCommand handler 仍是跨平台的（工具层的兜底来源）', () => {
     const execHandler = mainSrc.slice(

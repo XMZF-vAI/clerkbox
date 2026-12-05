@@ -514,7 +514,7 @@ Switching the interface mode to "Coding" lights up the Git capability surface; "
 
 ## Desktop Control & Agent Browser
 
-Both capabilities act as the user on this machine and are **fail-closed by default** (they only get a channel when you turn them on in settings):
+Both capabilities are enabled by default on the desktop and can be turned off individually under **Settings → Chat & tools**:
 
 - **Computer Use**: the AI synthesises real keyboard and mouse events to drive desktop tasks; an on-screen trail plus a status badge shows "controlling your computer", Escape is a global kill switch, and the approval tier is separate from ordinary commands
 - **Agent browser**: a separate, controlled browser partition where the AI can navigate / click / fill forms / read pages; the workbench panel shows the operation live, and sessions are isolated from each other

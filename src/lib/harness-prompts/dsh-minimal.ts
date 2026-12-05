@@ -41,12 +41,12 @@ export function dshMinimalTransformTools<T extends { name: string; description: 
           ...d,
           description:
             'Persistent shell — the only way to read files (cat/type), create files (echo/Set-Content redirection), list directories (dir/ls), search content (findstr/Select-String/rg), and run programs. ' +
-            'State persists across calls in the same session (cwd, env vars, exported variables). Windows defaults to cmd.exe (use shell=powershell for PowerShell cmdlets, $env:NAME variables, and Start-Job for long-lived tasks).\n' +
+            'State persists across calls in the same session (cwd, env vars, exported variables). Windows defaults to cmd.exe (use shell=powershell for PowerShell cmdlets, $env:NAME variables,).\n' +
             'Usage:\n' +
-            '- Commands time out after 120000 ms by default; pass timeout (ms, max 600000) for long-running commands. On timeout the process tree is killed and the captured output is returned.\n' +
+            '- Commands wait in the foreground for 120000 ms by default. Pass timeout (ms, max 600000) to change this budget.\n' +
             '- Output over 16000 chars is truncated (matches upstream str-replace-editor maxOutputChars) and the full output is saved to a file whose path is returned.\n' +
             '- Avoid commands that produce very large outputs in one shot. For a specific line range, use `sed -n 10,25p path` (POSIX) or `Get-Content path | Select-Object -Skip 9 -First 16` (PowerShell).\n' +
-            '- Long-lived commands should run in the background: `sleep 10 &` (POSIX) or `Start-Job { ... }` (PowerShell). This harness does NOT have a separate background-task tool — use shell job control.\n' +
+            '- Check the tool schema before starting long-running commands.\n' +
             '- cmd notes: quote paths containing spaces with double quotes; chain commands with &&; %% for a literal %. PowerShell notes: URLs containing & must be quoted; use single-quoted strings to avoid $ expansion.',
         }
       }

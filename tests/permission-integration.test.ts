@@ -11,6 +11,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
+import { requestLocalPermission, resolveLocalPermission, usePermissionStore, type LocalPermission } from '../src/stores/permission-store'
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(`../src/${rel}`, import.meta.url)), 'utf8')
 
@@ -53,19 +54,45 @@ describe('项目级持久规则接进判定引擎', () => {
 
 describe('审批确认统一进对话', () => {
   it('loop 里 6 个审批门全走 askPermission，只有 helper 内部保留 confirm 回落', () => {
-    const asks = loop.match(/askPermission\(ports,/g) ?? []
+    const check = loop.slice(loop.indexOf('export async function checkToolPermission'), loop.indexOf('/** Collapse all intermediate messages'))
+    const asks = check.match(/await ask\(/g) ?? []
     expect(asks.length).toBe(6)
+    expect(check).toContain('askPermission(ports, request, opts.signal)')
     const confirms = loop.match(/ports\.permission\.confirm\(/g) ?? []
     expect(confirms.length).toBe(1) // 仅 askPermission 内部的 fallback
   })
 
   it('渲染层 confirmInChat 对所有 reason 开放（不再只放行 workflow-script）', () => {
     expect(useAgent).not.toContain("if (request.reason !== 'workflow-script') return null")
-    expect(useAgent).toContain('return requestLocalPermission({ sessionId, requestId: makeId(), ...request })')
+    expect(useAgent).toContain('return requestLocalPermission({ sessionId, requestId: makeId(), ...request }, signal)')
   })
 
-  it('会话停止时挂起审批被兜底兑现为拒绝', () => {
-    expect(useAgent).toContain('cancelLocalPermissions(sessionId)')
+  it('取消父轮时只拒绝父轮的审批，子代理的审批仍可处理', async () => {
+    const parent = new AbortController()
+    const child = new AbortController()
+    const request: Omit<LocalPermission, 'requestId' | 'requestedAt'> = {
+      sessionId: 'permission-cancellation',
+      tool: 'execute_command',
+      args: { command: 'echo preview' },
+      reason: 'outside-cwd',
+      workingDir: 'D:/workspace',
+      risk: 'normal',
+      title: 'Confirm command',
+      body: 'Run outside the workspace',
+    }
+    const parentPermission = requestLocalPermission({ ...request, requestId: 'parent' }, parent.signal)
+    const childPermission = requestLocalPermission({ ...request, requestId: 'child' }, child.signal)
+    try {
+      parent.abort()
+      await expect(parentPermission).resolves.toEqual({ approved: false, scope: 'once' })
+      expect(usePermissionStore.getState().localBySession[request.sessionId]?.map(({ requestId }) => requestId)).toEqual(['child'])
+      resolveLocalPermission(request.sessionId, 'child', 'allow_once')
+      await expect(childPermission).resolves.toEqual({ approved: true, scope: 'once' })
+    } finally {
+      parent.abort()
+      child.abort()
+      usePermissionStore.getState().clearSession(request.sessionId)
+    }
   })
 })
 

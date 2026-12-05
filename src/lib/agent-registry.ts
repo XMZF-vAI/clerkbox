@@ -267,6 +267,10 @@ export async function getAllAgents(workingDir: string): Promise<AgentDefinition[
       if (a.origin === origin) map.set(a.agentType, a)
     }
   }
+  // 插件 agent 只填空位：包命名空间之外的独立定义（内置 / 用户级 / 项目级）永远优先
+  for (const agent of pluginAgentRegistry.values()) {
+    if (!map.has(agent.agentType)) map.set(agent.agentType, agent)
+  }
   return Array.from(map.values())
 }
 
@@ -278,4 +282,29 @@ export async function findAgent(
 ): Promise<AgentDefinition | null> {
   const all = await getAllAgents(workingDir)
   return all.find((a) => a.agentType === agentType) ?? null
+}
+
+// ── 组合插件的子 Agent（包命名空间） ──
+
+const pluginAgentRegistry = new Map<string, AgentDefinition>()
+
+/** 注册一个插件子 agent；agentType 已被内置或其它插件占用时抛错，绝不覆盖 */
+export function registerPluginAgent(agent: AgentDefinition): void {
+  if (pluginAgentRegistry.has(agent.agentType) || BUILTIN_AGENTS.some((existing) => existing.agentType === agent.agentType)) {
+    throw new Error(`agent "${agent.agentType}" is already registered`)
+  }
+  pluginAgentRegistry.set(agent.agentType, agent)
+}
+
+/** 撤销一个插件子 agent；未注册视为成功 */
+export function unregisterPluginAgent(agentType: string): void {
+  pluginAgentRegistry.delete(agentType)
+}
+
+export function listPluginAgents(): AgentDefinition[] {
+  return [...pluginAgentRegistry.values()]
+}
+
+export function hasPluginAgent(agentType: string): boolean {
+  return pluginAgentRegistry.has(agentType)
 }

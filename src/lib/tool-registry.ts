@@ -13,6 +13,7 @@ export type { EditDiffMeta, EditDiffLine }
 import type { WorkflowProgressSnapshot } from './workflow-runtime'
 import type { ToolDefinition, MemoryEntry, TodoItem, UserQuestion, ReadFileSnapshot, HarnessMode, FileMutation, ToolResultImage } from '../types/agent'
 import type { McpToolInfo } from '../types/ipc'
+import type { CommandTaskSnapshot } from '../types/command-task'
 
 // ── Shared limits（与工具描述中的数值严格一致，改动时两处同步）──
 
@@ -27,6 +28,11 @@ const MAX_COMMAND_OUTPUT_CHARS = 50_000
 /** execute_command：默认/最大超时（毫秒），与 main.ts 的钳制一致 */
 const COMMAND_DEFAULT_TIMEOUT_MS = 120_000
 const COMMAND_MAX_TIMEOUT_MS = 600_000
+let commandExecutionSequence = 0
+
+function makeCommandExecutionId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `command-${Date.now()}-${++commandExecutionSequence}-${Math.random().toString(36).slice(2)}`
+}
 /** 搜索工具：返回的匹配/文件条目上限 */
 const SEARCH_MAX_ENTRIES = 100
 /** 搜索工具：单行输出截断长度 */
@@ -178,7 +184,7 @@ const shellTools: ToolDefinition[] = [
       'Execute a command in the terminal. On Windows the default is cmd.exe (use shell=powershell for PowerShell cmdlets); on macOS/Linux the default is the POSIX shell /bin/sh (use shell=bash or shell=zsh for a specific POSIX shell).\n' +
       'Usage:\n' +
       '- Prefer the dedicated tools instead of shell commands: read_file over cat/type, write_file/search_replace over echo/Set-Content/Out-File, search_files/search_content over find/Select-String. Reserve this tool for running programs, git, npm, package managers, and other system operations.\n' +
-      '- Commands time out after 120000 ms by default; pass timeout (ms, max 600000) for long-running commands. On timeout the process tree is killed and the captured output is returned.\n' +
+      '- Commands wait in the foreground for 120000 ms by default. Pass timeout (ms, max 600000) to change this budget.\n' +
       '- Output over 50000 chars is truncated and the full output is saved to a file whose path is returned — use read_file with offset/limit to inspect it instead of re-running the command.\n' +
       '- cmd notes: quote paths containing spaces with double quotes; chain commands with &&; %% for a literal %. PowerShell notes: URLs containing & must be quoted; use single-quoted strings to avoid $ expansion. POSIX notes: single-quote paths with spaces; use && to chain; /bin/sh -c is used by default.',
     parameters: {
@@ -193,6 +199,22 @@ const shellTools: ToolDefinition[] = [
     },
   },
 ]
+
+function withCommandTaskOptions(tool: ToolDefinition): ToolDefinition {
+  return {
+    ...tool,
+    description: tool.description +
+      '\n- Set run_in_background=true for a server or long-running command. The main conversation receives a task ID immediately. Eligible commands that reach their foreground timeout keep running in the background. The host delivers the result on completion. After launch, continue independent work or end this turn and let the notification resume the conversation. Do not sleep, poll, or call computer_wait to wait for the command to finish.',
+    parameters: {
+      ...tool.parameters,
+      properties: {
+        ...(tool.parameters as { properties?: Record<string, unknown> }).properties,
+        timeout: { type: 'number', description: 'Foreground wait budget in milliseconds (default 120000, max 600000). Eligible commands can continue in the background.' },
+        run_in_background: { type: 'boolean', description: 'Start as a background task in the main conversation.' },
+      },
+    },
+  }
+}
 
 const webTools: ToolDefinition[] = [
   {
@@ -407,6 +429,10 @@ export interface ToolContext {
   recordImage?: (image: ToolResultImage) => void
   /** 本次调用的 toolCallId：快照索引要按它回溯到具体的工具调用 */
   toolCallId?: string
+  subAgentId?: string
+  signal?: AbortSignal
+  /** 主对话接收后台命令的终态。子代理命令依然可以显示实时输出。 */
+  onCommandTaskFinished?: (task: CommandTaskSnapshot) => void
   /**
    * 写文件成功后的变更前快照回调（消息撤回 / 改动回滚的采集点）。
    * 只有 write_file / search_replace 会调用；正文不落消息，由宿主落盘并换回索引。
@@ -775,17 +801,20 @@ class ToolRegistry {
    * 放在这一层而不是模型请求前另做一遍，是因为兼容模式的 transformTools 也是
    * 在这里跑的：两处过滤要共用同一个出口，否则某个 harness 模式会把它们漏回来。
    */
-  getDefinitionsForMode(mode: HarnessMode): ToolDefinition[] {
+  getDefinitionsForMode(mode: HarnessMode, allowBackgroundCommands = true): ToolDefinition[] {
     const visible = this.builtinDefinitions.filter((t) => this.isAgentActionDefinitionVisible(t.name))
+    const addCommandOptions = (tools: ToolDefinition[]) => allowBackgroundCommands && ipc.supportsCommandTasks?.()
+      ? tools.map((t) => t.name === 'execute_command' ? withCommandTaskOptions(t) : t)
+      : tools
     if (mode === 'default') {
       // 描述三要素（When to use / When NOT / 失败语义）只追加在 default 模式：
       // harness 兼容模式各自有简短描述哲学，不灌模板话。返回新对象，不 mutate 注册表。
-      const guided = applyToolDescriptionGuides(visible)
+      const guided = addCommandOptions(applyToolDescriptionGuides(visible))
       return this.mcpDefinitions.length === 0 ? guided : [...guided, ...this.mcpDefinitions]
     }
     const content = HARNESS_MODE_CONTENT[mode]
     const transform = content.transformTools
-    const builtins = transform ? transform(visible) : visible
+    const builtins = addCommandOptions(transform ? transform(visible) : visible)
     return content.includeMcpTools === false ? builtins : [...builtins, ...this.mcpDefinitions]
   }
 
@@ -1140,7 +1169,47 @@ class ToolRegistry {
           COMMAND_MAX_TIMEOUT_MS
         )
         try {
-          const result = await ipc.executeCommandWithShell(command, cwd, shellType, ctx?.sessionId, timeoutMs)
+          const runInBackground = args.run_in_background === true
+          const notify = ctx?.onCommandTaskFinished
+          const sessionId = ctx?.sessionId
+          const toolCallId = ctx?.toolCallId
+          const tracked = ipc.supportsCommandTasks?.() && !!sessionId && !!toolCallId
+          if (runInBackground && (!tracked || !notify)) {
+            return 'Error: Background commands are only available in the main conversation.'
+          }
+          const signal = ctx?.signal
+          if (signal?.aborted) return 'Error: Command stopped.'
+          const result = await (async () => {
+            if (!tracked) {
+              return {
+                kind: 'finished' as const,
+                ...await ipc.executeCommandWithShell(command, cwd, shellType, sessionId, timeoutMs),
+              }
+            }
+            const call = { sessionId, toolCallId, executionId: makeCommandExecutionId() }
+            const onAbort = () => { void ipc.cancelCommandTaskCall(call).catch(() => undefined) }
+            signal?.addEventListener('abort', onAbort, { once: true })
+            try {
+              return await ipc.startCommandTask({
+                ...call, subAgentId: ctx?.subAgentId, command, cwd, shellType, timeoutMs,
+                runInBackground, allowBackground: !!notify,
+              })
+            } finally {
+              signal?.removeEventListener('abort', onAbort)
+            }
+          })()
+          if (result.kind === 'background') {
+            if (notify && sessionId) {
+              void ipc.waitForCommandTask(sessionId, result.taskId).then((task) => {
+                if (task) notify(task)
+              }).catch((error) => console.warn('[command-task] completion unavailable', error))
+            }
+            const detail = result.reason === 'timeout'
+              ? `The command reached its foreground wait budget of ${Math.round(timeoutMs / 1000)}s and moved to the background.`
+              : 'The command is running in the background.'
+            return `${detail} Task ID: ${result.taskId}. The command is still running. The host automatically reports the result when it exits. If the user only asked to start it, briefly confirm the launch and finish this turn. Continue independent work if there is any. Do not sleep, poll, or use computer_wait for completion.`
+          }
+          if (result.stopped) return 'Error: Command stopped.'
           let output = ''
           if (result.stdout?.trim()) output += result.stdout.trim()
           if (result.stderr?.trim()) output += `\n[STDERR] ${result.stderr.trim()}`
@@ -1151,6 +1220,7 @@ class ToolRegistry {
           if (result.timedOut) {
             output += `\n[Command timed out after ${Math.round(timeoutMs / 1000)}s and was killed. If it legitimately needs longer, retry with a larger timeout value in ms (max ${COMMAND_MAX_TIMEOUT_MS}).]`
           }
+          if (result.outputTruncated) output = `[Showing recent command output]\n${output}`
           // 输出超限：全量转存临时文件，模型只看尾部（错误通常在末尾），并拿到文件路径
           if (output.length > MAX_COMMAND_OUTPUT_CHARS) {
             const spillPath = await spillOutputToTempFile(output, ctx, 'cmd-output')

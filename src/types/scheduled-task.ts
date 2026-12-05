@@ -7,11 +7,11 @@
  * - 执行记录与任务共用一份持久化（KV），运行状态在应用重启时统一收敛为「已中断」。
  */
 
-/** 计划周期：每天 / 工作日 / 每周某天 / 每月某天 */
-export type TaskScheduleKind = 'daily' | 'weekdays' | 'weekly' | 'monthly'
+/** 日历周期：每天 / 工作日 / 每周某天 / 每月某天（按本地日历算，跨夏令时按墙上时间） */
+export type CalendarScheduleKind = 'daily' | 'weekdays' | 'weekly' | 'monthly'
 
-export interface TaskSchedule {
-  kind: TaskScheduleKind
+export interface CalendarSchedule {
+  kind: CalendarScheduleKind
   /** 周几（kind=weekly 生效）：0=周日 … 6=周六 */
   weekday?: number
   /** 每月几号（kind=monthly 生效）：1-28（避开月末缺失日期） */
@@ -21,6 +21,30 @@ export interface TaskSchedule {
   /** 触发分钟：0-59 */
   minute: number
 }
+
+/** 一次性：绝对时间戳到点跑一次，跑成功后任务自动停用 */
+export interface OnceSchedule {
+  kind: 'once'
+  /** 触发时刻（epoch ms） */
+  at: number
+}
+
+/** 固定间隔：anchorAt + k·everyMs，纯时间戳差计算（不受夏令时影响） */
+export interface IntervalSchedule {
+  kind: 'interval'
+  /** 间隔毫秒数（MIN_INTERVAL_MS..MAX_INTERVAL_MS） */
+  everyMs: number
+  /** 间隔序列起点（epoch ms） */
+  anchorAt: number
+}
+
+/**
+ * 计划是判别联合：日历模式按本地日历算，once/interval 按时间戳算。
+ * 旧行只有 kind+hour+minute，仍能直接水合进 CalendarSchedule，无需迁移。
+ */
+export type TaskSchedule = CalendarSchedule | OnceSchedule | IntervalSchedule
+
+export type TaskScheduleKind = TaskSchedule['kind']
 
 /** 本次执行的触发来源：到点自动 / 用户手动「立即运行」 */
 export type TaskRunTrigger = 'schedule' | 'manual'

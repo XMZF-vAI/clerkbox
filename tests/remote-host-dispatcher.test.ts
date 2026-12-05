@@ -269,6 +269,34 @@ describe('explicitly paired full desktop workbench', () => {
     await expect(dispatcher.invoke(principal, 'remoteEnable', [])).rejects.toThrow('remote-forbidden-method')
   })
 
+  it('allows authorized command task reads and scoped stops without exposing command starts', async () => {
+    const list = vi.fn(() => [{ id: 'task-one', sessionId: 's1' }])
+    const stop = vi.fn(() => true)
+    const start = vi.fn()
+    const wait = vi.fn()
+    handlers.set('listCommandTasks', list)
+    handlers.set('stopCommandTask', stop)
+    handlers.set('startCommandTask', start)
+    handlers.set('waitForCommandTask', wait)
+
+    expect(await dispatcher.invoke({ ...principal, control: false }, 'listCommandTasks', ['s1']))
+      .toEqual([{ id: 'task-one', sessionId: 's1' }])
+    expect(list).toHaveBeenCalledWith(null, 's1')
+    expect(await dispatcher.invoke(principal, 'stopCommandTask', ['s1', 'task-one'])).toBe(true)
+    expect(stop).toHaveBeenCalledWith(null, 's1', 'task-one')
+
+    await expect(dispatcher.invoke({ ...principal, control: false }, 'stopCommandTask', ['s1', 'task-one'])).rejects.toThrow('remote-control-disabled')
+    await expect(dispatcher.invoke({ ...principal, scope: undefined }, 'listCommandTasks', ['s1'])).rejects.toThrow('remote-forbidden-method')
+    await expect(dispatcher.invoke(principal, 'listCommandTasks', ['missing'])).rejects.toThrow('remote-session-unavailable')
+    await expect(dispatcher.invoke(principal, 'stopCommandTask', ['s1', '../task-one'])).rejects.toThrow('remote-invalid-arguments')
+    await expect(dispatcher.invoke(principal, 'startCommandTask', [])).rejects.toThrow('remote-forbidden-method')
+    await expect(dispatcher.invoke(principal, 'waitForCommandTask', ['s1', 'task-one'])).rejects.toThrow('remote-forbidden-method')
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(start).not.toHaveBeenCalled()
+    expect(wait).not.toHaveBeenCalled()
+  })
+
   it('permits file edits and large previews, with terminal ids isolated per device', async () => {
     const target = path.join(outside, 'notes.txt')
     await dispatcher.invoke(principal, 'writeFile', [target, 'edited remotely'])

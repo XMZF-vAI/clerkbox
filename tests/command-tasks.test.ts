@@ -1,0 +1,154 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import { describe, expect, it, vi } from 'vitest'
+import { CommandTasks } from '../electron/command-tasks'
+import type { CommandTaskRequest, CommandTaskSnapshot } from '../src/types/command-task'
+
+const isWindows = process.platform === 'win32'
+const sessionId = 'session-a'
+let execution = 0
+
+function request(command: string, options: Partial<CommandTaskRequest> = {}): CommandTaskRequest {
+  return {
+    sessionId,
+    toolCallId: 'call',
+    executionId: `execution-${++execution}`,
+    command,
+    shellType: isWindows ? 'powershell' : 'sh',
+    timeoutMs: 15_000,
+    runInBackground: false,
+    allowBackground: true,
+    ...options,
+  }
+}
+
+function ticking(seconds: number): string {
+  return isWindows
+    ? `Write-Output tick-one; Start-Sleep -Milliseconds 400; Write-Output tick-two; Start-Sleep -Seconds ${seconds}`
+    : `printf 'tick-one\\n'; sleep 0.4; printf 'tick-two\\n'; sleep ${seconds}`
+}
+
+function running(tasks: CommandTasks, taskId: string): CommandTaskSnapshot | undefined {
+  return tasks.list(sessionId).find((task) => task.id === taskId)
+}
+
+describe('command task lifecycle', () => {
+  it('keeps a child command through turn cancellation and stops only that execution', async () => {
+    const tasks = new CommandTasks()
+    const child = request(ticking(20), { subAgentId: 'agent-1' })
+    const parent = request(ticking(20))
+    try {
+      const childDone = tasks.start(child)
+      const parentDone = tasks.start(parent)
+      expect(tasks.list(sessionId)).toHaveLength(2)
+      expect(tasks.cancelSession(sessionId)).toBe(1)
+      expect(await parentDone).toMatchObject({ stopped: true })
+      expect(tasks.list(sessionId).filter((task) => task.status === 'running')).toHaveLength(1)
+      expect(tasks.cancelCall(child)).toBe(true)
+      expect(await childDone).toMatchObject({ stopped: true })
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+
+  it('honors cancellation that arrives before the matching start', async () => {
+    const tasks = new CommandTasks()
+    const child = request(ticking(20), { subAgentId: 'agent-1' })
+    try {
+      expect(tasks.cancelCall(child)).toBe(false)
+      expect(await tasks.start(child)).toMatchObject({ stopped: true })
+      expect(tasks.list(sessionId)).toEqual([])
+    } finally {
+      await tasks.dispose()
+    }
+  })
+  it('streams output while a foreground command is still waiting', async () => {
+    const tasks = new CommandTasks()
+    const published: CommandTaskSnapshot[] = []
+    tasks.subscribe((snapshot) => published.push(snapshot))
+    try {
+      const result = await tasks.start(request(ticking(1)))
+      expect(result).toMatchObject({ kind: 'finished', exitCode: 0, stdout: expect.stringContaining('tick-two') })
+      expect(published.some((task) => task.status === 'running' && task.output.includes('tick-one'))).toBe(true)
+      expect(tasks.list(sessionId).at(-1)).toMatchObject({ status: 'succeeded', wasBackground: false })
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+
+  it('keeps a background command running after the turn is cancelled and stops it by task ID', async () => {
+    const tasks = new CommandTasks()
+    try {
+      const result = await tasks.start(request(ticking(20), { runInBackground: true }))
+      expect(result.kind).toBe('background')
+      if (result.kind !== 'background') throw new Error('Expected a background task')
+      await vi.waitFor(() => expect(running(tasks, result.taskId)?.output).toContain('tick-two'), { timeout: 12_000 })
+      expect(tasks.cancelSession(sessionId)).toBe(0)
+      expect(tasks.stopTask('session-b', result.taskId)).toBe(false)
+      expect(tasks.stopTask(sessionId, result.taskId)).toBe(true)
+      expect(tasks.stopTask(sessionId, result.taskId)).toBe(false)
+      await vi.waitFor(() => expect(running(tasks, result.taskId)).toMatchObject({ status: 'stopped', wasBackground: true }), { timeout: 3_000 })
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+
+  it('promotes a command after the foreground budget and retains its final output', async () => {
+    const tasks = new CommandTasks()
+    const command = isWindows
+      ? 'Write-Output before; Start-Sleep -Seconds 2; Write-Output finished'
+      : 'echo before; sleep 2; echo finished'
+    try {
+      const result = await tasks.start(request(command, { timeoutMs: 1_000 }))
+      expect(result).toMatchObject({ kind: 'background', reason: 'timeout' })
+      if (result.kind !== 'background') throw new Error('Expected a background task')
+      expect(await tasks.waitForTask('session-b', result.taskId)).toBeUndefined()
+      const expected = {
+        status: 'succeeded', wasBackground: true, output: expect.stringContaining('finished'),
+      }
+      expect(await tasks.waitForTask(sessionId, result.taskId)).toMatchObject(expected)
+      expect(await tasks.waitForTask(sessionId, result.taskId)).toMatchObject(expected)
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+
+  it.skipIf(!isWindows)('stops the subprocess started by a Windows background shell', async () => {
+    const tasks = new CommandTasks()
+    const script = 'console.log(process.pid); setInterval(function(){},1000)'
+    const command = `& "${process.execPath}" -e '${script}'`
+    try {
+      const result = await tasks.start(request(command, { runInBackground: true }))
+      expect(result.kind).toBe('background')
+      if (result.kind !== 'background') throw new Error('Expected a background task')
+      let pid = 0
+      await vi.waitFor(() => {
+        pid = Number(running(tasks, result.taskId)?.output.trim())
+        expect(pid).toBeGreaterThan(0)
+      }, { timeout: 12_000 })
+      expect(process.kill(pid, 0)).toBe(true)
+      expect(tasks.stopTask(sessionId, result.taskId)).toBe(true)
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3_000 })
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+
+  it('times out a wait-only command and removes session data on deletion', async () => {
+    const tasks = new CommandTasks()
+    try {
+      const command = isWindows ? 'Start-Sleep -Seconds 10' : 'sleep 10'
+      const result = await tasks.start(request(command, { timeoutMs: 1_000 }))
+      expect(result).toMatchObject({ kind: 'finished', timedOut: true })
+      const background = await tasks.start(request(ticking(20), { runInBackground: true }))
+      if (background.kind !== 'background') throw new Error('Expected a background task')
+      const completion = tasks.waitForTask(sessionId, background.taskId)
+      tasks.deleteSession(sessionId)
+      expect(await completion).toBeUndefined()
+      expect(await tasks.start(request(ticking(20), { runInBackground: true }))).toMatchObject({ kind: 'finished', stopped: true })
+      await delay(200)
+      expect(tasks.list(sessionId)).toEqual([])
+    } finally {
+      await tasks.dispose()
+    }
+  }, 20_000)
+})

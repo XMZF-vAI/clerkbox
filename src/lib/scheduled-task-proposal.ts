@@ -1,12 +1,14 @@
 import { ipc } from './ipc-client'
+import { MAX_INTERVAL_MS, MIN_INTERVAL_MS, clampIntervalMs, formatInterval } from './scheduled-task'
 import type {
+  CalendarSchedule,
+  CalendarScheduleKind,
   ScheduledTask,
   ScheduledTaskDraft,
   ScheduledTaskProposal,
   TaskProposalAction,
   TaskProposalDecision,
   TaskSchedule,
-  TaskScheduleKind,
 } from '../types/scheduled-task'
 
 /**
@@ -34,15 +36,16 @@ const MAX_PROMPT_CHARS = 4000
 const MAX_RATIONALE_CHARS = 500
 const MAX_WORKING_DIR_CHARS = 500
 
-const SCHEDULE_KINDS: readonly TaskScheduleKind[] = ['daily', 'weekdays', 'weekly', 'monthly']
+const CALENDAR_KINDS: readonly CalendarScheduleKind[] = ['daily', 'weekdays', 'weekly', 'monthly']
+const ALL_KINDS = 'daily | weekdays | weekly | monthly | once | interval'
 
 /** 英文星期名：只出现在给模型看的工具输出里，界面文案另走 i18n */
 const WEEKDAY_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const
 
-/** 一次性/相对时刻的常见写法：命中即给出可转述的拒绝理由，而不是含糊报错 */
-const ONE_SHOT_HINTS = [
-  'once', 'one_time', 'onetime', 'single', 'at', 'when', 'later', 'after',
-  'in', 'interval', 'every_n', 'relative', 'minutes', 'hours', 'tomorrow',
+/** 相对时刻的常见写法：命中即给出可转述的引导，而不是含糊报错 */
+const RELATIVE_HINTS = [
+  'one_time', 'onetime', 'single', 'when', 'later', 'after',
+  'in', 'every_n', 'relative', 'minutes', 'hours', 'tomorrow',
 ]
 
 type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string }
@@ -58,31 +61,87 @@ function parseInteger(raw: unknown, label: string, min: number, max: number): Pa
   return { ok: true, value }
 }
 
+/** 解析绝对时刻：epoch 毫秒或 ISO 8601 字符串；其余一律报错 */
+function parseTimestamp(raw: unknown, label: string): ParseResult<number> {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return fail(`Error: ${label} must be a finite epoch-millisecond timestamp or an ISO 8601 string`)
+    return { ok: true, value: Math.round(raw) }
+  }
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (!text) return fail(`Error: ${label} must be an epoch-millisecond timestamp or an ISO 8601 string`)
+    if (/^-?\d+$/.test(text)) {
+      const value = Number(text)
+      if (!Number.isFinite(value)) return fail(`Error: ${label} is not a valid timestamp: "${text}"`)
+      return { ok: true, value }
+    }
+    const parsed = Date.parse(text)
+    if (!Number.isFinite(parsed)) return fail(`Error: ${label} is not a valid timestamp: "${text}"`)
+    return { ok: true, value: parsed }
+  }
+  return fail(`Error: ${label} is required (epoch milliseconds or an ISO 8601 string such as 2026-12-05T09:00:00.000Z)`)
+}
+
+/** kind=once：一次性的绝对时刻 */
+function parseOnceSchedule(input: Record<string, unknown>): ParseResult<TaskSchedule> {
+  const at = parseTimestamp(input.at, 'schedule.at')
+  if (!at.ok) return at
+  return { ok: true, value: { kind: 'once', at: at.value } }
+}
+
+/** kind=interval：固定间隔，间隔被收紧到 [MIN_INTERVAL_MS, MAX_INTERVAL_MS]，锚点默认取当前时刻 */
+function parseIntervalSchedule(input: Record<string, unknown>): ParseResult<TaskSchedule> {
+  const fromMinutes = input.every_minutes !== undefined
+  const raw = fromMinutes ? input.every_minutes : input.everyMs ?? input.every_ms
+  if (raw === undefined) {
+    return fail('Error: schedule.every_minutes (or schedule.everyMs) is required when schedule.kind is "interval"')
+  }
+  const numeric = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fail(
+      `Error: schedule.every_minutes must be a positive number of minutes (or give schedule.everyMs in milliseconds); ` +
+        `the resulting gap is clamped to ${MIN_INTERVAL_MS / 60_000} minutes … ${MAX_INTERVAL_MS / 60_000} minutes`,
+    )
+  }
+  const everyMs = clampIntervalMs(fromMinutes ? numeric * 60_000 : numeric)
+  if (everyMs === null) return fail('Error: schedule.every_minutes must be a positive number of minutes')
+  const anchorRaw = input.anchorAt ?? input.anchor_at
+  if (anchorRaw === undefined) return { ok: true, value: { kind: 'interval', everyMs, anchorAt: Date.now() } }
+  const anchor = parseTimestamp(anchorRaw, 'schedule.anchor_at')
+  if (!anchor.ok) return anchor
+  return { ok: true, value: { kind: 'interval', everyMs, anchorAt: anchor.value } }
+}
+
 /**
- * 解析计划：只接受「周期 + 本地时刻」。
- * 一次性任务（20 分钟后 / 明天 9 点）在数据模型里不存在，这里给出可转述的拒绝理由。
+ * 解析计划：日历模式（周期 + 本地时刻）、一次性（绝对时刻）、固定间隔（时间戳差）。
+ * 未知 kind 与脏字段一律显式报错，绝不静默纠正。
  */
 export function parseTaskSchedule(raw: unknown): ParseResult<TaskSchedule> {
-  if (!raw || typeof raw !== 'object') return fail('Error: schedule must be an object with kind, hour and minute')
+  if (!raw || typeof raw !== 'object') return fail('Error: schedule must be an object with kind and its fields')
   const input = raw as Record<string, unknown>
   const kind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : ''
-  if (!kind) return fail('Error: schedule.kind is required (daily | weekdays | weekly | monthly)')
-  if (!SCHEDULE_KINDS.includes(kind as TaskScheduleKind)) {
-    const looksOneShot = ONE_SHOT_HINTS.some((hint) => kind === hint || kind.startsWith(`${hint}_`))
-    if (looksOneShot) {
+  if (!kind) return fail(`Error: schedule.kind is required (${ALL_KINDS})`)
+  if (kind === 'once') return parseOnceSchedule(input)
+  if (kind === 'interval') return parseIntervalSchedule(input)
+  if (!CALENDAR_KINDS.includes(kind as CalendarScheduleKind)) {
+    if (RELATIVE_HINTS.some((hint) => kind === hint || kind.startsWith(`${hint}_`))) {
       return fail(
-        `Error: schedule.kind "${kind}" is a one-shot schedule and is not supported. ` +
-          'Scheduled tasks are recurring only (daily / weekdays / weekly on a weekday / monthly on a day of month, at a local clock time). ' +
-          'Tell the user one-off reminders are unavailable, and propose the nearest recurring plan only if it genuinely fits.',
+        `Error: schedule.kind "${kind}" is not a supported plan. ` +
+          'For a one-off run use kind="once" with schedule.at (epoch milliseconds or an ISO 8601 string); ' +
+          'for a repeating gap use kind="interval" with schedule.every_minutes.',
       )
     }
-    return fail(`Error: schedule.kind "${kind}" is invalid; expected daily | weekdays | weekly | monthly`)
+    return fail(`Error: schedule.kind "${kind}" is invalid; expected ${ALL_KINDS}`)
   }
-  for (const forbidden of ['at', 'every', 'interval', 'delay_minutes', 'in_minutes', 'datetime']) {
+  const RECURRING_FORBIDDEN = [
+    'at', 'every', 'every_minutes', 'every_ms', 'everyMs', 'anchor_at', 'anchorAt',
+    'interval', 'delay_minutes', 'in_minutes', 'datetime',
+  ]
+  for (const forbidden of RECURRING_FORBIDDEN) {
     if (input[forbidden] !== undefined) {
       return fail(
-        `Error: schedule.${forbidden} is not supported. Scheduled tasks are recurring: ` +
-          'give schedule.kind plus a local hour and minute.',
+        `Error: schedule.${forbidden} is not supported on a recurring plan. ` +
+          'Give schedule.kind plus a local hour and minute, or switch to kind="once" / kind="interval".',
       )
     }
   }
@@ -91,7 +150,7 @@ export function parseTaskSchedule(raw: unknown): ParseResult<TaskSchedule> {
   const minute = parseInteger(input.minute ?? (typeof input.time === 'string' ? input.time.split(':')[1] : undefined), 'schedule.minute', 0, 59)
   if (!minute.ok) return minute
 
-  const schedule: TaskSchedule = { kind: kind as TaskScheduleKind, hour: hour.value, minute: minute.value }
+  const schedule: CalendarSchedule = { kind: kind as CalendarScheduleKind, hour: hour.value, minute: minute.value }
   if (schedule.kind === 'weekly') {
     const weekday = parseInteger(input.weekday ?? input.day_of_week, 'schedule.weekday (0=Sunday … 6=Saturday)', 0, 6)
     if (!weekday.ok) return weekday
@@ -134,6 +193,10 @@ export function parseTaskDraft(raw: Record<string, unknown>): ParseResult<Schedu
 
 /** 给模型看的计划摘要（语言中性、可复述；界面文案另走 i18n） */
 export function scheduleForModel(schedule: TaskSchedule): string {
+  if (schedule.kind === 'once') return `once at ${new Date(schedule.at).toISOString()}`
+  if (schedule.kind === 'interval') {
+    return `every ${formatInterval(schedule.everyMs)} from ${new Date(schedule.anchorAt).toISOString()}`
+  }
   const clock = `${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}`
   switch (schedule.kind) {
     case 'weekdays':

@@ -23,7 +23,8 @@ vi.mock('../src/lib/compact', () => ({
 vi.mock('../src/lib/tool-registry', () => ({
   toolRegistry: { getDefinitionsForMode: () => [], setAgentActionCapabilities: () => {}, execute: vi.fn() },
 }))
-vi.mock('../src/lib/workflow-runtime', () => ({
+vi.mock('../src/lib/workflow-runtime', async (load) => ({
+  ...await load<typeof import('../src/lib/workflow-runtime')>(),
   abortWorkflowRunsForSession: vi.fn(),
   stopWorkflowRun: vi.fn(),
   listRunningWorkflowRuns: (sessionId: string) => h.workflows.filter((run) => run.sessionId === sessionId && run.status === 'running'),

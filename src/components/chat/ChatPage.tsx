@@ -10,7 +10,7 @@ import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from 
 import MessageList from './MessageList'
 import ChatInput from './ChatInput'
 import ThemeWaves from './ThemeWaves'
-import NEW_CHAT_ICON from '../../assets/new-chat-icon.png'
+import ClerkBoxMascot from '../ui/ClerkBoxMascot'
 import QuestionCard from './QuestionCard'
 import TodoListCard from './TodoListCard'
 import GoalBanner from './GoalBanner'
@@ -19,6 +19,8 @@ import RewindDialog from './RewindDialog'
 import { PermissionApprovalCard } from './PermissionCard'
 import { useUIStore } from '../../stores/ui-store'
 import ModelSetupGuidance from './ModelSetupGuidance'
+import { SubAgentDirectoryButton } from './SubAgentDirectory'
+import ShareEntryButton from '../share/ShareEntryButton'
 import { getRemoteConnection, isCloudRemoteMode } from '../../remote/browser'
 
 interface ChatPageProps {
@@ -176,7 +178,10 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
               <div className={vibe ? 'vibe-empty-intro' : undefined}>
               {vibe && (
                 <header className="vibe-welcome">
-                  <span className="text-ui-xs font-medium tracking-widest text-white/50">ClerkBox · VIBE</span>
+                  <div className="flex items-center gap-2.5">
+                    <ClerkBoxMascot className="h-9 w-9 shrink-0" />
+                    <span className="text-ui-xs font-medium tracking-widest text-white/50">ClerkBox · VIBE</span>
+                  </div>
                   <h1 className="mt-4 text-ui-2xl font-medium tracking-tight text-white/90">{t('vibe.welcomeTitle')}</h1>
                   <p className="mt-3 max-w-md text-ui-sm leading-relaxed text-white/60">{t('vibe.welcomeDescription')}</p>
                 </header>
@@ -184,7 +189,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
               {!vibe && (
                 <header className="mb-7 sm:mb-8">
                   <div className="mb-4 flex items-center gap-2.5">
-                    <img src={NEW_CHAT_ICON} alt="" className="w-9 h-9 rounded-md3-md object-cover" />
+                    <ClerkBoxMascot className="h-9 w-9 shrink-0" />
                     <span className="text-ui-xs font-medium text-dark-onSurfaceVariant/60">{t('shell.welcomeEyebrow')}</span>
                   </div>
                   <h1 className="text-ui-2xl font-semibold tracking-tight text-dark-onSurface">
@@ -208,6 +213,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
                   onEnqueueQueued={requestQueuedFlush}
                   variant={vibe ? 'default' : 'welcome'}
                   vibe={vibe}
+                  showMascot={false}
                 />
               {!vibe && (
                 <>
@@ -232,6 +238,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
             </div>
           </div>
         </div>
+        <PermissionApprovalCard sessionId={sessionId} vibe={vibe} />
         {errorBanner}
         {!vibe && <ThemeWaves />}
       </div>
@@ -246,12 +253,17 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
           消息+输入框会作为刚体被一起卷走（看起来像输入框被拖走且停住）。 */}
       <div className="flex flex-1 flex-col min-h-0 min-w-0 overflow-clip">
         {/* 同级组件的 key 必须唯一；各自按会话重挂载，隔离滚动与输入状态。 */}
+        {/* 分享入口：从当前会话的消息里勾选要发布的内容 */}
+        <div className="flex shrink-0 items-center justify-end gap-2 px-3 pt-2">
+          <ShareEntryButton sessionId={sessionId} />
+        </div>
         <MessageList key={`messages:${sessionId}`} sessionId={sessionId} messages={messages} isStreaming={isCurrentSessionStreaming} vibe={vibe} onResend={handleResend} />
         <GoalBanner sessionId={sessionId} vibe={vibe} />
         <TodoListCard sessionId={sessionId} vibe={vibe} />
         <QuestionCard sessionId={sessionId} vibe={vibe} />
         <PermissionApprovalCard sessionId={sessionId} vibe={vibe} />
         {errorBanner}
+        <SubAgentDirectoryButton sessionId={sessionId} vibe={vibe} />
         <ChatInput key={`composer:${sessionId}`} sessionId={sessionId} onSend={handleSend} onStop={() => { void abort() }} onManualCompact={manualCompact} isCompacting={isCompacting} isStopping={isStopping} isStreaming={isCurrentSessionStreaming} onSendNow={sendQueuedNow} onEnqueueQueued={requestQueuedFlush} vibe={vibe} />
       </div>
       {rewindRetry?.sessionId === sessionId && rewindRetry.messageId === lastUserMessage?.id && lastUserMessage && (

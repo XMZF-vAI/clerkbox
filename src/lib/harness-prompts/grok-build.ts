@@ -60,7 +60,7 @@ Beyond the core file and shell tools, these capabilities are available when the 
 - \`save_memory\` persists durable facts (user preferences, feedback, project decisions); \`search_memory\` retrieves them.
 - \`scheduled_task\` proposes recurring runs for the host app (recurring plans with a local clock time; every change waits for the user to approve it).
 
-> Tool-availability note (vs. upstream Grok Build): this harness does NOT expose \`skill\` as a callable tool, nor a \`background_task_action\` /\`monitor\` pair. Skills are loaded via the system prompt when the user (or the Skill Router) decides they are relevant — read the skill name from the prompt if you want to load its body explicitly. Long-running commands are not detachable: \`execute_command\` runs synchronously and blocks until exit or timeout. Do not invent calls to \`skill\`, \`get_command_or_subagent_output\`, or \`kill_command_or_subagent\`.`
+> Tool-availability note (vs. upstream Grok Build): this harness does NOT expose \`skill\` as a callable tool, nor a \`background_task_action\` /\`monitor\` pair. Skills are loaded via the system prompt when the user (or the Skill Router) decides they are relevant — read the skill name from the prompt if you want to load its body explicitly. Follow the \`execute_command\` schema for background execution. Do not invent calls to \`skill\`, \`get_command_or_subagent_output\`, or \`kill_command_or_subagent\`.`
 
 /**
  * Grok Build 兼容模式的工具集变换：对齐 xAI Grok Build
@@ -88,7 +88,7 @@ export function grokBuildTransformTools<T extends { name: string; description: s
         return {
           ...d,
           description:
-            'Upstream Grok Build "bash" equivalent. Run a shell command (cmd / PowerShell on Windows, bash on POSIX). Output is synchronous — long-running commands block until exit or timeout. There is no separate background-process tool here.',
+            'Upstream Grok Build "bash" equivalent. Run a shell command (cmd / PowerShell on Windows, bash on POSIX).',
         }
       }
       if (d.name === 'read_file') {

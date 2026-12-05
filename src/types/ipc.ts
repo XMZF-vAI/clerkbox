@@ -2,6 +2,22 @@
 import type { AgentCommand, AgentCommandResult, AgentEvent, AgentSnapshot } from '../agent-core/protocol'
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../remote/protocol'
 import type { JouleLoginResult, JouleStateSnapshot } from './joule'
+import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from './command-task'
+import type { BrowserViewportActionResult } from '../lib/browser-viewport'
+import type {
+  CarryConflict,
+  CarrySelection,
+  ClassifiedChanges,
+  RemovalBlocker,
+  WorktreeEntry,
+  WorktreeIssue,
+  WorktreeRecord,
+  WorktreeState,
+} from '../lib/git-worktree'
+import type { DocumentToolActionResult, DocumentToolInfo } from './document-tools'
+import type { WorkspaceTarget, WorkspaceTargetInfo } from './workspace-target'
+import type { ShareAttachmentManifestEntry, ShareCreateResult, ShareSnapshot, ShareSummary } from './share'
+export type { ShareAttachmentManifestEntry, ShareCreateResult, ShareSnapshot, ShareSummary } from './share'
 /**
  * IM 机器人的跨进程类型与主进程共用一份定义（该模块只依赖 zod，且这里全是 type import，
  * 编译后即被擦除，不会把主进程代码或 zod 打进渲染层包）。
@@ -50,6 +66,32 @@ export interface SessionRow {
   default_work_dir?: string | null
   /** 本会话锁定的 harness 模式（default/codex/grok-build/dsh/dsh-minimal/zcode） */
   harness_mode?: string | null
+  /** 归档时间戳；缺省 = 活动会话（老数据没有这个字段，一律视为活动） */
+  archived_at?: number | null
+}
+
+/** 系统全局快捷键的注册结果：失败项带着原因回给设置页展示 */
+export interface GlobalShortcutRegistrationResult {
+  registered: string[]
+  failed: Array<{ id: string; accelerator: string; reason: string }>
+}
+
+/** 对话正文搜索命中（口径见 src/lib/chat-search.ts） */
+export interface MessageSearchHit {
+  sessionId: string
+  messageId: string
+  excerpt: string
+  matchIndex: number
+  timestamp: number
+}
+
+/** 工作区文件搜索命中 */
+export interface WorkspaceFileHit {
+  path: string
+  relativePath: string
+  line: number
+  excerpt: string
+  matchIndex: number
 }
 
 export interface MessageRow {
@@ -311,6 +353,8 @@ export interface PtyCreateInfo {
   cwd?: string
   cols?: number
   rows?: number
+  /** 工作区目标 id（缺省 = 本机）。终端开在哪里由它决定，与设备配对无关。 */
+  targetId?: string
 }
 
 /** 托盘菜单与系统通知文案（主进程没有 i18n 机制，由渲染层下发） */
@@ -452,6 +496,119 @@ export interface GitIdentity {
   userEmail: string | null
 }
 
+// ── 每任务独立 Git worktree（判定/状态机/闸门在 src/lib/git-worktree.ts，这里只放跨进程契约）──
+export type {
+  CarryConflict,
+  CarrySelection,
+  ClassifiedChanges,
+  RemovalBlocker,
+  WorktreeEntry,
+  WorktreeIssue,
+  WorktreeRecord,
+  WorktreeState,
+} from '../lib/git-worktree'
+
+export interface GitWorktreePreviewRequest {
+  /** 会话当前工作目录（仓库根或其子目录） */
+  sourceDir: string
+  /** 预计使用的分支名：只用来算默认目录名 */
+  branch?: string
+}
+
+export interface GitWorktreePreviewResult {
+  ok: boolean
+  issues: WorktreeIssue[]
+  repoRoot: string | null
+  defaultTargetPath: string | null
+  currentBranch: string | null
+  headCommit: string | null
+  branches: string[]
+  changes: ClassifiedChanges | null
+}
+
+export interface GitWorktreeCreateRequest {
+  sessionId: string
+  /** 从哪个目录继承仓库（会话当前工作目录） */
+  sourceDir: string
+  /** 为该工作树新建的分支（必须尚不存在） */
+  branch: string
+  /** 起始 ref：分支名或提交 */
+  baseRef: string
+  targetPath?: string
+  /** 是否把源工作树的未提交改动带进新工作树（staged/unstaged/untracked 分开勾） */
+  carry?: CarrySelection
+}
+
+export interface GitWorktreeCreateResult {
+  ok: boolean
+  record: WorktreeRecord | null
+  issues: WorktreeIssue[]
+  carried: { staged: string[]; unstaged: string[]; untracked: string[] }
+  conflicts: CarryConflict[]
+  skipped: Array<{ path: string; source: 'staged' | 'unstaged' | 'untracked'; reason: 'limit-exceeded' }>
+}
+
+export interface GitWorktreeRecordResult {
+  record: WorktreeRecord | null
+  issues: WorktreeIssue[]
+}
+
+export interface GitWorktreeRemovalCheckRequest {
+  sessionId: string
+  /** 仍在跑的 shell 的工作目录（渲染层提供，宿主按路径包含关系筛） */
+  runningShellCwds?: string[]
+  /** 渲染层已知仍绑定在该目录上的其它会话 */
+  otherSessionIds?: string[]
+}
+
+export interface GitWorktreeRemovalCheckResult {
+  record: WorktreeRecord | null
+  blocked: boolean
+  blockers: RemovalBlocker[]
+  issues: WorktreeIssue[]
+}
+
+export interface GitWorktreeRemoveRequest extends GitWorktreeRemovalCheckRequest {
+  force?: boolean
+  /** 强制移除必须带用户显式确认 */
+  confirmed?: boolean
+}
+
+export interface GitWorktreeRemoveResult {
+  ok: boolean
+  record: WorktreeRecord | null
+  blockers: RemovalBlocker[]
+  issues: WorktreeIssue[]
+}
+
+
+export type VoiceRecognitionLanguage = 'zh' | 'en'
+
+/** 分享创建入参：projection 由渲染层用同一份投影实现算好（预览即发布内容） */
+export interface ShareCreatePayload {
+  projection: unknown
+  ttlMs: number
+  mode: 'view' | 'import'
+}
+
+/** 分享导入入参：confirmed 必须是收件人本人的显式确认；新会话 id 由主进程生成并回传 */
+export interface ShareImportPayload {
+  token: string
+  confirmed: boolean
+}
+
+/** 分享附件读取结果：base64 + 清单项（inert 内容由渲染层按纯静态方式处理） */
+export interface ShareAttachmentReadResult {
+  entry: ShareAttachmentManifestEntry
+  data: string
+}
+
+export interface ShareImportResult {
+  sessionId: string
+  messageCount: number
+  title: string
+}
+
 export interface ClerkBoxAPI {
   selectFolder: () => Promise<string | null>
   selectImageFile: () => Promise<string | null>
@@ -486,6 +643,8 @@ export interface ClerkBoxAPI {
   agentBrowserCommand: (command: unknown) => Promise<unknown>
   /** Agent 浏览器 guest 是否已挂载（面板是否至少打开过一次） */
   agentBrowserReady: () => Promise<boolean>
+  /** 内置浏览器设备预览与导出（setViewport / capturePng / exportPdf）；仅桌面主窗口可用 */
+  browserViewportAction: (request: unknown) => Promise<BrowserViewportActionResult>
   /**
    * 请渲染层打开 Agent 浏览器标签。
    * 只有 AI 真的发出了浏览器命令时才会走到这里 —— 能力开关打开本身不触发。
@@ -507,10 +666,22 @@ export interface ClerkBoxAPI {
   deleteFile: (path: string) => Promise<void>
   selectSkillFile: () => Promise<string | null>
   parseSkillFile: (filePath: string) => Promise<ParseSkillFileResult>
+  /** 读取本地插件包目录（manifest 原文 + 包内文本文件），已做 realpath 包含性校验；仅桌面端 */
+  pluginReadBundle: (dir: string) => Promise<PluginBundleReadResult>
   listDir: (path: string) => Promise<FileEntry[]>
   executeCommand: (command: string, cwd?: string, sessionId?: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; exitCode: number; encodingFallback?: boolean; timedOut?: boolean }>
   executeCommandWithShell: (command: string, cwd: string | undefined, shellType: string, sessionId?: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; exitCode: number; encodingFallback?: boolean; timedOut?: boolean }>
   cancelSessionCommands: (sessionId: string) => Promise<{ killed: number }>
+  startCommandTask: (request: CommandTaskRequest) => Promise<CommandTaskStartResult>
+  cancelCommandTaskCall: (call: CommandTaskCall) => Promise<boolean>
+  waitForCommandTask: (sessionId: string, taskId: string) => Promise<CommandTaskSnapshot | undefined>
+  listCommandTasks: (sessionId: string) => Promise<CommandTaskSnapshot[]>
+  stopCommandTask: (sessionId: string, taskId: string) => Promise<boolean>
+  onCommandTaskChanged: (callback: (task: CommandTaskSnapshot) => void) => () => void
+  /** 系统全局快捷键（scope: 'global'）注册；传空数组 = 全部注销。仅桌面主窗口可调用。 */
+  registerGlobalShortcuts: (bindings: Array<{ id: string; accelerator: string }>) => Promise<GlobalShortcutRegistrationResult>
+  /** 系统全局快捷键被按下：主进程回调命令 id，由渲染层执行对应命令 */
+  onGlobalShortcut: (callback: (commandId: string) => void) => () => void
   webSearch: (query: string, count?: number) => Promise<WebSearchResult[] | { error: string }>
   webFetch: (url: string, maxLength?: number) => Promise<{ content: string; url: string } | { error: string }>
   apiFetchModels: (cfg: ApiConnConfig) => Promise<{ models: FetchedModel[] } | { error: string }>
@@ -541,6 +712,8 @@ export interface ClerkBoxAPI {
   loadApiKeys: () => Promise<Record<string, string>>
   saveApiKey: (id: string, apiKey: string) => Promise<void>
   removeApiKey: (id: string) => Promise<void>
+  voiceRecognitionStatus: () => Promise<boolean>
+  recognizeVoice: (audio: Uint8Array, language: VoiceRecognitionLanguage) => Promise<{ text: string }>
   // ── Joule 账号（设备码登录；Key 只落主进程 safeStorage）──
   jouleStartLogin: () => Promise<JouleLoginResult>
   jouleCancelLogin: () => Promise<void>
@@ -559,6 +732,8 @@ export interface ClerkBoxAPI {
   dbCreateSession: (row: SessionRow) => Promise<void>
   dbUpdateSessionTitle: (id: string, title: string, updatedAt: number) => Promise<void>
   dbDeleteSession: (id: string) => Promise<void>
+  /** 归档 / 恢复会话（null = 恢复）；只改会话行，不走删除流程 */
+  dbSetSessionArchived: (id: string, archivedAt: number | null) => Promise<void>
   dbGetAllSessions: () => Promise<SessionRow[]>
   dbGetRecents: () => Promise<string[]>
   dbGetRevision: () => Promise<number>
@@ -566,6 +741,10 @@ export interface ClerkBoxAPI {
   dbAddMessage: (row: MessageRow) => Promise<void>
   dbUpdateMessage: (id: string, content: string, toolCalls?: string, toolResults?: string, thinkingContent?: string | null, finishReason?: string | null) => Promise<void>
   dbGetMessages: (sessionId: string) => Promise<MessageRow[]>
+  /** 对话正文搜索（跨有效会话，按最近活跃遍历）；命中带摘录与高亮起点 */
+  dbSearchMessages: (query: string, limit?: number) => Promise<MessageSearchHit[]>
+  /** 工作区文件内容搜索：只在 root 内遍历，返回逻辑路径、行号与摘录 */
+  searchWorkspaceFiles: (request: { root: string; query: string; limit?: number }) => Promise<WorkspaceFileHit[]>
   dbDeleteMessagesBefore: (sessionId: string, beforeId: string) => Promise<void>
   dbClearMessages: (sessionId: string) => Promise<void>
   /** 原子压缩：单次写入内整体替换该会话的全部消息（compactSession 专用） */
@@ -574,6 +753,15 @@ export interface ClerkBoxAPI {
   dbDeleteMessagesFrom: (sessionId: string, fromId: string) => Promise<void>
   /** 增量合并消息行指定列（回滚快照三列专用，不碰 content 等既有字段） */
   dbPatchMessage: (id: string, patch: Record<string, unknown>) => Promise<void>
+  /**
+   * 会话分叉：从锚点消息复制有序前缀到一个新会话，返回新会话 ID。
+   * 锚点不存在、工具序列未闭合或历史已变化时整体拒绝，不产生半条会话。
+   */
+  dbForkSession: (request: {
+    sessionId: string
+    anchorMessageId: string
+    expectedHistoryVersion?: string
+  }) => Promise<{ sessionId: string; anchorMessageId: string }>
   /** 变更前快照正文落盘（<userData>/checkpoints/<sessionId>/<ref>） */
   ckptPut: (sessionId: string, ref: string, content: string) => Promise<void>
   /** 读快照正文；不存在返回 null */
@@ -587,22 +775,34 @@ export interface ClerkBoxAPI {
   workflowJournalSweep: () => Promise<void>
   // ── Git（编程模式：分支/审查/图谱；写操作通道全部进远程黑名单，见 webui-server.ts）──
   /** 仓库状态快照（summary + 未暂存/已暂存变更），面板与分支芯片共用 */
-  gitGetStatus: (workDir: string) => Promise<GitStatusResult>
+  gitGetStatus: (workDir: string, targetId?: string) => Promise<GitStatusResult>
   /** 单文件 diff（unified patch）；source 区分暂存与未暂存来源 */
-  gitGetDiff: (workDir: string, path: string, source: GitDiffSource) => Promise<GitDiffResult>
-  gitGetBranches: (workDir: string) => Promise<GitBranchListResult>
-  gitSwitchBranch: (workDir: string, branchName: string) => Promise<GitBranchMutationResult>
-  gitCreateBranchAndSwitch: (workDir: string, branchName: string) => Promise<GitBranchMutationResult>
+  gitGetDiff: (workDir: string, path: string, source: GitDiffSource, targetId?: string) => Promise<GitDiffResult>
+  /**
+   * 「提交所选」的真实 diff 集合（提交说明生成用）。
+   * 口径与 gitCommit 逐字对齐：所选路径的「工作区 vs HEAD」，不受暂存区状态影响。
+   * 每个路径一条结果；二进制文件只回 availability='binary'，不带正文。
+   */
+  gitGetCommitDiff: (workDir: string, paths: string[], targetId?: string) => Promise<GitDiffResult[]>
+  gitGetBranches: (workDir: string, targetId?: string) => Promise<GitBranchListResult>
+  gitSwitchBranch: (workDir: string, branchName: string, targetId?: string) => Promise<GitBranchMutationResult>
+  gitCreateBranchAndSwitch: (workDir: string, branchName: string, targetId?: string) => Promise<GitBranchMutationResult>
   /** 提交图谱分页；skip 为已取条数 */
-  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number) => Promise<GitCommitGraphResult>
+  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number, targetId?: string) => Promise<GitCommitGraphResult>
   /** 暂存指定文件（提交弹窗「提交所选」的前半步） */
-  gitStagePaths: (workDir: string, paths: string[]) => Promise<void>
+  gitStagePaths: (workDir: string, paths: string[], targetId?: string) => Promise<void>
   /** 提交：paths 非空 = 先 add 所选再 `commit -- paths`（排除未选中的已暂存项）；空 = 纯 index 提交 */
-  gitCommit: (workDir: string, message: string, paths: string[]) => Promise<GitCommitResult>
+  gitCommit: (workDir: string, message: string, paths: string[], targetId?: string) => Promise<GitCommitResult>
   /** push；无 upstream 时自动 --set-upstream 到首个远程 */
-  gitPush: (workDir: string) => Promise<GitPushResult>
+  gitPush: (workDir: string, targetId?: string) => Promise<GitPushResult>
   /** 提交身份（commit 前校验 user.name/email 是否已配置） */
-  gitGetIdentity: (workDir: string) => Promise<GitIdentity>
+  gitGetIdentity: (workDir: string, targetId?: string) => Promise<GitIdentity>
+  // ── 每任务独立 Git worktree（创建/移除都在本机目录上跑 git，全部进远程黑名单）──
+  gitWorktreePreview: (request: GitWorktreePreviewRequest) => Promise<GitWorktreePreviewResult>
+  gitWorktreeCreate: (request: GitWorktreeCreateRequest) => Promise<GitWorktreeCreateResult>
+  gitWorktreeGet: (sessionId: string) => Promise<GitWorktreeRecordResult>
+  gitWorktreeCheckRemoval: (request: GitWorktreeRemovalCheckRequest) => Promise<GitWorktreeRemovalCheckResult>
+  gitWorktreeRemove: (request: GitWorktreeRemoveRequest) => Promise<GitWorktreeRemoveResult>
   initClerkbox: (projectDir: string) => Promise<void>
   writeSkillMd: (projectDir: string, slug: string, content: string) => Promise<void>
   writeSkillDir: (projectDir: string, slug: string, files: Array<{ path: string; content: string }>) => Promise<void>
@@ -704,6 +904,18 @@ export interface ClerkBoxAPI {
   agentMemorySearch: (query: string, workingDir?: string, sessionId?: string) => Promise<AgentMemorySearchResult[]>
   agentMemoryContext: (workingDir?: string) => Promise<AgentMemoryContext>
   agentMemorySave: (scope: 'user' | 'project', slug: string, content: string, workingDir?: string) => Promise<{ ok: boolean; error?: string }>
+  // ── 工作区目标（任务在哪里运行；与设备配对无关，仅桌面主窗口可用） ──
+  /** 列出已登记的目标及其链接状态 / 能力（含明确不支持的清单） */
+  workspaceListTargets: () => Promise<WorkspaceTargetInfo[]>
+  /** 列出本机已安装的 WSL 发行版（供用户选择；不触碰发行版内部） */
+  workspaceListWslDistros: () => Promise<string[]>
+  /** 读取 SSH 主机当前呈现的公钥指纹，供用户显式授权并钉住 */
+  workspaceProbeHostKey: (target: WorkspaceTarget) => Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }>
+  /** 显式授权一个目标（SSH 目标必须已钉住主机指纹） */
+  workspaceAuthorizeTarget: (target: WorkspaceTarget) => Promise<WorkspaceTargetInfo>
+  workspaceRevokeTarget: (targetId: string) => Promise<void>
+  /** 把会话绑定到某个目标（null = 本机） */
+  workspaceSetSessionTarget: (sessionId: string, targetId: string | null) => Promise<void>
   // ── 内置终端（node-pty 真 TTY，仅桌面端） ──
   ptyCreate: (info: PtyCreateInfo) => Promise<{ ok: boolean }>
   ptyInput: (id: string, data: string) => void
@@ -727,6 +939,29 @@ export interface ClerkBoxAPI {
   logWrite: (level: 'debug' | 'info' | 'warn' | 'error', scope: string, message: string) => void
   /** 导出诊断日志（系统信息 + 近期日志尾部）到用户选择的位置；仅桌面端 */
   diagExport: () => Promise<{ ok: true; path: string } | { canceled: true } | { error: string }>
+  // ── 文档工具（docx / xlsx / pdf 技能依赖的外部二进制；整组仅桌面端）──
+  /** 列出工具：平台、版本、状态（官方管理版本 / 系统已装 / 无受支持构建 / 已禁用） */
+  documentToolsList: () => Promise<DocumentToolInfo[]>
+  /** 用户主动下载或更新到本平台最新官方构建（校验、暂存解包、原子切换） */
+  documentToolsDownload: (toolId: string) => Promise<DocumentToolActionResult>
+  /** 切换到某个已安装版本（只翻指针，不下载） */
+  documentToolsActivate: (toolId: string, version: string) => Promise<DocumentToolActionResult>
+  /** 回滚到上一个已安装版本 */
+  documentToolsRollback: (toolId: string) => Promise<DocumentToolActionResult>
+  /** 禁用 / 启用：禁用后解析路径一律不给，技能脚本必须拒绝使用 */
+  documentToolsSetDisabled: (toolId: string, disabled: boolean) => Promise<DocumentToolActionResult>
+  /** 分享：创建不可变选集（仅本机所有者）；原始令牌只在这里返回一次 */
+  shareCreate: (payload: ShareCreatePayload) => Promise<ShareCreateResult>
+  /** 分享：列出本机创建的分享（仅本机所有者） */
+  shareList: () => Promise<ShareSummary[]>
+  /** 分享：撤销（仅本机所有者）；撤销同时关闭正文与附件访问 */
+  shareRevoke: (shareId: string) => Promise<void>
+  /** 分享：凭令牌读取快照（每次都校验有效期与撤销状态） */
+  shareRead: (token: string) => Promise<ShareSnapshot>
+  /** 分享：凭令牌读取附件（同样每次校验有效期与撤销状态） */
+  shareReadAttachment: (token: string, attachmentId: string) => Promise<ShareAttachmentReadResult>
+  /** 分享：import 模式下经收件人确认后创建新会话；失败不留半个会话 */
+  shareImport: (payload: ShareImportPayload) => Promise<ShareImportResult>
 }
 
 /** 模型 API 连接配置（主进程代理入参） */
@@ -751,6 +986,11 @@ export interface ApiChunkPayload {
   done?: boolean
   error?: string
 }
+
+/** pluginReadBundle 的返回：失败带错误码，不抛异常给渲染层 */
+export type PluginBundleReadResult =
+  | { ok: true; root: string; manifestRaw: string; files: Array<{ path: string; content: string }> }
+  | { ok: false; error: { code: string; message: string } }
 
 /** parseSkillFile IPC 返回类型 */
 export interface ParseSkillFileResult {

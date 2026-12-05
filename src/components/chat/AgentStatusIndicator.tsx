@@ -74,7 +74,7 @@ export interface AgentActivity {
   permissionRequestedAt: number | null
 }
 
-/** 两处指示器共用同一份会话状态，等待用户时不再显示为模型思考。 */
+/** 对话尾部与输入框吉祥物共用会话状态，等待用户时显示相应阶段。 */
 export function useAgentActivity(sessionId: string, isStreaming: boolean): AgentActivity {
   const runtime = useChatStore(useShallow((state) => ({
     compacting: state.compactingSessionIds.has(sessionId),
@@ -182,7 +182,9 @@ export default function AgentStatusIndicator({
 }: AgentStatusIndicatorProps) {
   const { t } = useTranslation()
   const phase = useMemo(() => resolveAgentPhase(messages, activity), [messages, activity])
-  const phaseLabel = label ?? t(phase.key, phase.values)
+  const toolName = phase.values?.name
+  const toolLabel = toolName ? t(`tools.${toolName}`, { defaultValue: toolName }) : undefined
+  const phaseLabel = label ?? t(phase.key, { ...phase.values, ...(toolLabel ? { name: toolLabel } : {}) })
   const elapsed = useElapsed(phase.startedAt, sessionId)
   const { delays, dur, round } = PATTERNS[variant]
 

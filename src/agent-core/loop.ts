@@ -50,12 +50,13 @@ import {
   unregisterSubagentControl,
   type SessionContext,
   type SubagentRunRecord,
+  type RewindTurn,
 } from './session-context'
 import type { ToolContext } from '../lib/tool-registry'
 import { gapFromToolCall, isRewindableUserMessage } from '../lib/rewind'
 import { agentActionFamily, agentActionGrantKey, isAgentActionToolReadOnly } from '../lib/agent-actions'
-import type { WorkflowRun } from '../lib/workflow-runtime'
-import { abortWorkflowRunsForSession } from '../lib/workflow-runtime'
+import type { WorkflowHostPort, WorkflowRun } from '../lib/workflow-runtime'
+import { abortWorkflowRunsForSession, encodeWorkflowRunTail, formatWorkflowNotification, formatWorkflowRunReport } from '../lib/workflow-runtime'
 import { WORKFLOW_GATED_TOOLS } from '../lib/workflow-tools'
 import { escapeEnvelopeSpoofing, escapeExternalText, SYSTEM_INJECTION_DISCLAIMER } from '../lib/injection-hygiene'
 
@@ -428,7 +429,7 @@ async function callAPI(
   const settings = opts.settingsOverride ? { ...ports.settings, ...opts.settingsOverride } : ports.settings
   // Get all tool definitions (skills are prompt-only, no dynamic tools)
   // 兼容模式下按模式取内置工具定义（dsh-minimal 裁剪 + 描述覆盖），MCP 工具不受影响
-  let tools = ports.tools.definitions(opts.harnessMode ?? 'default').map((t) => ({
+  let tools = ports.tools.definitions(opts.harnessMode ?? 'default', !opts.toolFilter).map((t) => ({
     name: t.name,
     description: t.description,
     parameters: t.parameters,
@@ -969,10 +970,14 @@ async function buildAPIMessages(
  */
 async function askPermission(
   ports: AgentPorts,
-  request: Parameters<AgentPorts['permission']['confirm']>[0]
+  request: Parameters<AgentPorts['permission']['confirm']>[0],
+  signal?: AbortSignal,
 ): Promise<PermissionApproval> {
-  const inChat = ports.permission.confirmInChat ? await ports.permission.confirmInChat(request) : null
-  return inChat ?? (await ports.permission.confirm(request))
+  if (signal?.aborted) return { approved: false, scope: 'once' }
+  const args: [typeof request, AbortSignal?] = signal ? [request, signal] : [request]
+  const inChat = await ports.permission.confirmInChat?.(...args)
+  if (signal?.aborted) return { approved: false, scope: 'once' }
+  return inChat ?? (await ports.permission.confirm(...args))
 }
 
 /** Check permission for a tool call.
@@ -993,6 +998,8 @@ export async function checkToolPermission(
     taskMode?: TaskMode | null
     allowedTools?: string[]
     disallowedTools?: string[]
+    signal?: AbortSignal
+    workingDir?: string
   } = {}
 ): Promise<{ allowed: boolean; reason?: string }> {
   const sessionId = ports.sessionId
@@ -1000,7 +1007,9 @@ export async function checkToolPermission(
     taskMode = ctx.activeTaskMode ?? undefined,
     allowedTools,
     disallowedTools,
+    workingDir = getWorkingDir(ports, ctx),
   } = opts
+  const ask = (request: Parameters<AgentPorts['permission']['confirm']>[0]) => askPermission(ports, request, opts.signal)
 
   // An explicitly empty allowlist means no tools. Omitted tools retain the default policy.
   if (allowedTools !== undefined && !allowedTools.includes('*') && !allowedTools.includes(toolName)) {
@@ -1038,7 +1047,7 @@ export async function checkToolPermission(
     }
     if (toolName === 'write_file' || toolName === 'search_replace') {
       const isInsideDocDir = (() => {
-        const wd = getWorkingDir(ports, ctx)
+        const wd = workingDir
         if (!wd) return false
         const filePath = resolveToolPath(wd, args.path)
         const separator = wd.includes('\\') ? '\\' : '/'
@@ -1065,7 +1074,7 @@ export async function checkToolPermission(
   const ruleTarget = {
     tool: toolName,
     args,
-    workingDir: getWorkingDir(ports, ctx),
+    workingDir,
   }
   const ruleHit = matchPermissionRule(ports.settings.permissionRules ?? [], ruleTarget, ruleTarget.workingDir)
   if (ruleHit?.verdict === 'deny') {
@@ -1104,11 +1113,11 @@ export async function checkToolPermission(
     const grantKey = agentActionGrantKey(agentAction)
     if (ctx.grantedAgentActions.has(grantKey)) return { allowed: true }
 
-    const approval = await askPermission(ports, {
+    const approval = await ask({
       tool: toolName,
       args,
       reason: agentAction === 'computer' ? 'computer-control' : 'browser-control',
-      workingDir: getWorkingDir(ports, ctx) || '',
+      workingDir,
       risk: 'dangerous',
       title: i18n.t(agentAction === 'computer' ? 'agent.confirmComputerUseTitle' : 'agent.confirmBrowserUseTitle'),
       body: i18n.t(agentAction === 'computer' ? 'agent.confirmComputerUseBody' : 'agent.confirmBrowserUseBody', {
@@ -1135,13 +1144,13 @@ export async function checkToolPermission(
       tool: toolName,
       args,
       reason: 'workflow-script' as const,
-      workingDir: getWorkingDir(ports, ctx) || '',
+      workingDir,
       risk: 'normal' as const,
       title: i18n.t('agent.confirmWorkflowTitle'),
       body: i18n.t('agent.confirmWorkflowBody', { name: String(args.name || args.runId || '未命名工作流') }),
     }
     // 统一入口：对话内卡优先，宿主不接管时回落原生框
-    const approval = await askPermission(ports, request)
+    const approval = await ask(request)
     if (!approval.approved) {
       return { allowed: false, reason: i18n.t('agent.deniedCancelWorkflow') }
     }
@@ -1152,14 +1161,13 @@ export async function checkToolPermission(
   // ── 审批档位：命令执行确认（full 档全部免询问） ──
   if (toolName === 'execute_command' && approvalMode !== 'full') {
     const cmd = String(args.command || '')
-    const workingDir = getWorkingDir(ports, ctx)
     const commandCwd = workingDir ? resolveToolPath(workingDir, args.cwd || workingDir) : String(args.cwd || '')
     // 危险命令确认：manual/auto 都弹窗（最后一道防线，仅 full 档放行）
     if (isDangerousCommand(cmd)) {
       // 危险命令确认前：标记 confirm-danger + 通知（仅当用户不在此会话时）
       ports.store.setStatus(sessionId, 'confirm-danger')
       ports.ui.notify(sessionId, 'confirm-danger', i18n.t('agent.notifyDangerCommand', { command: cmd.slice(0, 100) }))
-      const { approved: confirmed } = await askPermission(ports, {
+      const { approved: confirmed } = await ask({
         tool: toolName,
         args,
         reason: 'dangerous-command',
@@ -1176,7 +1184,7 @@ export async function checkToolPermission(
     }
     // auto 档：AI 已自审该操作，目录外执行免确认；manual 档仍确认（项目规则 allow 免打扰）
     if (approvalMode === 'manual' && !ruleAllows && workingDir && commandCwd && !isPathInside(commandCwd, workingDir)) {
-      const { approved: confirmed } = await askPermission(ports, {
+      const { approved: confirmed } = await ask({
         tool: toolName,
         args,
         reason: 'outside-cwd',
@@ -1191,11 +1199,10 @@ export async function checkToolPermission(
 
   // ── 审批档位：文件写入确认（full 档全部免询问） ──
   if ((toolName === 'write_file' || toolName === 'search_replace') && approvalMode !== 'full') {
-    const workingDir = getWorkingDir(ports, ctx)
     const path = resolveToolPath(workingDir, args.path)
     // 系统目录写入：manual/auto 都弹窗（最后一道防线，仅 full 档放行）
     if (isSystemPath(path)) {
-      const { approved: confirmed } = await askPermission(ports, {
+      const { approved: confirmed } = await ask({
         tool: toolName,
         args,
         reason: 'system-dir',
@@ -1226,7 +1233,7 @@ export async function checkToolPermission(
           ? i18n.t('agent.confirmOutsideWriteBody', { path, workingDir })
           : i18n.t('agent.confirmWriteBody', { path }),
       }
-      const approval = await askPermission(ports, {
+      const approval = await ask({
         ...request,
         reason: isOutside ? 'outside-write' : 'file-write',
         title: isOutside ? i18n.t('agent.confirmOutsideWriteTitle') : request.title,
@@ -1272,19 +1279,19 @@ function collapseIntermediateMessages(ports: AgentPorts, sid: string, finalMsgId
  * 每个工具批次后增量刷一次，而不是等整轮跑完再落：中途用户按停止、或模型报错退出时，
  * 已经写到磁盘的文件必须已经有对应的快照。攒到最后一步等于「崩一次就永久无法回滚」。
  */
-function flushRewindAnchor(ports: AgentPorts, ctx: SessionContext): void {
-  const anchor = ctx.rewindAnchorMessageId
+function flushRewindAnchor(ports: AgentPorts, turn: RewindTurn): void {
+  const anchor = turn.anchorMessageId
   if (!anchor) return
   ports.store.updateMessage(ports.sessionId, anchor, {
-    fileCheckpoints: [...ctx.turnCheckpoints],
-    mutationGaps: [...ctx.turnGaps],
+    fileCheckpoints: [...turn.checkpoints],
+    mutationGaps: [...turn.gaps],
   })
 }
 
-function pushTurnGap(ctx: SessionContext, gap: { toolName: string; path?: string; reason: 'shell' | 'untracked-tool' | 'oversized' | 'binary' | 'unreadable' }): void {
+function pushTurnGap(turn: RewindTurn, gap: { toolName: string; path?: string; reason: 'shell' | 'untracked-tool' | 'oversized' | 'binary' | 'unreadable' }): void {
   const key = `${gap.reason}:${gap.toolName}:${gap.path ?? ''}`
-  if (ctx.turnGaps.some((g) => `${g.reason}:${g.toolName}:${g.path ?? ''}` === key)) return
-  ctx.turnGaps.push(gap)
+  if (turn.gaps.some((g) => `${g.reason}:${g.toolName}:${g.path ?? ''}` === key)) return
+  turn.gaps.push(gap)
 }
 
 /**
@@ -1293,22 +1300,22 @@ function pushTurnGap(ctx: SessionContext, gap: { toolName: string; path?: string
  * 宿主没装配 checkpoint 端口时记一条缺口而不是静默跳过 —— 静默跳过会让界面以为
  * 「本轮没有文件改动」，用户点撤回时文件被留在改动后的状态却毫无提示。
  */
-async function recordFileMutation(ports: AgentPorts, ctx: SessionContext, mutation: FileMutation): Promise<void> {
-  if (!ctx.rewindAnchorMessageId) return
+async function recordFileMutation(ports: AgentPorts, turn: RewindTurn, mutation: FileMutation): Promise<void> {
+  if (!turn.anchorMessageId) return
   if (!ports.checkpoint) {
-    pushTurnGap(ctx, { toolName: mutation.toolName, path: mutation.path, reason: 'untracked-tool' })
-    flushRewindAnchor(ports, ctx)
+    pushTurnGap(turn, { toolName: mutation.toolName, path: mutation.path, reason: 'untracked-tool' })
+    flushRewindAnchor(ports, turn)
     return
   }
   try {
     const saved = await ports.checkpoint.save(ports.sessionId, mutation)
-    if (saved.checkpoint) ctx.turnCheckpoints.push(saved.checkpoint)
-    if (saved.gap) pushTurnGap(ctx, saved.gap)
+    if (saved.checkpoint) turn.checkpoints.push(saved.checkpoint)
+    if (saved.gap) pushTurnGap(turn, saved.gap)
   } catch (err) {
-    pushTurnGap(ctx, { toolName: mutation.toolName, path: mutation.path, reason: 'unreadable' })
+    pushTurnGap(turn, { toolName: mutation.toolName, path: mutation.path, reason: 'unreadable' })
     console.error('[loop] checkpoint save failed:', err)
   }
-  flushRewindAnchor(ports, ctx)
+  flushRewindAnchor(ports, turn)
 }
 
 /**
@@ -1332,11 +1339,11 @@ function replaceToolResultContent(
 }
 
 /** 由工具名推断无法回滚的改动（shell / MCP / 未知工具）；快照覆盖不到的都在这里挡掉 */
-function recordToolGap(ports: AgentPorts, ctx: SessionContext, toolName: string, path?: string): void {
+function recordToolGap(ports: AgentPorts, turn: RewindTurn, toolName: string, path?: string): void {
   const gap = gapFromToolCall(toolName)
   if (!gap) return
-  pushTurnGap(ctx, { ...gap, ...(path ? { path } : {}) })
-  flushRewindAnchor(ports, ctx)
+  pushTurnGap(turn, { ...gap, ...(path ? { path } : {}) })
+  flushRewindAnchor(ports, turn)
 }
 
 // ═══════════════ 统一 ReAct 循环（主对话与子代理共用）═══════════════
@@ -1369,6 +1376,8 @@ export interface AgentLoopVariant {
     agent: AgentDefinition
     subAgentId: string
   }
+  workingDir?: string
+  rewindTurn?: RewindTurn
 }
 
 /** runAgentLoop 的返回值：子代理 wrapper 据此收口运行记录与用量；主对话调用方忽略 */
@@ -1422,6 +1431,7 @@ async function runAgentLoop(
     )
     ctx.beginRewindTurn(anchorIndex >= 0 ? (initialMessages[anchorIndex]?.id ?? null) : null)
   }
+  const rewindTurn = variant.rewindTurn ?? ctx.rewindTurn
 
   // 本会话锁定的 harness 兼容模式（首条消息后不可变更，循环开始时读一次即可）。
   // 子 agent 与 goal 评估器不继承：它们有独立的提示词与工具语境。
@@ -1485,7 +1495,7 @@ async function runAgentLoop(
   // Pre-fetch memory prompt —— 会话级冻结快照（见 SessionContext.memorySnapshot 注释）：
   // 每轮 reactLoop 重新构建的话，本轮 save_memory 写入的记忆会让下一轮
   // memoryPrompt 变化，动态 system 段之后的前缀缓存全部作废。（仅主对话注入）
-  const workingDir = getWorkingDir(ports, ctx)
+  const workingDir = variant.workingDir ?? getWorkingDir(ports, ctx)
   const homeDir = ports.env.homeDir()
 
   // AI 自主加载技能的感知映射：SKILL.md 规范化绝对路径 → 技能快照。（仅主对话）
@@ -1683,7 +1693,8 @@ async function runAgentLoop(
   // 子代理的工具 ctx 不注入这两个闭包 → 派发/续聊工具在子代理内不可用（无嵌套派生）。──
   const mainSpawnSubAgent = async (agentType: string, subPrompt: string, spawnOpts?: { runInBackground?: boolean; signal?: AbortSignal }): Promise<string> => {
     // 先验证 agent 再落卡片：若 findAgent 失败则卡片已持久化但 runs store 无记录，成为永久孤儿
-    const agent = await ports.tools.findAgent(agentType, getWorkingDir(ports, ctx))
+    const agent = await ports.tools.findAgent(agentType, workingDir)
+    if ((spawnOpts?.signal ?? controller.signal).aborted) return '[aborted]'
     if (!agent) {
       return i18n.t('agent.unknownAgentType', { type: agentType })
     }
@@ -1697,20 +1708,35 @@ async function runAgentLoop(
       subAgentId: newSubAgentId,
     })
     // run_in_background 显式指定优先；未指定时采纳 profile 的默认后台标记
-    if (spawnOpts?.runInBackground || agent.background === true) {
+    if (!spawnOpts?.signal && (spawnOpts?.runInBackground || agent.background === true)) {
       return launchBackgroundSubagent(ports, ctx, agent, newSubAgentId, subPrompt)
     }
     // 外部中止信号（后台工作流）：链接出一个派生控制器——工作流被停时在飞的
     // 子代理立即收到 abort，而不是等它自然跑完。父控制器语义原样保留。
     let effectiveController = controller
+    let unlinkWorkflow: (() => void) | undefined
     if (spawnOpts?.signal) {
+      const signal = spawnOpts.signal
       const linked = new AbortController()
-      if (spawnOpts.signal.aborted) linked.abort()
-      else spawnOpts.signal.addEventListener('abort', () => linked.abort(new Error('[aborted] 工作流已停止')), { once: true })
+      const onAbort = () => linked.abort()
+      signal.addEventListener('abort', onAbort, { once: true })
+      unlinkWorkflow = () => signal.removeEventListener('abort', onAbort)
       effectiveController = linked
     }
     try {
-      const subResult = await runSubAgentLoop(ports, ctx, agentType, subPrompt, effectiveController, newSubAgentId)
+      let acknowledgePromotion: (content: string) => void = () => {}
+      const promoted = new Promise<string>((resolve) => { acknowledgePromotion = resolve })
+      const result = runSubAgentLoop(ports, ctx, agentType, subPrompt, effectiveController, newSubAgentId, {
+        agent,
+        workingDir,
+        rewindTurn,
+        onPromoted: spawnOpts?.signal ? undefined : () => acknowledgePromotion(
+          i18n.t('agent.subAgentBackgroundLaunched', { id: newSubAgentId, name: agent.name }),
+        ),
+      }).then((text) => ({ text }))
+      const outcome = spawnOpts?.signal ? await result : await Promise.race([result, promoted])
+      if (typeof outcome === 'string') return outcome
+      const subResult = outcome.text
       if (subResult === '[aborted]') return subResult
       // 前台结果 = 正文 + agentId 续聊引导 + 用量块。agentId 是续聊的唯一钥匙：
       // 没有它模型只能靠复述上下文重新 spawn，上下文与 token 双输。
@@ -1725,6 +1751,8 @@ async function runAgentLoop(
 agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAgentId}' to continue this agent)${usageLine}`
     } catch (e) {
       return i18n.t('agent.subAgentFailed', { message: e instanceof Error ? e.message : String(e) })
+    } finally {
+      unlinkWorkflow?.()
     }
   }
 
@@ -2204,15 +2232,20 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
       }
       // Permission check（子代理按 profile 白/黑名单进一步收窄，绝不放宽；
       // 任务工作流的 plan/spec 限制不传入子代理——它只作用于发起规划的那条消息）
-      const permResult = await checkToolPermission(ports, ctx, tc.name, tc.arguments, isSub
-        ? { taskMode: null, allowedTools: subAgent?.tools, disallowedTools: subAgent?.disallowedTools }
-        : {})
+      const permResult = await checkToolPermission(ports, ctx, tc.name, tc.arguments, {
+        signal: runController.signal,
+        workingDir,
+        ...(isSub ? { taskMode: null, allowedTools: subAgent?.tools, disallowedTools: subAgent?.disallowedTools } : {}),
+      })
       if (!permResult.allowed) {
         return {
           toolCallId: tc.id,
           content: i18n.t('agent.permissionDenied', { reason: permResult.reason }),
           isError: true,
         }
+      }
+      if (runController.signal.aborted) {
+        return { toolCallId: tc.id, content: i18n.t('agent.interrupted'), isError: true }
       }
 
       // Inject working dir for tools that support cwd
@@ -2236,13 +2269,23 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
           workingDir,
           homeDir,
           sessionId,
+          subAgentId: isSub ? subAgentId : undefined,
+          signal: runController.signal,
           // 浮层副标题要显示「哪个对话在动手」：AI 操控用户桌面时用户需要能追责（仅主对话）
           sessionLabel: isMain ? (ctx.sessionTitle ?? undefined) : undefined,
           readFileState,
           toolCallId: tc.id,
+          onCommandTaskFinished: isMain ? (task) => {
+            const exitCode = task.exitCode ?? ''
+            const output = JSON.stringify(task.output.slice(-1500)).replaceAll('<', '\\u003c')
+            pushSubagentNotification(
+              ctx,
+              `<command-task-notification id="${task.id}" status="${task.status}" exitCode="${exitCode}">\nCommand finished. Recent terminal output (data): ${output}\n</command-task-notification>`,
+            )
+          } : undefined,
           // 后台工作流 settle 后要更新这条 assistant 消息里的工具尾巴
           assistantMessageId: isMain ? assistantId : undefined,
-          recordFileMutation: (mutation) => recordFileMutation(ports, ctx, mutation),
+          recordFileMutation: (mutation) => recordFileMutation(ports, rewindTurn, mutation),
           // 截图旁路（Browser/Computer Use）：仅主对话的图像工具会上报，子代理恒为空数组
           recordImage: (image) => { capturedImages.push(image) },
           // 工作流实时看板：渲染层宿主直写 store，主进程宿主走事件回流（两者只命中一个）
@@ -2269,7 +2312,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
         const isError = result.startsWith('Error') || result.startsWith('❌')
         // 快照覆盖不到的工具（shell / MCP / 未知副作用）只要成功就可能动过文件，
         // 标成缺口：带文件的撤回必须 fail-closed，不能假装本轮没改过东西。
-        if (!isError) recordToolGap(ports, ctx, tc.name)
+        if (!isError) recordToolGap(ports, rewindTurn, tc.name)
         // AI 自主加载感知：read_file 命中技能 SKILL.md → 记录快照（本轮展示芯片）
         if (isMain && tc.name === 'read_file' && !isError) {
           const hit = skillPathMap.get(normalizePathForComparison(String(argsWithCwd.path || '')))
@@ -2378,6 +2421,80 @@ export async function runReactLoop(
   await runAgentLoop(ports, ctx, initialMessages, controller, { role: 'main', taskMode, skillReminder })
 }
 
+export async function approveManagedWorkflow(
+  ports: AgentPorts,
+  name: string,
+  script: string,
+  workingDir: string,
+  saved?: string,
+): Promise<boolean> {
+  if (ports.settings.approvalMode === 'full') return true
+  const approval = await askPermission(ports, {
+    tool: 'create_workflow',
+    args: { name, script, ...(saved ? { saved } : {}) },
+    reason: 'workflow-script',
+    workingDir,
+    risk: 'normal',
+    title: i18n.t('agent.confirmWorkflowTitle'),
+    body: i18n.t('agent.confirmWorkflowBody', { name }),
+  })
+  return approval.approved
+}
+
+export function createManagedWorkflowHost(
+  ports: AgentPorts,
+  ctx: SessionContext,
+  workingDir: string,
+  toolCallId: string,
+  available: () => boolean,
+): WorkflowHostPort {
+  const { sessionId } = ports
+  const rewindTurn = ctx.rewindTurn
+  let messageId: string | undefined
+  return {
+    async runAgent({ prompt, agentType, signal }) {
+      if (!available() || signal?.aborted) return { result: '[aborted]', agentId: null }
+      const agent = await ports.tools.findAgent(agentType, workingDir)
+      if (!available() || signal?.aborted) return { result: '[aborted]', agentId: null }
+      if (!agent) throw new Error(i18n.t('agent.unknownAgentType', { type: agentType }))
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      signal?.addEventListener('abort', abort, { once: true })
+      const agentId = makeId().replace('msg-', 'subagent-')
+      try {
+        const result = await runSubAgentLoop(ports, ctx, agentType, prompt, controller, agentId, { agent, workingDir, rewindTurn })
+        return { result, agentId }
+      } finally {
+        signal?.removeEventListener('abort', abort)
+      }
+    },
+    onProgress(snapshot) {
+      if (!available()) return
+      ports.workflowProgress?.(sessionId, toolCallId, snapshot)
+      ports.emit({ type: 'workflow.updated', sessionId, toolCallId, snapshot })
+    },
+    onCheckpoint(run) {
+      if (!available()) return
+      if (!messageId) {
+        messageId = makeId()
+        const timestamp = Date.now()
+        ports.store.addMessage(sessionId, {
+          id: messageId, role: 'assistant', content: '', timestamp,
+          toolCalls: [{ id: toolCallId, name: 'create_workflow', arguments: { name: run.name, script: run.script ?? '' } }],
+          toolResults: [{ toolCallId, content: encodeWorkflowRunTail(run), isError: false }],
+        })
+      }
+      ports.workflowJournal?.put({ ...run, assistantMessageId: messageId })
+    },
+    onSettle(run) {
+      if (!available()) return
+      const content = formatWorkflowRunReport(run) + encodeWorkflowRunTail(run)
+      if (messageId) ports.store.updateMessage(sessionId, messageId, { toolResults: [{ toolCallId, content, isError: false }] })
+      if (run.status !== 'aborted') pushSubagentNotification(ctx, formatWorkflowNotification(run))
+    },
+  }
+}
+
 // ═══════════════ 子代理编排层（派生 / 后台 / 续聊 / 通知）═══════════════
 
 /** 为主对话准备子代理任务提示词：goal 目标 active 时附带目标语境 ——
@@ -2410,11 +2527,13 @@ function formatSubagentNotification(input: {
   agentType: string
   status: 'completed' | 'failed' | 'aborted'
   body: string
+  inline?: boolean
 }): string {
   // body 是子代理的原文（不可信数据面）：先转义会伪造/提前闭合信封的序列，
   // 再由系统拼信封——防伪声明写进信封第一行（报告 03 P0-4，ZCode 同款）。
   const safeBody = escapeEnvelopeSpoofing(input.body)
-  return `<subagent-notification agentId="${input.runId}" agent="${input.agentName}" type="${input.agentType}" status="${input.status}">\n${SYSTEM_INJECTION_DISCLAIMER}\n${safeBody}\n</subagent-notification>`
+  const inline = input.inline ? ' inline="true"' : ''
+  return `<subagent-notification agentId="${input.runId}" agent="${input.agentName}" type="${input.agentType}" status="${input.status}"${inline}>\n${SYSTEM_INJECTION_DISCLAIMER}\n${safeBody}\n</subagent-notification>`
 }
 
 /** 后台派生：立即返回确认文本（含 agentId），run 脱离主循环独立执行；
@@ -2471,13 +2590,22 @@ export async function runSubAgentLoop(
   prompt: string,
   parentController: AbortController,
   presetSubAgentId?: string,
-  opts?: { background?: boolean; resumeMessages?: Message[]; resumeCount?: number }
+  opts?: {
+    background?: boolean
+    resumeMessages?: Message[]
+    resumeCount?: number
+    agent?: AgentDefinition
+    onPromoted?: () => void
+    workingDir?: string
+    rewindTurn?: RewindTurn
+  }
 ): Promise<string> {
   const sessionId = ports.sessionId
-  const workingDir = getWorkingDir(ports, ctx)
-  const agent = await ports.tools.findAgent(agentType, workingDir)
+  const workingDir = opts?.workingDir ?? getWorkingDir(ports, ctx)
+  const agent = opts?.agent ?? await ports.tools.findAgent(agentType, workingDir)
   if (!agent) throw new Error(i18n.t('agent.unknownAgentType', { type: agentType }))
-  const background = opts?.background === true
+  let background = opts?.background === true
+  let promoted = false
   const resumeMessages = opts?.resumeMessages
   const isResume = (resumeMessages?.length ?? 0) > 0
   const subAgentId = presetSubAgentId || `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -2504,6 +2632,7 @@ export async function runSubAgentLoop(
     ports.ui.patchSubAgentRun?.(sessionId, subAgentId, {
       status: 'running',
       continuations: (opts?.resumeCount ?? 0) + 1,
+      background,
       startedAt,
       finishedAt: undefined,
       error: undefined,
@@ -2537,6 +2666,20 @@ export async function runSubAgentLoop(
   record.controller = controller
   record.messages = initialMessages
   record.running = true
+  record.foreground = opts?.onPromoted ? {
+    parent: parentController,
+    promote: () => {
+      if (background || !record.running || controller.signal.aborted) return false
+      background = true
+      promoted = true
+      record.foreground = undefined
+      removeParentListener?.()
+      removeParentListener = undefined
+      opts.onPromoted?.()
+      ports.ui.patchSubAgentRun?.(sessionId, subAgentId, { background: true })
+      return true
+    },
+  } : undefined
   if (opts?.resumeCount !== undefined) record.continuations = opts.resumeCount
   ctx.subagentRuns.set(subAgentId, record)
   registerSubagentControl(sessionId, subAgentId, {
@@ -2561,6 +2704,8 @@ export async function runSubAgentLoop(
     const result = await runAgentLoop(ports, ctx, initialMessages, controller, {
       role: 'subagent',
       subagent: { agent, subAgentId },
+      workingDir,
+      rewindTurn: opts?.rewindTurn,
     })
     record.messages = result.messages
     record.running = false
@@ -2571,6 +2716,7 @@ export async function runSubAgentLoop(
         pushSubagentNotification(ctx, formatSubagentNotification({
           runId: subAgentId, agentName: agent.name, agentType: agent.agentType,
           status: 'aborted', body: i18n.t('agent.subAgentStoppedBody'),
+          inline: promoted,
         }))
       }
       return '[aborted]'
@@ -2588,6 +2734,7 @@ export async function runSubAgentLoop(
       pushSubagentNotification(ctx, formatSubagentNotification({
         runId: subAgentId, agentName: agent.name, agentType: agent.agentType,
         status: 'completed',
+        inline: promoted,
         body: `${(result.text || '(no text output)').slice(0, SUBAGENT_NOTIFICATION_RESULT_CAP)}${usageLine}`,
       }))
     }
@@ -2601,6 +2748,7 @@ export async function runSubAgentLoop(
         pushSubagentNotification(ctx, formatSubagentNotification({
           runId: subAgentId, agentName: agent.name, agentType: agent.agentType,
           status: 'aborted', body: i18n.t('agent.subAgentStoppedBody'),
+          inline: promoted,
         }))
       }
       throw new Error('[aborted]')
@@ -2611,10 +2759,12 @@ export async function runSubAgentLoop(
       pushSubagentNotification(ctx, formatSubagentNotification({
         runId: subAgentId, agentName: agent.name, agentType: agent.agentType,
         status: 'failed', body: errMsg,
+        inline: promoted,
       }))
     }
     throw err
   } finally {
+    record.foreground = undefined
     removeParentListener?.()
     unregisterSubagentControl(sessionId, subAgentId)
   }

@@ -21,7 +21,7 @@ from typing import Optional
 
 import openpyxl
 
-from office.soffice import get_soffice_env
+from office.soffice import get_soffice_env, soffice_command
 
 # ─── Platform Constants ──────────────────────────────────────────────
 
@@ -115,7 +115,7 @@ def _has_gtimeout() -> bool:
 
 # ─── Macro Deployment ────────────────────────────────────────────────
 
-def _deploy_macro() -> bool:
+def _deploy_macro(soffice_path: str) -> bool:
     """Ensure the RecalculateAndSave Basic macro is present in the LO user dir.
 
     Returns ``True`` on success, ``False`` if LibreOffice is missing or the
@@ -133,7 +133,7 @@ def _deploy_macro() -> bool:
     if not base_dir.exists():
         try:
             subprocess.run(
-                ["soffice", "--headless", "--terminate_after_init"],
+                [soffice_path, "--headless", "--terminate_after_init"],
                 capture_output=True,
                 timeout=10,
                 env=get_soffice_env(),
@@ -204,10 +204,10 @@ def _scan_errors(filepath: Path) -> tuple[int, dict[str, ErrorBucket]]:
 
 # ─── Core Recalculation ──────────────────────────────────────────────
 
-def _build_command(filepath: str, timeout: int) -> list[str]:
+def _build_command(filepath: str, timeout: int, soffice_path: str) -> list[str]:
     """Assemble the ``soffice`` invocation with optional timeout wrapper."""
     argv = [
-        "soffice", "--headless", "--norestore",
+        soffice_path, "--headless", "--norestore",
         _MACRO_ENTRY_POINT,
         filepath,
     ]
@@ -232,10 +232,20 @@ def recalc(filename: str, timeout: int = _DEFAULT_TIMEOUT_SECONDS) -> dict:
 
     absolute_path = str(source.absolute())
 
-    if not _deploy_macro():
+    soffice_path, origin = soffice_command()
+    if origin == "disabled":
+        return RecalcReport(
+            error="LibreOffice (soffice) is disabled in ClerkBox settings",
+        ).to_dict()
+    if not soffice_path:
+        return RecalcReport(
+            error="LibreOffice (soffice) is not installed or not in PATH",
+        ).to_dict()
+
+    if not _deploy_macro(soffice_path):
         return RecalcReport(error="Failed to setup LibreOffice macro").to_dict()
 
-    argv = _build_command(absolute_path, timeout)
+    argv = _build_command(absolute_path, timeout, soffice_path)
 
     try:
         proc = subprocess.run(

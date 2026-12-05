@@ -11,11 +11,54 @@
 # a small C shim is compiled on-the-fly and injected via LD_PRELOAD.
 # ──────────────────────────────────────────────────────────────────
 
+import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
 from pathlib import Path
+
+# ── ClerkBox document-tool resolution ────────────────────────────────────────
+# The desktop app publishes a manifest (path in $CLERKBOX_DOCUMENT_TOOLS_MANIFEST)
+# listing officially managed tool versions and tools the user disabled.
+# Order: disabled -> refuse, managed -> its stable absolute path, otherwise the
+# system tool on PATH (unchanged behaviour when nothing is managed).
+
+_MANIFEST_ENV = "CLERKBOX_DOCUMENT_TOOLS_MANIFEST"
+
+
+def clerkbox_tool(tool_id, system_names):
+    """Return ``(path, origin)`` for *tool_id*.
+
+    ``origin`` is one of ``managed`` / ``system`` / ``disabled`` / ``missing``.
+    A disabled tool must never be used, even when it is on PATH.
+    """
+    manifest_path = os.environ.get(_MANIFEST_ENV)
+    if manifest_path:
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict):
+            entry = (manifest.get("tools") or {}).get(tool_id)
+            if isinstance(entry, dict):
+                if entry.get("disabled"):
+                    return None, "disabled"
+                managed = entry.get("managedPath")
+                if managed and os.path.isfile(managed):
+                    return managed, "managed"
+    for name in system_names:
+        found = shutil.which(name)
+        if found:
+            return found, "system"
+    return None, "missing"
+
+
+def soffice_command():
+    """Resolve soffice through the ClerkBox manifest first, then PATH."""
+    return clerkbox_tool("libreoffice", ("soffice", "libreoffice"))
 
 
 # ── compiled shim location ──
@@ -35,7 +78,12 @@ def get_soffice_env() -> dict:
 
 def run_soffice(args: list[str], **kw) -> subprocess.CompletedProcess:
     """Convenience wrapper: call soffice with the patched environment."""
-    return subprocess.run(["soffice"] + args, env=get_soffice_env(), **kw)
+    path, origin = soffice_command()
+    if origin == "disabled":
+        raise RuntimeError("LibreOffice (soffice) is disabled in ClerkBox settings")
+    if not path:
+        raise FileNotFoundError("LibreOffice (soffice) is not installed or not in PATH")
+    return subprocess.run([path] + args, env=get_soffice_env(), **kw)
 
 
 # ──────────────────────────────────────────────────────────────────

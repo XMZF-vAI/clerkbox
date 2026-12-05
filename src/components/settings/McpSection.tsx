@@ -487,6 +487,7 @@ export default function McpSection() {
               <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} />
             </button>
             <button
+              data-settings-search-target="mcp-import"
               type="button"
               onClick={() => setShowImport(true)}
               className="md-focus flex min-h-9 items-center gap-1.5 px-3 py-2 rounded-md3-sm text-ui-xs text-dark-onSurfaceVariant border border-dark-onSurfaceVariant/15 hover:bg-dark-surfaceContainerHigh transition-colors"
@@ -495,6 +496,7 @@ export default function McpSection() {
               {t('settings.mcp.importButton')}
             </button>
             <button
+              data-settings-search-target="mcp-add"
               type="button"
               onClick={() => setEditing('new')}
               className="md-focus flex min-h-9 items-center gap-1.5 px-3 py-2 rounded-md3-sm text-ui-xs font-medium bg-md-primary text-md-onPrimary hover:bg-md-primary/90 transition-colors"

@@ -8,8 +8,7 @@
  * 目录：<userData>/workflow-runs/<runId>.json
  *
  * 恢复语义（与 scheduled-tasks 的水合改判同款）：启动后宿主 list() 出全部快照，
- * status==='running' 的一律改判 interrupted——进程没了就是在跑的工作流都没了，
- * 本期不做续跑（resume-from-journal 是三期），但卡片绝不能永远空转。
+ * status==='running' 的快照显示为已中断，供后续从已完成的步骤续跑。
  */
 import { ipcMain } from 'electron'
 import * as fs from 'fs'
@@ -41,6 +40,8 @@ export interface WorkflowJournalEntry {
 }
 
 export class WorkflowJournal {
+  private readonly writes = new Map<string, { pending?: string; done: Promise<void>; sessionId: string }>()
+
   constructor(private readonly rootDir: string) {}
 
   private fileOf(runId: string): string {
@@ -49,18 +50,48 @@ export class WorkflowJournal {
     return path.join(this.rootDir, `${id}.json`)
   }
 
-  /** 落一份运行快照（launch 与每次 settle 各调一次）；失败静默——journal 永不影响运行 */
-  async put(entry: WorkflowJournalEntry): Promise<void> {
+  /** 每个运行按顺序写入，合并尚未写入的中间帧。 */
+  put(entry: WorkflowJournalEntry): Promise<void> {
+    const runId = safeRunId(entry.runId)
+    if (!runId) return Promise.resolve()
+    let serialized: string
     try {
-      if (!safeRunId(entry.runId)) return
-      await fs.promises.mkdir(this.rootDir, { recursive: true })
-      const target = this.fileOf(entry.runId)
-      // 先写 tmp 再 rename：半途崩溃只留下一个无指向的 tmp，不会写出半截快照
-      const tmp = `${target}.${process.pid}.tmp`
-      await fs.promises.writeFile(tmp, JSON.stringify(entry), 'utf-8')
-      await fs.promises.rename(tmp, target)
+      serialized = JSON.stringify(entry)
     } catch (err) {
       console.error('[workflow-journal] put failed:', err)
+      return Promise.resolve()
+    }
+    const existing = this.writes.get(runId)
+    if (existing) {
+      existing.pending = serialized
+      return existing.done
+    }
+    const write = { pending: serialized as string | undefined, sessionId: entry.sessionId, done: Promise.resolve() }
+    this.writes.set(runId, write)
+    write.done = this.flush(runId, write)
+    return write.done
+  }
+
+  private async flush(runId: string, write: { pending?: string }): Promise<void> {
+    try {
+      await fs.promises.mkdir(this.rootDir, { recursive: true })
+      const target = this.fileOf(runId)
+      const tmp = `${target}.${process.pid}.tmp`
+      while (write.pending !== undefined) {
+        const current = write.pending
+        write.pending = undefined
+        try {
+          // 同一文件依次写入，以原子替换发布。
+          await fs.promises.writeFile(tmp, current, 'utf-8')
+          await fs.promises.rename(tmp, target)
+        } catch (err) {
+          console.error('[workflow-journal] put failed:', err)
+        }
+      }
+    } catch (err) {
+      console.error('[workflow-journal] put failed:', err)
+    } finally {
+      this.writes.delete(runId)
     }
   }
 
@@ -90,6 +121,7 @@ export class WorkflowJournal {
   /** 删除单份快照（会话删除时整段回收用 removeSession） */
   async remove(runId: string): Promise<void> {
     try {
+      await this.writes.get(runId)?.done
       await fs.promises.unlink(this.fileOf(runId))
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.error('[workflow-journal] remove failed:', err)
@@ -98,6 +130,7 @@ export class WorkflowJournal {
 
   /** 整会话回收：删除会话时清掉它的工作流快照 */
   async removeSession(sessionId: string): Promise<void> {
+    await Promise.all([...this.writes.values()].filter((write) => write.sessionId === sessionId).map((write) => write.done))
     const entries = await this.list()
     for (const entry of entries) {
       if (entry.sessionId === sessionId) await this.remove(entry.runId)

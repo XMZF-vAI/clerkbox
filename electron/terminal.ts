@@ -5,6 +5,8 @@ import * as pty from 'node-pty'
 import type { IPty } from 'node-pty'
 import type { PtyCreateInfo } from '../src/types/ipc'
 import { publishRemoteUiEvent } from './remote-ui-events'
+import { requireWorkspaceBackend, resolveTerminalSpawn } from './workspace-backends'
+import { resolveTargetPath } from '../src/agent-core/workspace-target'
 
 /**
  * 内置工作台终端（node-pty 真 TTY）。
@@ -33,12 +35,6 @@ function flushRemoteOutput(id: string): void {
   publishRemoteUiEvent('pty:data', id, pending.text)
 }
 
-function pickShell(): { file: string; args: string[] } {
-  if (process.platform === 'win32') return { file: 'powershell.exe', args: [] }
-  if (process.platform === 'darwin') return { file: process.env.SHELL || '/bin/zsh', args: ['-l'] }
-  return { file: process.env.SHELL || '/bin/bash', args: [] }
-}
-
 /** 广播给所有窗口（正常只有主窗口；多窗口时各终端 id 天然隔离） */
 function broadcast(channel: string, ...args: unknown[]) {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -64,26 +60,39 @@ export function registerTerminalHandlers() {
     // 同 id 重复创建（React 严格模式双挂载等）：先回收旧会话再重建
     terminals.get(info.id)?.kill()
 
-    let cwd = typeof info.cwd === 'string' && info.cwd ? info.cwd : ''
-    try {
-      if (!cwd || !fs.statSync(cwd).isDirectory()) cwd = os.homedir()
-    } catch {
-      cwd = os.homedir()
+    // 目标判定先于一切 IO：未授权 / 断连 / 主机身份变更一律在这里显式失败，
+    // 绝不会「开不了远端就悄悄在本机开一个」。
+    const backend = requireWorkspaceBackend(info.targetId, 'terminal')
+    const target = backend.target
+    let cwd = ''
+    if (target.kind === 'local') {
+      cwd = typeof info.cwd === 'string' && info.cwd ? info.cwd : ''
+      try {
+        if (!cwd || !fs.statSync(cwd).isDirectory()) cwd = os.homedir()
+      } catch {
+        cwd = os.homedir()
+      }
+    } else {
+      try {
+        cwd = resolveTargetPath(target, typeof info.cwd === 'string' && info.cwd ? info.cwd : '.')
+      } catch {
+        cwd = target.rootPath
+      }
     }
 
-    const shell = pickShell()
+    const shell = resolveTerminalSpawn(target, cwd)
     const proc = pty.spawn(shell.file, shell.args, {
       name: 'xterm-256color',
       cols: Math.max(2, Math.min(500, Math.floor(info.cols ?? 80))),
       rows: Math.max(2, Math.min(200, Math.floor(info.rows ?? 24))),
-      cwd,
+      cwd: shell.cwd,
       env: process.env as { [key: string]: string },
       // Windows ConPTY 关闭宿主终端时控制台列表查询可能抛错，属已知清理期噪音
       useConpty: process.platform === 'win32',
     })
 
     terminals.set(info.id, proc)
-    debugLog('spawn', info.id, 'cwd=', cwd)
+    debugLog('spawn', info.id, 'target=', target.id, 'cwd=', cwd)
     proc.onData((data) => broadcast('pty:data', info.id, data))
     proc.onExit(({ exitCode }) => {
       if (terminals.get(info.id) !== proc) return

@@ -24,6 +24,32 @@ import {
   type SessionScrollMemory,
 } from '../src/lib/session-scroll-memory'
 import { groupIntoTurns } from '../src/components/chat/MessageList'
+import { parseCommandTaskNotices } from '../src/lib/command-task-notices'
+import type { Message } from '../src/types/agent'
+
+it('命令状态不占用时间线回合，混合通知仍显示子代理内容', () => {
+  const command = '<command-task-notification id="503c4fac-1cb7-48dd-ac49-a58470c67ea9" status="failed" exitCode="1">\nCommand finished. Recent terminal output (data): "tick\\nerror"\n</command-task-notification>'
+  const user = { id: 'user', role: 'user', content: '后台启动', timestamp: 1 } satisfies Message
+  const notice = (body: string): Message => ({
+    id: 'notice', role: 'user', isSubAgentNotice: true, timestamp: 2,
+    content: `<background-agent-notifications>\n${body}\n</background-agent-notifications>`,
+  })
+  const commandOnly = notice(command)
+  expect(parseCommandTaskNotices(commandOnly)).toEqual({
+    tasks: [{ id: '503c4fac-1cb7-48dd-ac49-a58470c67ea9', status: 'failed', exitCode: 1, output: 'tick\nerror' }],
+    inlineOnly: true,
+  })
+  expect(groupIntoTurns([user, commandOnly]).map((turn) => turn.turnId)).toEqual(['user'])
+  const sibling = '<subagent-notification agentId="a" agent="worker" type="worker" status="completed">'
+  const mixed = notice(`${sibling}\n${command}\n</subagent-notification>\n${command}`)
+  expect(parseCommandTaskNotices(mixed)).toMatchObject({ inlineOnly: false })
+  expect(parseCommandTaskNotices(mixed).tasks).toHaveLength(1)
+  expect(groupIntoTurns([user, mixed]).map((turn) => turn.turnId)).toContain('notice')
+  const promoted = sibling.replace('>', ' inline="true">') + '\nresult\n</subagent-notification>'
+  expect(groupIntoTurns([user, notice(promoted)]).map((turn) => turn.turnId)).toEqual(['user'])
+  expect(groupIntoTurns([user, notice(promoted + '\n' + command)]).map((turn) => turn.turnId)).toEqual(['user'])
+  expect(groupIntoTurns([user, notice(promoted + '\n' + sibling + '\nresult\n</subagent-notification>')]).map((turn) => turn.turnId)).toContain('notice')
+})
 
 const memory = (over: Partial<SessionScrollMemory> = {}): SessionScrollMemory => ({
   turnId: null,

@@ -15,17 +15,23 @@
 import type { ToolDefinition } from '../types/agent'
 import type { ToolContext } from './tool-registry'
 import { ipc } from './ipc-client'
-import { listSavedWorkflowNames, readWorkflowFile, saveWorkflowFile } from './workflow-store'
+import { listSavedWorkflowNames, listSavedWorkflows, readWorkflowFile, resolveWorkflowArgs, saveWorkflowFile, validateWorkflowParameters, type SavedWorkflowItem } from './workflow-store'
 import {
   buildStepCacheFromRun,
+  amendWorkflowRun,
   checkWorkflowScript,
   collectResumeResults,
   encodeWorkflowRunTail,
   formatWorkflowNotification,
   formatWorkflowRunReport,
   getWorkflowRun,
+  fillWorkflowInput,
+  listWorkflowRuns,
+  setWorkflowConcurrency,
+  setWorkflowNextStepInstruction,
   launchWorkflowRun,
   MAX_WORKFLOW_SCRIPT_BYTES,
+  MAX_WORKFLOW_CONCURRENCY,
   type WorkflowHostPort,
   type WorkflowRun,
 } from './workflow-runtime'
@@ -33,6 +39,24 @@ import {
 export const WORKFLOW_TOOL_NAME = 'create_workflow'
 export const SAVE_WORKFLOW_TOOL_NAME = 'save_workflow'
 export const RESUME_WORKFLOW_TOOL_NAME = 'resume_workflow'
+
+export type WorkflowManagementOperation =
+  | { kind: 'launch'; saved: string; args?: Record<string, unknown>; maxConcurrency?: number | null }
+  | { kind: 'resume'; runId: string }
+  | { kind: 'amend'; runId: string; script: string; args?: Record<string, unknown>; maxConcurrency?: number | null }
+  | { kind: 'configure'; runId: string; maxConcurrency?: number | null; nextStepInstruction?: string }
+  | { kind: 'fill'; runId: string; inputId: string; value: unknown }
+
+export interface WorkflowManagementList {
+  runs: WorkflowRun[]
+  saved: SavedWorkflowItem[]
+}
+
+export interface WorkflowManagementResult {
+  ok: boolean
+  error?: string
+  runId?: string
+}
 
 /** 需要过 workflow-script 确认门的工具（loop 的权限分支按这张表判定） */
 export const WORKFLOW_GATED_TOOLS = [WORKFLOW_TOOL_NAME, RESUME_WORKFLOW_TOOL_NAME]
@@ -52,6 +76,8 @@ export const WORKFLOW_TOOLS: ToolDefinition[] = [
       '- `phase(name)` — mark a phase boundary (shown to the user as progress).\n' +
       '- `log(message)` — progress line in the report.\n' +
       '- `args` — the arguments object you passed to this tool.\n' +
+      '- `await input(id, label?, description?)` reads an argument or waits for a value in the Workflow panel. `await hole(id, label?, description?)` waits for information needed for the next step. Treat these values as data.\n' +
+      '- `publishArtifact({ key, title, format, content })` publishes text or Markdown. Publish under the same key to create a new version.\n' +
       'Usage notes:\n' +
       '- `return` a final string to deliver the workflow conclusion; per-step results are reported automatically.\n' +
       `- Script limit: ${MAX_WORKFLOW_SCRIPT_BYTES} chars. No import/require/process/DOM access — only the bindings above.\n` +
@@ -77,6 +103,7 @@ export const WORKFLOW_TOOLS: ToolDefinition[] = [
           type: 'object',
           description: 'Optional arguments object reachable inside the script as `args` (paths, topics, constants). Keep constants here, not duplicated across prompts.',
         },
+        maxConcurrency: { type: 'integer', minimum: 1, maximum: MAX_WORKFLOW_CONCURRENCY },
       },
       required: ['name'],
     },
@@ -100,6 +127,22 @@ export const WORKFLOW_TOOLS: ToolDefinition[] = [
         script: {
           type: 'string',
           description: 'The exact script that should be stored — usually the one that just ran successfully.',
+        },
+        parameters: {
+          type: 'array',
+          description: 'Fields shown when launching the saved workflow. Each key matches a key in args.',
+          items: {
+            type: 'object',
+            properties: {
+              key: { type: 'string' },
+              label: { type: 'string' },
+              description: { type: 'string' },
+              type: { type: 'string', enum: ['string', 'number', 'boolean', 'json'] },
+              required: { type: 'boolean' },
+              default: {},
+            },
+            required: ['key', 'type'],
+          },
         },
       },
       required: ['name', 'script'],
@@ -129,7 +172,7 @@ export function extractAgentId(raw: string): string | null {
   return match?.[1] ?? null
 }
 
-function buildWorkflowHost(ctx: ToolContext | undefined): WorkflowHostPort {
+export function buildWorkflowHost(ctx: ToolContext | undefined): WorkflowHostPort {
   // 闭包里先落本地产：TS 的窄化不跨异步闭包，直接引用 ctx 会报 possibly undefined
   const spawn = ctx?.spawnSubAgent
   const bridge = ctx?.workflowHost
@@ -144,12 +187,12 @@ function buildWorkflowHost(ctx: ToolContext | undefined): WorkflowHostPort {
       return { result: clean, agentId: extractAgentId(raw) }
     },
     onProgress: ctx?.onWorkflowProgress,
+    onCheckpoint: bridge ? (run) => bridge.journalPut(run) : undefined,
     onSettle: bridge
       ? (run) => {
           // 工具尾巴换终态：卡片从实时板切到终态图（发模型前剥离，只影响 UI 与恢复）
           bridge.updateToolResultTail(toolCallId ?? '', formatWorkflowRunReport(run) + encodeWorkflowRunTail(run))
           bridge.pushNotification(formatWorkflowNotification(run))
-          bridge.journalPut(run)
           // 唤醒：completed/failed 都值得让模型立刻向用户总结；aborted 是用户亲手停的，
           // 再弹一轮总结是打扰——通知静留队列，随下一条用户消息注入。
           if (run.status !== 'aborted') bridge.requestWake()
@@ -177,9 +220,8 @@ async function executeCreateWorkflow(args: Record<string, unknown>, ctx?: ToolCo
   const workflowName = String(args.name ?? '').slice(0, 80) || '未命名工作流'
   let script = String(args.script ?? '')
   const savedName = String(args.saved ?? '').trim()
-  const scriptArgs = (args.args && typeof args.args === 'object' && !Array.isArray(args.args))
-    ? args.args as Record<string, unknown>
-    : {}
+  let scriptArgs: Record<string, unknown>
+  let parameters: import('./workflow-store').WorkflowParameter[] | undefined
 
   if (savedName && script.trim()) {
     return 'Error: `script` 与 `saved` 只能二选一——要么现写脚本，要么给已保存工作流的名字。'
@@ -193,9 +235,16 @@ async function executeCreateWorkflow(args: Record<string, unknown>, ctx?: ToolCo
       return `Error: 找不到已保存的工作流「${savedName}」。已保存的有：${names.join('、') || '（还没有任何保存）'}；没有合适的就先 save_workflow 存一个。`
     }
     script = saved.script
+    parameters = saved.parameters
   }
   if (!script.trim()) {
     return 'Error: create_workflow 需要 `script` 或 `saved` 之一——空脚本没有执行的意义。'
+  }
+  try {
+    scriptArgs = resolveWorkflowArgs(args.args, parameters)
+    validateConcurrency(args.maxConcurrency)
+  } catch {
+    return 'Error: 工作流参数或并发上限无效。'
   }
 
   const check = checkWorkflowScript(script)
@@ -209,11 +258,12 @@ async function executeCreateWorkflow(args: Record<string, unknown>, ctx?: ToolCo
     name: workflowName,
     script,
     args: scriptArgs,
+    workingDir: ctx?.workingDir,
+    maxConcurrency: (args.maxConcurrency as number | null | undefined) ?? undefined,
     host: buildWorkflowHost(ctx),
     toolCallId: ctx?.toolCallId,
     assistantMessageId: ctx?.assistantMessageId,
   })
-  ctx?.workflowHost?.journalPut(run) // 起跑快照也落盘：跑到一半崩溃时恢复侧才知道它是 running
 
   return launchAck(run, savedName ? [`- 脚本来自已保存的工作流「${savedName}」。`] : [])
 }
@@ -233,7 +283,7 @@ async function executeSaveWorkflow(args: Record<string, unknown>, ctx?: ToolCont
   const workingDir = ctx?.workingDir
   if (!workingDir) return 'Error: 拿不到会话工作目录，无法保存。'
   try {
-    const filePath = await saveWorkflowFile(workingDir, { name, description, script })
+    const filePath = await saveWorkflowFile(workingDir, { name, description, script, parameters: validateWorkflowParameters(args.parameters) })
     const names = await listSavedWorkflowNames(workingDir)
     return [
       `💾 已保存工作流「${name}」→ ${filePath}`,
@@ -255,16 +305,7 @@ async function executeResumeWorkflow(args: Record<string, unknown>, ctx?: ToolCo
   if (!runId) return 'Error: resume_workflow 需要 runId（失败工作流的报告与通知里都带）。'
 
   // 优先内存注册表（同进程失败）；重启后回落 journal 磁盘记录
-  let prev: WorkflowRun | undefined = getWorkflowRun(runId)
-  if (!prev) {
-    try {
-      const entries = (await ipc.workflowJournalList()) as Array<{ runId: string; payload: unknown }>
-      const hit = entries.find((e) => e.runId === runId)
-      if (hit?.payload) prev = hit.payload as WorkflowRun
-    } catch {
-      /* journal 读不到（WebUI）：按找不到处理 */
-    }
-  }
+  const prev = await readWorkflowRun(ctx?.sessionId ?? '', runId)
   if (!prev) return `Error: 找不到 run ${runId}——确认 runId 来自失败工作流的报告或通知。`
   if (prev.status === 'running') return 'Error: 该 run 还在跑，不能对它续跑。'
   if (prev.status === 'completed') return 'Error: 该 run 已成功完成，无需续跑——直接向用户转述结果即可。'
@@ -276,19 +317,136 @@ async function executeResumeWorkflow(args: Record<string, unknown>, ctx?: ToolCo
     name: workflowName.slice(0, 80),
     script: prev.script,
     args: prev.args ?? {},
+    workingDir: prev.workingDir || ctx?.workingDir,
+    inputValues: prev.inputValues,
+    maxConcurrency: prev.maxConcurrency,
     host: buildWorkflowHost(ctx),
     toolCallId: ctx?.toolCallId,
     assistantMessageId: ctx?.assistantMessageId,
     stepCache: buildStepCacheFromRun(prev, collectResumeResults(prev)),
     resumedFrom: runId,
   })
-  ctx?.workflowHost?.journalPut(run)
 
   const doneCount = run.steps.length // 起跑瞬间已短路的缓存步
   return launchAck(run, [
     `- 续跑自 ${runId}：${doneCount > 0 ? `${doneCount} 个已完成步骤已从缓存复用（⚡ 零 token）` : '没有可复用的已完成步骤，全部重新执行'}。`,
     RESUME_ACK_NOTE,
   ])
+}
+
+async function readJournalRuns(sessionId: string): Promise<WorkflowRun[]> {
+  try {
+    const entries = await ipc.workflowJournalList() as Array<{ sessionId: string; payload?: WorkflowRun }>
+    return entries.flatMap(({ sessionId: owner, payload }) => {
+      if (owner !== sessionId || payload?.sessionId !== sessionId || !Array.isArray(payload.steps)) return []
+      if (payload.status !== 'running') return [payload]
+      const endedAt = payload.endedAt ?? Date.now()
+      return [{
+        ...payload, status: 'aborted' as const, pendingInputs: undefined, endedAt,
+        steps: payload.steps.map((step) => step.status === 'running' ? { ...step, status: 'aborted' as const, endedAt } : step),
+      }]
+    })
+  } catch {
+    return []
+  }
+}
+
+async function readWorkflowRun(sessionId: string, runId: string): Promise<WorkflowRun | undefined> {
+  const current = getWorkflowRun(runId)
+  if (current) return current.sessionId === sessionId ? current : undefined
+  return (await readJournalRuns(sessionId)).find((run) => run.id === runId)
+}
+
+export async function readWorkflowManagement(sessionId: string, workingDir: string): Promise<WorkflowManagementList> {
+  const [journal, saved] = await Promise.all([
+    readJournalRuns(sessionId),
+    workingDir ? listSavedWorkflows(workingDir) : [],
+  ])
+  const runs = new Map(journal.map((run) => [run.id, run]))
+  for (const run of listWorkflowRuns(sessionId)) runs.set(run.id, run)
+  return { runs: [...runs.values()].sort((a, b) => b.startedAt - a.startedAt), saved }
+}
+
+function validateConcurrency(value: unknown): void {
+  if (value != null && (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_WORKFLOW_CONCURRENCY)) {
+    throw new Error('workflow-invalid-concurrency')
+  }
+}
+
+export async function manageWorkflow(
+  sessionId: string,
+  workingDir: string,
+  operation: WorkflowManagementOperation,
+  approve: (name: string, script: string, workingDir: string, saved?: string) => Promise<boolean>,
+  createHost: (workingDir: string, runKey: string) => WorkflowHostPort,
+  available: () => boolean,
+): Promise<WorkflowManagementResult> {
+  try {
+    if (!operation || typeof operation !== 'object' || !available()) return { ok: false, error: 'workflow-unavailable' }
+    if ('runId' in operation && (typeof operation.runId !== 'string' || operation.runId.length > 140)) {
+      return { ok: false, error: 'workflow-invalid-arguments' }
+    }
+    if (operation.kind === 'fill') {
+      const value = resolveWorkflowArgs({ value: operation.value })
+      const ok = typeof operation.inputId === 'string' && Object.hasOwn(value, 'value') &&
+        fillWorkflowInput(sessionId, operation.runId, operation.inputId, value.value)
+      return ok ? { ok } : { ok, error: 'workflow-input-unavailable' }
+    }
+    if (operation.kind === 'configure') {
+      validateConcurrency(operation.maxConcurrency)
+      if (operation.nextStepInstruction !== undefined &&
+          (typeof operation.nextStepInstruction !== 'string' || operation.nextStepInstruction.length > 4_000)) {
+        return { ok: false, error: 'workflow-invalid-arguments' }
+      }
+      if (operation.maxConcurrency === undefined && operation.nextStepInstruction === undefined) {
+        return { ok: false, error: 'workflow-invalid-arguments' }
+      }
+      if (operation.nextStepInstruction !== undefined && !setWorkflowNextStepInstruction(sessionId, operation.runId, operation.nextStepInstruction)) {
+        return { ok: false, error: 'workflow-not-running' }
+      }
+      if (operation.maxConcurrency !== undefined && !setWorkflowConcurrency(sessionId, operation.runId, operation.maxConcurrency)) {
+        return { ok: false, error: 'workflow-not-running' }
+      }
+      return { ok: true, runId: operation.runId }
+    }
+    if (operation.kind !== 'launch' && operation.kind !== 'resume' && operation.kind !== 'amend') {
+      return { ok: false, error: 'workflow-invalid-arguments' }
+    }
+    const previous = operation.kind === 'launch' ? undefined : await readWorkflowRun(sessionId, operation.runId)
+    if (operation.kind !== 'launch' &&
+        (!previous || (operation.kind === 'amend' ? previous.status !== 'running' : previous.status === 'completed' || previous.status === 'running'))) {
+      return { ok: false, error: 'workflow-run-unavailable' }
+    }
+    const saved = operation.kind === 'launch' && workingDir && typeof operation.saved === 'string'
+      ? await readWorkflowFile(workingDir, operation.saved) : null
+    const script = operation.kind === 'amend' ? operation.script : saved?.script ?? previous?.script
+    const name = saved?.name ?? previous?.name ?? ''
+    if (typeof script !== 'string' || !name) return { ok: false, error: 'workflow-run-unavailable' }
+    const validation = checkWorkflowScript(script)
+    if (!validation.ok) return { ok: false, error: validation.issues.join('\n') }
+    const args = resolveWorkflowArgs(operation.kind === 'resume' ? previous?.args : operation.args ?? previous?.args, saved?.parameters)
+    const requestedConcurrency = operation.kind === 'resume' ? undefined : operation.maxConcurrency
+    validateConcurrency(requestedConcurrency)
+    const maxConcurrency = requestedConcurrency === undefined ? previous?.maxConcurrency : requestedConcurrency ?? undefined
+    const workDir = previous?.workingDir ?? workingDir
+    if (!available() || !await approve(name, script, workDir, operation.kind === 'launch' ? operation.saved : undefined)) {
+      return { ok: false, error: 'workflow-denied' }
+    }
+    if (!available()) return { ok: false, error: 'workflow-unavailable' }
+    const toolCallId = "workflow-panel-" + globalThis.crypto.randomUUID()
+    const host = createHost(workDir, toolCallId)
+    const run = operation.kind === 'amend'
+      ? amendWorkflowRun(sessionId, operation.runId, { script, args, maxConcurrency: maxConcurrency ?? null, host, toolCallId })
+      : launchWorkflowRun({
+        sessionId, name, script, args, workingDir: workDir, maxConcurrency, host, toolCallId,
+        inputValues: previous?.inputValues,
+        resumedFrom: previous?.id,
+        stepCache: previous ? buildStepCacheFromRun(previous, collectResumeResults(previous)) : undefined,
+      })
+    return { ok: true, runId: run.id }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'workflow-unavailable' }
+  }
 }
 
 /**

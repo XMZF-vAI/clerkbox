@@ -12,6 +12,7 @@ import { isCloudRemoteMode } from '../../remote/browser'
 import { isRewindableUserMessage } from '../../lib/rewind'
 import { useChatStore } from '../../stores/chat-store'
 import { MessageActionButton } from './MessageActions'
+import ForkAction from './ForkAction'
 import RewindDialog, { fileRewindState, type RewindMode } from './RewindDialog'
 import type { Message } from '../../types/agent'
 
@@ -85,6 +86,7 @@ export default function RewindActions({
           vibe={vibe}
         />
       )}
+      <ForkAction sessionId={sessionId} anchorMessageId={anchor.id} vibe={vibe} />
       {mode && (
         <RewindDialog
           sessionId={sessionId}

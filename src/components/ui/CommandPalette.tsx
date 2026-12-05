@@ -1,54 +1,110 @@
 /**
- * 命令面板（Ctrl/Cmd+K）：命令 + 会话搜索二合一。
- * 对标 ZCode command-center；文件搜索待后续接入（需主进程文件索引支持）。
+ * 命令面板（Ctrl/Cmd+K）：命令 + 会话 + 对话正文 + 工作区文件搜索合一。
  *
  * 交互：↑/↓ 循环移动，Enter 执行，Esc 关闭，点击遮罩关闭。
- * 命令与会话分组合并为一个可导航列表（组头不参与选中）。
+ * 四个分组合并为一个可导航列表（组头不参与选中）。
+ *
+ * 搜索纪律：
+ * - 关键词至少 2 个字符才发请求，且带 250ms 防抖
+ * - 每次新关键词都递增序号：旧请求回包时序号对不上就整体丢弃，
+ *   既不写回状态，也不会出现「慢响应盖掉新结果」
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Search, TerminalSquare, MessageSquare, X, ArrowUp, ArrowDown, CornerDownLeft } from 'lucide-react'
+import { Search, TerminalSquare, MessageSquare, FileText, X, ArrowUp, ArrowDown, CornerDownLeft } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { availableCommands, formatShortcut } from '../../lib/commands'
+import { ipc } from '../../lib/ipc-client'
+import { requestFilePreview } from '../../lib/file-preview-focus'
+import { requestMessageFocus } from '../../lib/message-focus'
+import type { MessageSearchHit, WorkspaceFileHit } from '../../types/ipc'
 import { useChatStore } from '../../stores/chat-store'
+import { useSettingsStore } from '../../stores/settings-store'
 import { useUIStore } from '../../stores/ui-store'
 import { useVibeStore } from '../../stores/vibe-store'
+import { useWorkbenchStore } from '../../stores/workbench-store'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 
 interface PaletteItem {
   key: string
-  group: 'commands' | 'sessions'
+  group: 'commands' | 'sessions' | 'messages' | 'files'
   title: string
   description?: string
   shortcut?: string
   run: () => void
 }
 
+/** 低于这个长度不发搜索请求：单字符在中文里命中面太广，会把整库扫一遍 */
+const MIN_QUERY_LENGTH = 2
+const SEARCH_DEBOUNCE_MS = 250
+const HIT_LIMIT = 12
+
 export default function CommandPalette() {
   const open = useUIStore((s) => s.commandPaletteOpen)
   const sessions = useChatStore((s) => s.sessions)
+  const activeSessionId = useChatStore((s) => s.activeSessionId)
+  const overrides = useSettingsStore((s) => s.shortcutOverrides)
   const vibe = useVibeStore((s) => s.isVibeMode)
   const { t } = useTranslation()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const [messageHits, setMessageHits] = useState<MessageSearchHit[]>([])
+  const [fileHits, setFileHits] = useState<WorkspaceFileHit[]>([])
+  const searchSerialRef = useRef(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const listId = useId()
   const close = () => useUIStore.getState().setCommandPaletteOpen(false)
   const panelRef = useModalAccessibility(close, inputRef, { active: open })
 
+  const activeSession = sessions.find((session) => session.id === activeSessionId)
+  const searchRoot = activeSession?.workingDir?.trim() || activeSession?.defaultWorkDir?.trim() || ''
+
   // 打开时重置状态并聚焦输入框
   useEffect(() => {
     if (!open) return
     setQuery('')
     setActiveIndex(0)
+    setMessageHits([])
+    setFileHits([])
   }, [open])
+
+  // 对话正文 + 工作区文件搜索：防抖 + 序号作废旧请求
+  useEffect(() => {
+    if (!open) return
+    const keyword = query.trim()
+    if (keyword.length < MIN_QUERY_LENGTH) {
+      setMessageHits([])
+      setFileHits([])
+      return
+    }
+    const serial = ++searchSerialRef.current
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const [messages, files] = await Promise.all([
+            ipc.dbSearchMessages(keyword, 30),
+            searchRoot ? ipc.searchWorkspaceFiles({ root: searchRoot, query: keyword, limit: 30 }) : Promise.resolve([] as WorkspaceFileHit[]),
+          ])
+          if (searchSerialRef.current !== serial) return
+          setMessageHits(messages)
+          setFileHits(files)
+        } catch {
+          if (searchSerialRef.current === serial) {
+            setMessageHits([])
+            setFileHits([])
+          }
+        }
+      })()
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [open, query, searchRoot])
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase()
     const result: PaletteItem[] = []
 
-    const commands = availableCommands().filter((cmd) => {
+    const commands = availableCommands(overrides).filter((cmd) => {
       if (cmd.id === 'palette.open') return false
       if (!q) return true
       const title = t(cmd.titleKey).toLowerCase()
@@ -70,7 +126,8 @@ export default function CommandPalette() {
 
     {
       const matched = [...sessions]
-        .filter((s) => s.messages.length > 0)
+        // 归档会话不进快速切换：它们在侧栏的归档区里，恢复后才回到这里
+        .filter((s) => s.kind !== 'side' && s.messages.length > 0 && typeof s.archivedAt !== 'number')
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .filter((s) => !q || `${s.title || ''} ${s.workingDir || ''}`.toLowerCase().includes(q))
         .slice(0, q ? 12 : 5)
@@ -89,8 +146,41 @@ export default function CommandPalette() {
         })
       }
     }
+
+    for (const hit of messageHits.slice(0, HIT_LIMIT)) {
+      const session = sessions.find((s) => s.id === hit.sessionId)
+      result.push({
+        key: `message:${hit.sessionId}:${hit.messageId}`,
+        group: 'messages',
+        title: hit.excerpt,
+        description: session?.title || t('commandPalette.untitled'),
+        run: () => {
+          const ui = useUIStore.getState()
+          ui.setShowSkillStore(false)
+          ui.setShowScheduledTasks(false)
+          useChatStore.getState().setActiveSession(hit.sessionId)
+          // 先切会话再请求定位：MessageList 挂载/水合完成后才会消费这条请求
+          requestMessageFocus(hit.sessionId, hit.messageId)
+        },
+      })
+    }
+
+    for (const hit of fileHits.slice(0, HIT_LIMIT)) {
+      result.push({
+        key: `file:${hit.path}:${hit.line}`,
+        group: 'files',
+        title: hit.excerpt,
+        description: `${hit.relativePath}:${hit.line}`,
+        run: () => {
+          const workbench = useWorkbenchStore.getState()
+          if (activeSessionId) workbench.bindSession(activeSessionId)
+          workbench.openFiles()
+          requestFilePreview(hit.path)
+        },
+      })
+    }
     return result
-  }, [query, sessions, t])
+  }, [activeSessionId, fileHits, messageHits, overrides, query, sessions, t])
 
   // 过滤导致条目变少时收敛选中下标，防止越界
   useEffect(() => {
@@ -131,6 +221,13 @@ export default function CommandPalette() {
       const item = items[Math.min(activeIndex, items.length - 1)]
       if (item) execute(item)
     }
+  }
+
+  const groupLabel = (group: PaletteItem['group']) => {
+    if (group === 'commands') return t('commandPalette.commands')
+    if (group === 'messages') return t('commandPalette.messages')
+    if (group === 'files') return t('commandPalette.files')
+    return t(query.trim() ? 'commandPalette.sessions' : 'commandPalette.recentSessions')
   }
 
   let lastGroup: PaletteItem['group'] | null = null
@@ -188,7 +285,7 @@ export default function CommandPalette() {
               <div key={item.key} role="presentation">
                 {showGroupHeader && (
                   <p role="presentation" className="px-3 pb-2 pt-3 text-ui-xs font-medium opacity-60">
-                    {item.group === 'commands' ? t('commandPalette.commands') : t(query.trim() ? 'commandPalette.sessions' : 'commandPalette.recentSessions')}
+                    {groupLabel(item.group)}
                   </p>
                 )}
                 <button
@@ -208,6 +305,8 @@ export default function CommandPalette() {
                 >
                   {item.group === 'commands' ? (
                     <TerminalSquare size={15} className="shrink-0 opacity-60" />
+                  ) : item.group === 'files' ? (
+                    <FileText size={15} className="shrink-0 opacity-60" />
                   ) : (
                     <MessageSquare size={15} className="shrink-0 opacity-60" />
                   )}

@@ -13,7 +13,7 @@
  */
 
 /** 可能被伪造的系统信封开标签（新增信封时在此登记） */
-const FAKE_ENVELOPE_TAG = /<\/?(?:system-reminder|subagent-notification|workflow-notification|background-agent-notifications|agent-approval|goal-condition)\b[^>]*>/gi
+const FAKE_ENVELOPE_TAG = /<\/?(?:system-reminder|subagent-notification|workflow-notification|command-task-notification|background-agent-notifications|agent-approval|goal-condition)\b[^>]*>/gi
 
 /**
  * 转义会破坏/伪造系统信封的尖括号序列：

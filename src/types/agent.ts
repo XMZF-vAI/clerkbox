@@ -1,4 +1,5 @@
 import type { McpServerConfig } from './ipc'
+import type { SelectionQuote, SessionAnnotation } from '../lib/selection-quote'
 
 /** 单条消息的任务工作流模式（由 "/" 命令菜单选择，随消息一次性生效）：
  *  spec=生成规范/任务/验收三件套文档，确认后严格执行；plan=先生成计划文档，确认后执行；goal=目标导向持续运行直到完成 */
@@ -327,6 +328,16 @@ export interface Session {
   updatedAt: number
   /** 本会话的 harness 模式；首条消息后锁定，旧数据缺省视为 default */
   harnessMode?: HarnessMode
+  /** 归档时间戳；缺省 = 活动会话 */
+  archivedAt?: number
+  /** 会话种类：缺省 = 普通会话；'side' = 划词追问开出来的独立侧聊（不进侧栏 / 命令面板 / 正文搜索） */
+  kind?: 'side'
+  /** 侧聊所属的主会话 id（仅 kind='side'） */
+  parentSessionId?: string
+  /** 侧聊第一轮作为参考数据注入的摘录（随侧聊会话行落库，原消息消失后仍照常显示） */
+  selectionQuote?: SelectionQuote
+  /** 用户从侧聊显式提交回主对话的批注（随主会话行落库，撤回 / 压缩都不会丢） */
+  annotations?: SessionAnnotation[]
 }
 
 /** 用户自定义模型（旧结构，仅用于迁移到 ModelProvider；UI 不再读取） */
@@ -447,6 +458,9 @@ export interface AppSettings {
   language: string
   /** 界面模式：编程/通用，决定问候语、占位符等技术细节的呈现粒度 */
   interfaceMode: InterfaceMode
+  sendShortcut: 'enter' | 'modifier-enter'
+  expandReasoningByDefault: boolean
+  showExecutionMascot: boolean
   /** Agent 操作审批档位：manual=每个重要操作弹窗确认；auto=AI 审核并自动批准（系统目录写入仍确认）；full=无需询问直接执行 */
   approvalMode: 'manual' | 'auto' | 'full'
   enableThinking: boolean
@@ -484,12 +498,12 @@ export interface AppSettings {
   webuiFileAccess: boolean
   /**
    * 是否允许 AI 驱动内置浏览器（Browser Use）。
-   * 默认 false：它能让模型访问并操作网页，是外部输入面，必须由用户显式打开。
+   * 桌面默认启用，具体动作仍受工具审批控制。
    */
   browserUseEnabled: boolean
   /**
    * 是否允许 AI 操控本机桌面（Computer Use）。
-   * 默认 false：它合成的是用户真实桌面上的鼠标键盘事件，误操作代价最高的一档。
+   * 桌面默认启用，具体动作仍受工具审批控制。
    */
   computerUseEnabled: boolean
   /** 窗口关闭按钮行为：tray=收进系统托盘继续后台运行（默认，AI/定时任务不中断）；quit=直接退出 */
@@ -500,6 +514,8 @@ export interface AppSettings {
   mcpServers: McpServerConfig[]
   /** 项目级持久权限规则（allow/deny），随设置持久化、重启后仍生效 */
   permissionRules?: import('../lib/permission-rules').PermissionRule[]
+  /** 快捷键改键表：命令 ID → 绑定；null = 用户主动清除了该命令的键位 */
+  shortcutOverrides?: Record<string, import('../lib/shortcuts').ShortcutOverride>
 }
 
 /** OpenAI-compatible stream chunk delta */

@@ -10,6 +10,7 @@
 import type { ContextUsageInfo } from '../lib/context-usage'
 import type { SkillCatalogEntry } from '../lib/skill-catalog'
 import type { WorkflowProgressSnapshot } from '../lib/workflow-runtime'
+import type { WorkflowManagementList, WorkflowManagementOperation } from '../lib/workflow-tools'
 import type { QueuedMessageItem } from '../stores/chat-store'
 import type {
   Message,
@@ -50,6 +51,8 @@ export type AgentCommand =
   | { type: 'subagent.stop'; sessionId: string; runId: string }
   /** 单个工作流取消（运行看板的停止按钮）：只中止该 run，不影响会话 */
   | { type: 'workflow.stop'; sessionId: string; runId: string }
+  | { type: 'workflow.list'; sessionId: string }
+  | { type: 'workflow.manage'; sessionId: string; operation: WorkflowManagementOperation; settings?: AgentSettings }
   /** 用户向运行中的子代理注入指令（详情面板输入框）：下一轮迭代顶部消费 */
   | { type: 'subagent.steer'; sessionId: string; runId: string; text: string }
   /**
@@ -67,6 +70,8 @@ export interface AgentCommandResult {
   error?: string
   plan?: RewindPlan
   outcome?: RewindOutcome
+  workflows?: WorkflowManagementList
+  runId?: string
 }
 
 // ── 宿主 → 渲染层（push 'agent:event'，带单调 seq）──

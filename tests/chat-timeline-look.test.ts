@@ -91,9 +91,11 @@ describe('查阅 / 终端聚合组', () => {
   })
 })
 
-describe('流式吸顶状态条（保留既有 machinery）', () => {
-  it('用浮层而不是 sticky（sticky 会进滚动流，虚拟列表行高口径多算一份）', () => {
-    expect(list).toContain('pointer-events-none absolute inset-x-0 top-0')
-    expect(list).not.toContain('sticky top-0')
+describe('流式状态位置', () => {
+  it('状态只显示在对话尾部，上翻保留回到底部按钮', () => {
+    expect(list.match(/<AgentStatusIndicator\b/g)).toHaveLength(1)
+    expect(list.indexOf('<AgentStatusIndicator')).toBeGreaterThan(list.indexOf('{liveTurn &&'))
+    expect(list).not.toContain('pointer-events-none absolute inset-x-0 top-0')
+    expect(list).toContain("aria-label={t('chat.scrollToBottom')}")
   })
 })

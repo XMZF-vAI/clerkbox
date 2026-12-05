@@ -7,13 +7,16 @@
  * 展开体沿用 ClerkBox 专属渲染器（diff / 终端 / 工作流看板），左导线口径不变。
  * 展开态持久、完成边沿自动展开/收起、工作流起跑即展开：沿用 tool-card-state 既有语义。
  */
-import { Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ChevronRight, CircleHelp, FilePen, Globe, LayoutGrid, ListTodo, MonitorSmartphone,
   MousePointerClick, Pencil, Search, SquareTerminal, Workflow,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { StreamingToolCall, ToolCall, ToolResult } from '../../types/agent'
+import { commandTaskIdFromResult } from '../../lib/command-task-notices'
+import { CommandTaskNoticesContext, useCommandTask } from '../../lib/command-tasks'
+import { CommandTaskStatus } from './CommandTaskView'
 import {
   getToolCardOpen, hasAutoActed, hasUserTouched, markAutoActed,
   resolveToolCardAutoAction, setToolCardOpen,
@@ -124,6 +127,12 @@ interface ToolCallRowProps {
 export function ToolCallRow({ item, vibe, sessionId, showIcon = true }: ToolCallRowProps) {
   const { t } = useTranslation()
   const { call, result } = item
+  const isCommand = call.name === 'execute_command'
+  const commandTask = useCommandTask(isCommand ? sessionId ?? '' : '', call.id)
+  const commandNotices = useContext(CommandTaskNoticesContext)
+  const taskId = isCommand ? commandTaskIdFromResult(result) : undefined
+  const commandNotice = taskId ? commandNotices.get(taskId) : undefined
+  const backgroundStatus = commandNotice?.status ?? (commandTask?.wasBackground ? commandTask.status : undefined)
   const detailId = useId()
   const [open, setOpen] = useState(() => getToolCardOpen(call.id) ?? false)
   const [mountDetail, setMountDetail] = useState(() => getToolCardOpen(call.id) ?? false)
@@ -220,7 +229,8 @@ export function ToolCallRow({ item, vibe, sessionId, showIcon = true }: ToolCall
         )}
         {meta && meta.added > 0 && <span className="shrink-0 text-ui-xs tabular-nums text-md-success">+{meta.added}</span>}
         {meta && meta.removed > 0 && <span className="shrink-0 text-ui-xs tabular-nums text-md-error">−{meta.removed}</span>}
-        {isError && (
+        {backgroundStatus && <CommandTaskStatus task={{ status: backgroundStatus }} compact />}
+        {isError && !backgroundStatus && (
           <span
             className="shrink-0 cursor-help whitespace-nowrap text-ui-xs text-md-error underline decoration-dotted underline-offset-2"
             title={result ? result.content.slice(0, 500) : undefined}
@@ -237,7 +247,7 @@ export function ToolCallRow({ item, vibe, sessionId, showIcon = true }: ToolCall
         {Renderer ? (
           mountDetail ? (
             <Suspense fallback={<ToolSkeleton vibe={vibe} />}>
-              <Renderer call={call} result={result} isError={isError} args={call.arguments} vibe={vibe} sessionId={sessionId} />
+              <Renderer call={call} result={result} isError={isError} args={call.arguments} vibe={vibe} sessionId={sessionId} commandTask={commandTask} commandNotice={commandNotice} />
             </Suspense>
           ) : null
         ) : detailLines.length > 0 ? (

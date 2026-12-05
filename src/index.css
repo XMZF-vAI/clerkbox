@@ -588,10 +588,6 @@
   }
 
   @container chat-input (max-width: 380px) {
-    .chat-input-toolbar:not([data-composer-density]) .chat-toolbar-thinking-level {
-      display: none;
-    }
-
     .chat-input-toolbar:not([data-composer-density]) .chat-toolbar-chevron,
     .chat-input-toolbar:not([data-composer-density]) .chat-toolbar-model-label {
       display: none;

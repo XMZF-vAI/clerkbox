@@ -16,20 +16,22 @@ import sys
 import tempfile
 import glob
 
+from office.soffice import clerkbox_tool
+
 
 def find_soffice():
-    for name in ("soffice", "libreoffice"):
-        p = shutil.which(name)
-        if p:
-            return p
+    """Resolve soffice: ClerkBox managed version first, then PATH / known paths."""
+    path, origin = clerkbox_tool("libreoffice", ("soffice", "libreoffice"))
+    if path:
+        return path, origin
     # common Windows install path
     for c in (
         r"C:\Program Files\LibreOffice\program\soffice.exe",
         r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
     ):
         if os.path.isfile(c):
-            return c
-    return None
+            return c, "system"
+    return None, "missing"
 
 
 def main():
@@ -44,12 +46,19 @@ def main():
         print(f"ERROR: not found: {args.docx}", file=sys.stderr)
         return 2
 
-    soffice = find_soffice()
+    soffice, soffice_origin = find_soffice()
+    if soffice_origin == "disabled":
+        print("ERROR: LibreOffice (soffice) is disabled in ClerkBox settings.", file=sys.stderr)
+        return 2
     if not soffice:
         print("ERROR: LibreOffice (soffice) not found; preview unavailable.", file=sys.stderr)
         print("Install: see `python doctor.py` for the per-platform command.", file=sys.stderr)
         return 2
-    if not shutil.which("pdftoppm"):
+    pdftoppm, pdftoppm_origin = clerkbox_tool("poppler", ("pdftoppm",))
+    if pdftoppm_origin == "disabled":
+        print("ERROR: poppler (pdftoppm) is disabled in ClerkBox settings.", file=sys.stderr)
+        return 2
+    if not pdftoppm:
         print("ERROR: pdftoppm (poppler) not found.", file=sys.stderr)
         return 2
 
@@ -90,7 +99,7 @@ def main():
         for pg in wanted:
             prefix = os.path.join(outdir, f"{base}_p{pg}")
             subprocess.run(
-                ["pdftoppm", "-jpeg", "-r", str(args.dpi),
+                [pdftoppm, "-jpeg", "-r", str(args.dpi),
                  "-f", str(pg), "-l", str(pg), pdf, prefix],
                 check=True, capture_output=True, text=True,
             )

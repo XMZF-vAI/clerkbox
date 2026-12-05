@@ -1,5 +1,6 @@
 ﻿import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../src/remote/protocol'
+import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from '../src/types/command-task'
 import type {
   AccountStatus,
   AccountSyncDownloadResult,
@@ -22,13 +23,34 @@ import type {
   GitIdentity,
   GitPushResult,
   GitStatusResult,
+  GitWorktreeCreateRequest,
+  GitWorktreeCreateResult,
+  GitWorktreePreviewRequest,
+  GitWorktreePreviewResult,
+  GitWorktreeRecordResult,
+  GitWorktreeRemovalCheckRequest,
+  GitWorktreeRemovalCheckResult,
+  GitWorktreeRemoveRequest,
+  GitWorktreeRemoveResult,
+  GlobalShortcutRegistrationResult,
   MessageRow,
+  MessageSearchHit,
+  PluginBundleReadResult,
+  WorkspaceFileHit,
   SessionRow,
+  ShareAttachmentReadResult,
+  ShareCreatePayload,
+  ShareCreateResult,
+  ShareImportPayload,
+  ShareImportResult,
+  ShareSnapshot,
+  ShareSummary,
   SyncPassphraseStatus,
   SystemMediaState,
   TrayConfig,
   TrayLabels,
   UpdaterState,
+  VoiceRecognitionLanguage,
   VibeGlassTrack,
   VibeMediaCommand,
   WebSearchResult,
@@ -36,6 +58,8 @@ import type {
 import type { MemoryEntry } from '../src/types/agent'
 import type { JouleLoginResult, JouleStateSnapshot } from '../src/types/joule'
 import type { McpServerConfig, McpServerStatus, McpToolInfo, McpMarketServer } from '../src/types/ipc'
+import type { DocumentToolActionResult, DocumentToolInfo } from '../src/types/document-tools'
+import type { WorkspaceTarget, WorkspaceTargetInfo } from '../src/types/workspace-target'
 // IM 机器人的跨进程类型：纯 type import，编译后即被擦除，不给沙箱化 preload 引入任何运行时依赖
 import type {
   BindCodeResult,
@@ -62,6 +86,8 @@ contextBridge.exposeInMainWorld('clerkbox', {
   selectSkillFile: (): Promise<string | null> => ipcRenderer.invoke('selectSkillFile'),
   parseSkillFile: (filePath: string): Promise<{ success: boolean; name?: string; description?: string; icon?: string; category?: string; skillMdContent?: string; files?: Array<{ path: string; content: string }>; error?: string }> =>
     ipcRenderer.invoke('parseSkillFile', filePath),
+  pluginReadBundle: (dir: string): Promise<PluginBundleReadResult> =>
+    ipcRenderer.invoke('pluginReadBundle', dir),
   fileExists: (path: string): Promise<boolean> => ipcRenderer.invoke('fileExists', path),
   /** Electron 42 起 File.path 已移除，取 File 真实磁盘路径须用 webUtils.getPathForFile */
   getPathForFile: (file: File): string => {
@@ -123,6 +149,8 @@ contextBridge.exposeInMainWorld('clerkbox', {
   agentBrowserCommand: (command: unknown): Promise<unknown> =>
     ipcRenderer.invoke('agentBrowser:command', command),
   agentBrowserReady: (): Promise<boolean> => ipcRenderer.invoke('agentBrowser:ready'),
+  /** 内置浏览器设备预览与导出（setViewport / capturePng / exportPdf）；仅桌面主窗口可用 */
+  browserViewportAction: (request: unknown): Promise<unknown> => ipcRenderer.invoke('browserViewport:action', request),
   /** 请渲染层打开 Agent 浏览器标签（只在 AI 真的发出浏览器命令时由工具层发起）。
    *  sessionId 是**正在执行任务的那个会话** —— 用户可能正看着另一个对话，
    *  渲染层据此只开在目标分片，不夺取当前视图。 */
@@ -172,6 +200,30 @@ contextBridge.exposeInMainWorld('clerkbox', {
     ipcRenderer.invoke('executeCommandWithShell', command, cwd, shellType, sessionId, timeoutMs),
   cancelSessionCommands: (sessionId: string): Promise<{ killed: number }> =>
     ipcRenderer.invoke('cancelSessionCommands', sessionId),
+  startCommandTask: (request: CommandTaskRequest): Promise<CommandTaskStartResult> =>
+    ipcRenderer.invoke('startCommandTask', request),
+  cancelCommandTaskCall: (call: CommandTaskCall): Promise<boolean> =>
+    ipcRenderer.invoke('cancelCommandTaskCall', call),
+  waitForCommandTask: (sessionId: string, taskId: string): Promise<CommandTaskSnapshot | undefined> =>
+    ipcRenderer.invoke('waitForCommandTask', sessionId, taskId),
+  listCommandTasks: (sessionId: string): Promise<CommandTaskSnapshot[]> =>
+    ipcRenderer.invoke('listCommandTasks', sessionId),
+  stopCommandTask: (sessionId: string, taskId: string): Promise<boolean> =>
+    ipcRenderer.invoke('stopCommandTask', sessionId, taskId),
+  onCommandTaskChanged: (callback: (task: CommandTaskSnapshot) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, task: CommandTaskSnapshot) => callback(task)
+    ipcRenderer.on('command-task:changed', listener)
+    return () => { ipcRenderer.removeListener('command-task:changed', listener) }
+  },
+
+  // 系统全局快捷键（scope: 'global'）：注册由主进程 globalShortcut 完成，按下后回调命令 id
+  registerGlobalShortcuts: (bindings: Array<{ id: string; accelerator: string }>): Promise<GlobalShortcutRegistrationResult> =>
+    ipcRenderer.invoke('shortcuts:register-global', bindings),
+  onGlobalShortcut: (callback: (commandId: string) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, commandId: string) => callback(commandId)
+    ipcRenderer.on('shortcut:triggered', listener)
+    return () => { ipcRenderer.removeListener('shortcut:triggered', listener) }
+  },
 
   // Web
   webSearch: (query: string, count?: number): Promise<WebSearchResult[] | { error: string }> =>
@@ -226,6 +278,9 @@ contextBridge.exposeInMainWorld('clerkbox', {
   loadApiKeys: (): Promise<Record<string, string>> => ipcRenderer.invoke('loadApiKeys'),
   saveApiKey: (id: string, apiKey: string): Promise<void> => ipcRenderer.invoke('saveApiKey', id, apiKey),
   removeApiKey: (id: string): Promise<void> => ipcRenderer.invoke('removeApiKey', id),
+  voiceRecognitionStatus: (): Promise<boolean> => ipcRenderer.invoke('voiceRecognitionStatus'),
+  recognizeVoice: (audio: Uint8Array, language: VoiceRecognitionLanguage): Promise<{ text: string }> =>
+    ipcRenderer.invoke('recognizeVoice', audio, language),
 
   // Joule 账号（设备码授权）。Key 只在登录完成时随结果返回一次，主进程另存 safeStorage。
   jouleStartLogin: (): Promise<JouleLoginResult> => ipcRenderer.invoke('jouleStartLogin'),
@@ -275,6 +330,8 @@ contextBridge.exposeInMainWorld('clerkbox', {
   dbUpdateSessionTitle: (id: string, title: string, updatedAt: number): Promise<void> =>
     ipcRenderer.invoke('dbUpdateSessionTitle', id, title, updatedAt),
   dbDeleteSession: (id: string): Promise<void> => ipcRenderer.invoke('dbDeleteSession', id),
+  dbSetSessionArchived: (id: string, archivedAt: number | null): Promise<void> =>
+    ipcRenderer.invoke('dbSetSessionArchived', id, archivedAt),
   dbGetAllSessions: (): Promise<SessionRow[]> => ipcRenderer.invoke('dbGetAllSessions'),
   dbGetRecents: (): Promise<string[]> => ipcRenderer.invoke('dbGetRecents'),
   dbGetRevision: (): Promise<number> => ipcRenderer.invoke('dbGetRevision'),
@@ -291,6 +348,10 @@ contextBridge.exposeInMainWorld('clerkbox', {
     ipcRenderer.invoke('dbUpdateMessage', id, content, toolCalls, toolResults, thinkingContent, finishReason),
   dbGetMessages: (sessionId: string): Promise<MessageRow[]> =>
     ipcRenderer.invoke('dbGetMessages', sessionId),
+  dbSearchMessages: (query: string, limit?: number): Promise<MessageSearchHit[]> =>
+    ipcRenderer.invoke('dbSearchMessages', query, limit),
+  searchWorkspaceFiles: (request: { root: string; query: string; limit?: number }): Promise<WorkspaceFileHit[]> =>
+    ipcRenderer.invoke('searchWorkspaceFiles', request),
   dbDeleteMessagesBefore: (sessionId: string, beforeId: string): Promise<void> =>
     ipcRenderer.invoke('dbDeleteMessagesBefore', sessionId, beforeId),
   dbClearMessages: (sessionId: string): Promise<void> =>
@@ -302,6 +363,12 @@ contextBridge.exposeInMainWorld('clerkbox', {
     ipcRenderer.invoke('dbDeleteMessagesFrom', sessionId, fromId),
   dbPatchMessage: (id: string, patch: Record<string, unknown>): Promise<void> =>
     ipcRenderer.invoke('dbPatchMessage', id, patch),
+  dbForkSession: (request: {
+    sessionId: string
+    anchorMessageId: string
+    expectedHistoryVersion?: string
+  }): Promise<{ sessionId: string; anchorMessageId: string }> =>
+    ipcRenderer.invoke('dbForkSession', request),
   ckptPut: (sessionId: string, ref: string, content: string): Promise<void> =>
     ipcRenderer.invoke('ckptPut', sessionId, ref, content),
   ckptGet: (sessionId: string, ref: string): Promise<string | null> =>
@@ -319,22 +386,36 @@ contextBridge.exposeInMainWorld('clerkbox', {
     ipcRenderer.invoke('workflowJournalSweep'),
 
   // ── Git（编程模式：分支/审查/图谱）──
-  gitGetStatus: (workDir: string): Promise<GitStatusResult> => ipcRenderer.invoke('gitGetStatus', workDir),
-  gitGetDiff: (workDir: string, path: string, source: GitDiffSource): Promise<GitDiffResult> =>
-    ipcRenderer.invoke('gitGetDiff', workDir, path, source),
-  gitGetBranches: (workDir: string): Promise<GitBranchListResult> => ipcRenderer.invoke('gitGetBranches', workDir),
-  gitSwitchBranch: (workDir: string, branchName: string): Promise<GitBranchMutationResult> =>
-    ipcRenderer.invoke('gitSwitchBranch', workDir, branchName),
-  gitCreateBranchAndSwitch: (workDir: string, branchName: string): Promise<GitBranchMutationResult> =>
-    ipcRenderer.invoke('gitCreateBranchAndSwitch', workDir, branchName),
-  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number): Promise<GitCommitGraphResult> =>
-    ipcRenderer.invoke('gitGetCommitGraph', workDir, maxCount, skip),
-  gitStagePaths: (workDir: string, paths: string[]): Promise<void> =>
-    ipcRenderer.invoke('gitStagePaths', workDir, paths),
-  gitCommit: (workDir: string, message: string, paths: string[]): Promise<GitCommitResult> =>
-    ipcRenderer.invoke('gitCommit', workDir, message, paths),
-  gitPush: (workDir: string): Promise<GitPushResult> => ipcRenderer.invoke('gitPush', workDir),
-  gitGetIdentity: (workDir: string): Promise<GitIdentity> => ipcRenderer.invoke('gitGetIdentity', workDir),
+  gitGetStatus: (workDir: string, targetId?: string): Promise<GitStatusResult> => ipcRenderer.invoke('gitGetStatus', workDir, targetId),
+  gitGetDiff: (workDir: string, path: string, source: GitDiffSource, targetId?: string): Promise<GitDiffResult> =>
+    ipcRenderer.invoke('gitGetDiff', workDir, path, source, targetId),
+  gitGetCommitDiff: (workDir: string, paths: string[], targetId?: string): Promise<GitDiffResult[]> =>
+    ipcRenderer.invoke('gitGetCommitDiff', workDir, paths, targetId),
+  gitGetBranches: (workDir: string, targetId?: string): Promise<GitBranchListResult> => ipcRenderer.invoke('gitGetBranches', workDir, targetId),
+  gitSwitchBranch: (workDir: string, branchName: string, targetId?: string): Promise<GitBranchMutationResult> =>
+    ipcRenderer.invoke('gitSwitchBranch', workDir, branchName, targetId),
+  gitCreateBranchAndSwitch: (workDir: string, branchName: string, targetId?: string): Promise<GitBranchMutationResult> =>
+    ipcRenderer.invoke('gitCreateBranchAndSwitch', workDir, branchName, targetId),
+  gitGetCommitGraph: (workDir: string, maxCount: number, skip: number, targetId?: string): Promise<GitCommitGraphResult> =>
+    ipcRenderer.invoke('gitGetCommitGraph', workDir, maxCount, skip, targetId),
+  gitStagePaths: (workDir: string, paths: string[], targetId?: string): Promise<void> =>
+    ipcRenderer.invoke('gitStagePaths', workDir, paths, targetId),
+  gitCommit: (workDir: string, message: string, paths: string[], targetId?: string): Promise<GitCommitResult> =>
+    ipcRenderer.invoke('gitCommit', workDir, message, paths, targetId),
+  gitPush: (workDir: string, targetId?: string): Promise<GitPushResult> => ipcRenderer.invoke('gitPush', workDir, targetId),
+  gitGetIdentity: (workDir: string, targetId?: string): Promise<GitIdentity> => ipcRenderer.invoke('gitGetIdentity', workDir, targetId),
+
+  // ── 每任务独立 Git worktree（创建/移除都在本机目录上跑 git，全部进远程黑名单）──
+  gitWorktreePreview: (request: GitWorktreePreviewRequest): Promise<GitWorktreePreviewResult> =>
+    ipcRenderer.invoke('gitWorktreePreview', request),
+  gitWorktreeCreate: (request: GitWorktreeCreateRequest): Promise<GitWorktreeCreateResult> =>
+    ipcRenderer.invoke('gitWorktreeCreate', request),
+  gitWorktreeGet: (sessionId: string): Promise<GitWorktreeRecordResult> =>
+    ipcRenderer.invoke('gitWorktreeGet', sessionId),
+  gitWorktreeCheckRemoval: (request: GitWorktreeRemovalCheckRequest): Promise<GitWorktreeRemovalCheckResult> =>
+    ipcRenderer.invoke('gitWorktreeCheckRemoval', request),
+  gitWorktreeRemove: (request: GitWorktreeRemoveRequest): Promise<GitWorktreeRemoveResult> =>
+    ipcRenderer.invoke('gitWorktreeRemove', request),
 
   // Skill operations
   initClerkbox: (projectDir: string): Promise<void> => ipcRenderer.invoke('initClerkbox', projectDir),
@@ -466,8 +547,22 @@ contextBridge.exposeInMainWorld('clerkbox', {
   agentMemorySave: (scope: 'user' | 'project', slug: string, content: string, workingDir?: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('agentMemorySave', scope, slug, content, workingDir),
 
+  // 工作区目标（任务在哪里运行；与设备配对无关，仅桌面主窗口可用）
+  workspaceListTargets: (): Promise<WorkspaceTargetInfo[]> =>
+    ipcRenderer.invoke('workspaceListTargets'),
+  workspaceListWslDistros: (): Promise<string[]> =>
+    ipcRenderer.invoke('workspaceListWslDistros'),
+  workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
+    ipcRenderer.invoke('workspaceProbeHostKey', target),
+  workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
+    ipcRenderer.invoke('workspaceAuthorizeTarget', target),
+  workspaceRevokeTarget: (targetId: string): Promise<void> =>
+    ipcRenderer.invoke('workspaceRevokeTarget', targetId),
+  workspaceSetSessionTarget: (sessionId: string, targetId: string | null): Promise<void> =>
+    ipcRenderer.invoke('workspaceSetSessionTarget', sessionId, targetId),
+
   // 工作台内置终端（node-pty 真 TTY）
-  ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number }): Promise<{ ok: boolean }> =>
+  ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number; targetId?: string }): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('ptyCreate', info),
   ptyInput: (id: string, data: string): void => {
     ipcRenderer.send('ptyInput', id, data)
@@ -493,4 +588,19 @@ contextBridge.exposeInMainWorld('clerkbox', {
   },
   diagExport: (): Promise<{ ok: true; path: string } | { canceled: true } | { error: string }> =>
     ipcRenderer.invoke('diagExport'),
+
+  // ── 文档工具（docx / xlsx / pdf 技能依赖的外部二进制；整组在 WebUI 黑名单里，仅桌面端）──
+  documentToolsList: (): Promise<DocumentToolInfo[]> => ipcRenderer.invoke('documentTools:list'),
+  documentToolsDownload: (toolId: string): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:download', toolId),
+  documentToolsActivate: (toolId: string, version: string): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:activate', toolId, version),
+  documentToolsRollback: (toolId: string): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:rollback', toolId),
+  documentToolsSetDisabled: (toolId: string, disabled: boolean): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:setDisabled', toolId, disabled),
+
+  // ── 会话分享：与私有远控配对完全分开；整组在 WebUI 的 /api/invoke 黑名单里，仅本机窗口可用 ──
+  shareCreate: (payload: ShareCreatePayload): Promise<ShareCreateResult> => ipcRenderer.invoke('shareCreate', payload),
+  shareList: (): Promise<ShareSummary[]> => ipcRenderer.invoke('shareList'),
+  shareRevoke: (shareId: string): Promise<void> => ipcRenderer.invoke('shareRevoke', shareId),
+  shareRead: (token: string): Promise<ShareSnapshot> => ipcRenderer.invoke('shareRead', token),
+  shareReadAttachment: (token: string, attachmentId: string): Promise<ShareAttachmentReadResult> => ipcRenderer.invoke('shareReadAttachment', token, attachmentId),
+  shareImport: (payload: ShareImportPayload): Promise<ShareImportResult> => ipcRenderer.invoke('shareImport', payload),
 })

@@ -32,6 +32,7 @@ import type {
   UserQuestion,
 } from '../types/agent'
 import type { AgentEvent } from './protocol'
+import type { WorkspaceCapability, WorkspaceLinkState, WorkspaceTarget } from '../types/workspace-target'
 
 /** loop 运行所需的设置快照（= useAgent 订阅的字段子集） */
 export type AgentSettings = Pick<
@@ -51,7 +52,7 @@ export interface AgentModelPort {
 
 /** 工具注册表（P1 桥接渲染层 tool-registry 单例；P3 评估整体迁入主进程）。 */
 export interface AgentToolPort {
-  definitions(harnessMode: HarnessMode): ToolDefinition[]
+  definitions(harnessMode: HarnessMode, allowBackgroundCommands?: boolean): ToolDefinition[]
   execute(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string>
   findAgent(agentType: string, workingDir: string): Promise<AgentDefinition | null>
 }
@@ -117,7 +118,7 @@ export interface PermissionApproval {
 
 /** 权限审批（P1 = Electron 原生确认框；P3 起宿主侧 fail-closed：超时/UI 离线默认拒绝）。 */
 export interface AgentPermissionPort {
-  confirm(request: AgentPermissionRequest): Promise<PermissionApproval>
+  confirm(request: AgentPermissionRequest, signal?: AbortSignal): Promise<PermissionApproval>
   /**
    * 对话内确认（权限三期起的**默认路径**）：把审批挂进渲染层的本地待批队列，
    * 由 PermissionApprovalCard 画同一张卡（富预览 / 写文件 diff / 流程图 / 键盘选项）。
@@ -126,7 +127,7 @@ export interface AgentPermissionPort {
    * 主进程宿主不装配此端口——它的 permission.requested 事件本来就是对话内卡片，
    * 两条路径最终都收敛到 UI 卡，不再出现系统弹窗造成的观感割裂。
    */
-  confirmInChat?(request: AgentPermissionRequest): Promise<PermissionApproval | null>
+  confirmInChat?(request: AgentPermissionRequest, signal?: AbortSignal): Promise<PermissionApproval | null>
 }
 
 /** UI 耦合回执：提问/待办/通知/用量统计/子 agent 运行态/记忆捕获。 */
@@ -207,6 +208,22 @@ export interface AgentEnvPort {
   buildMemoryPrompt(workingDir: string, homeDir: string): Promise<string>
 }
 
+/**
+ * 工作区目标端口：**任务在哪里运行**。
+ *
+ * 与「谁操控宿主」的设备配对（remote-access）是两条独立的轴，各自授权、各自校验；
+ * 一个工作区目标永远不授予任何远程操控权限。
+ *
+ * 未装配时 loop 视同本机目标（local 行为与改动前逐字一致）。
+ */
+export interface AgentWorkspacePort {
+  target: WorkspaceTarget
+  linkState: WorkspaceLinkState
+  capabilities(): Record<WorkspaceCapability, boolean>
+  /** 不支持的能力抛 workspace-target-capability-unsupported，由 UI/API 如实回报。 */
+  assertCapability(capability: WorkspaceCapability): void
+}
+
 /** agent-core 的完整依赖束。 */
 export interface AgentPorts {
   sessionId: string
@@ -224,6 +241,11 @@ export interface AgentPorts {
    * loop 会把该轮标成「无法回滚」，界面上的「回滚文件」档随之置灰而不是静默失效。
    */
   checkpoint?: AgentCheckpointPort
+  /**
+   * 工作区目标（文件 / shell / 终端 / Git 的归属地）。
+   * 可选：未装配 = 本机目标，行为与改动前一致。
+   */
+  workspace?: AgentWorkspacePort
   /** 事件出口：P1 渲染层宿主为 no-op；P3 起接 'agent:event' 通道（带 seq）。 */
   emit(event: AgentEvent): void
   /**

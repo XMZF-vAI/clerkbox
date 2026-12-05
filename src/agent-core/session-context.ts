@@ -30,6 +30,14 @@ export interface SubagentRunRecord {
   continuations: number
   /** 最近一次运行的用量统计（前台结果回传的 <usage> 块与后台通知共用） */
   usage?: SubAgentUsage
+  /** 仅直接派发且仍由当前父轮等待的子代理具备转后台入口。 */
+  foreground?: { parent: AbortController; promote: () => boolean }
+}
+
+export interface RewindTurn {
+  anchorMessageId: string | null
+  checkpoints: FileCheckpoint[]
+  gaps: FileMutationGap[]
 }
 
 export class SessionContext {
@@ -115,17 +123,18 @@ export class SessionContext {
    * 快照一律挂在它上面（含子 agent 的写操作），因为截断点永远是用户消息边界，
    * 「回滚这一轮的文件」与「撤回这一轮对话」才是同一个范围。
    */
-  rewindAnchorMessageId: string | null = null
-  /** 本次运行采集到的变更前快照，按发起顺序累积；每个工具批次结束后增量落到锚点消息上 */
-  turnCheckpoints: FileCheckpoint[] = []
-  /** 本次运行里无法回滚的改动（shell / 未跟踪工具 / 超限文件）；非空即禁止带文件的回滚 */
-  turnGaps: FileMutationGap[] = []
+  rewindTurn: RewindTurn = { anchorMessageId: null, checkpoints: [], gaps: [] }
 
   /** 开新一轮的采集账本：上一次运行的快照不能漏进这一轮的范围 */
   beginRewindTurn(anchorMessageId: string | null): void {
-    this.rewindAnchorMessageId = anchorMessageId
-    this.turnCheckpoints = []
-    this.turnGaps = []
+    this.rewindTurn = { anchorMessageId, checkpoints: [], gaps: [] }
+  }
+
+  promoteForegroundSubagents(parent: AbortController): void {
+    if (parent.signal.aborted) return
+    for (const record of this.subagentRuns.values()) {
+      if (record.running && record.foreground?.parent === parent) record.foreground.promote()
+    }
   }
 
   constructor(sessionId: string) {
@@ -198,6 +207,13 @@ export function abortSubagentLocal(sessionId: string, runId: string): boolean {
   if (!controller) return false
   controller.abort(new Error('stopped by user'))
   return true
+}
+
+export function abortSessionSubagents(sessionId: string): void {
+  const prefix = `${sessionId}\u0000`
+  for (const [key, controller] of subagentControllers) {
+    if (key.startsWith(prefix)) controller.abort()
+  }
 }
 
 /**

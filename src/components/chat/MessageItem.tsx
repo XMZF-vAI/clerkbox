@@ -10,6 +10,7 @@ import { CopyButton, MessageActions } from './MessageActions'
 import { isRenderedByUnifiedEntry } from './tool-renderers/resolveRenderer'
 import { ToolCallRow } from './ToolCallRow'
 import { SubAgentCard } from './SubAgentCard'
+import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
 import PathImageAttachment from './PathImageAttachment'
 
 interface MessageItemProps {
@@ -190,6 +191,7 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
   if (message.isSubAgentNotice) {
     const notifications = parseSubagentNotifications(message.content)
     const workflowNotices = parseWorkflowNotifications(message.content)
+    if (!notifications.length && !workflowNotices.length) return null
     return (
       <div className="flex justify-center animate-slide-up my-1">
         <div className={`max-w-[560px] w-full px-3 py-2 rounded-md3-md text-[11px] leading-relaxed ${
@@ -198,7 +200,7 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
             : 'bg-dark-surfaceContainer/40 border border-dark-onSurfaceVariant/[0.04] text-dark-onSurfaceVariant/65'
         }`}>
           <div className="mb-1 flex items-center gap-1 font-medium">
-            <BellRing className="h-3 w-3" />
+            {notifications.length > 0 ? <ClerkBoxIcon className="h-4 w-4" /> : <BellRing className="h-3 w-3" aria-hidden="true" />}
             {t('chat.subAgentNoticeTitle')}
           </div>
           {notifications.map((n, i) => (
@@ -407,7 +409,7 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
                 </span>
               ))}
               {message.content.trim() && (
-                <span className="min-w-0 whitespace-pre-wrap break-words">{message.content}</span>
+                <span data-message-id={message.id} data-message-role="user" className="min-w-0 whitespace-pre-wrap break-words">{message.content}</span>
               )}
             </div>
           </div>
@@ -444,9 +446,10 @@ function subagentNoticeExcerpt(body: string): string {
 /** 后台子代理通知消息的解析：<subagent-notification> XML → 摘要条目 */
 function parseSubagentNotifications(content: string): Array<{ agentId: string; agent: string; type: string; status: string; body: string; usage?: string }> {
   const out: Array<{ agentId: string; agent: string; type: string; status: string; body: string; usage?: string }> = []
-  const re = /<subagent-notification agentId="([^"]*)" agent="([^"]*)" type="([^"]*)" status="([^"]*)">([\s\S]*?)<\/subagent-notification>/g
+  const re = /<subagent-notification agentId="([^"]*)" agent="([^"]*)" type="([^"]*)" status="([^"]*)"( inline="true")?>([\s\S]*?)<\/subagent-notification>/g
   for (const m of content.matchAll(re)) {
-    let body = m[5] ?? ''
+    if (m[5]) continue
+    let body = m[6] ?? ''
     let usage: string | undefined
     const usageMatch = body.match(/<usage>([\s\S]*?)<\/usage>/)
     if (usageMatch) {

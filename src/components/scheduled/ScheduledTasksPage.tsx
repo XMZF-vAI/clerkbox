@@ -29,12 +29,24 @@ import { useSettingsStore } from '../../stores/settings-store'
 import { useUIStore } from '../../stores/ui-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import {
+  MAX_INTERVAL_MS,
+  MIN_INTERVAL_MS,
   WEEKDAY_KEYS,
   formatDuration,
+  formatInterval,
   formatMoment,
   nextTriggerAt,
   scheduleLabelText,
 } from '../../lib/scheduled-task'
+import {
+  INTERVAL_UNITS,
+  formFromIntervalMs,
+  intervalMsFromForm,
+  parseDateTimeLocalValue,
+  toDateTimeLocalValue,
+  type IntervalUnit,
+} from '../../lib/scheduled-task-form'
+import { SCHEDULED_TASK_TEMPLATES, findTaskTemplate, instantiateTemplate } from '../../lib/scheduled-task-templates'
 import HostFolderPicker from '../ui/HostFolderPicker'
 import ConfirmDialog from '../ui/ConfirmDialog'
 import Modal from '../ui/Modal'
@@ -45,6 +57,7 @@ import type {
   ScheduledTaskRun,
   TaskModelOverride,
   TaskProposalAction,
+  TaskSchedule,
   TaskScheduleKind,
 } from '../../types/scheduled-task'
 
@@ -52,8 +65,9 @@ import type {
  * 定时任务页：仿 QoderWork「定时任务」界面，整屏替换聊天区（与 SkillStore 同形态）。
  *
  * 结构：顶部标题 + 提示条（保持唤醒开关） + 「我的定时任务 / 执行记录」两个 Tab。
- * 创建/编辑弹窗：名称、计划时间（每天/工作日/每周/每月 + 时刻）、任务内容、
- * 工作目录、模型覆盖。执行由全局 TaskRunHost 接管（见 App.tsx）。
+ * 创建/编辑弹窗：模板选择、名称、计划时间（每天/工作日/每周/每月 + 时刻、
+ * 一次性绝对时刻、固定间隔）、任务内容、工作目录、模型覆盖。
+ * 执行由全局 TaskRunHost 接管（见 App.tsx）。
  */
 
 type TaskSortMode = 'createdDesc' | 'createdAsc' | 'name' | 'nextRun'
@@ -155,14 +169,30 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
   const addTask = useScheduledTasksStore((s) => s.addTask)
   const updateTask = useScheduledTasksStore((s) => s.updateTask)
 
+  const initialSchedule = task?.schedule
+  const initialCalendar = initialSchedule && initialSchedule.kind !== 'once' && initialSchedule.kind !== 'interval'
+    ? initialSchedule
+    : null
+  const initialInterval = initialSchedule && initialSchedule.kind === 'interval'
+    ? formFromIntervalMs(initialSchedule.everyMs)
+    : { amount: '2', unit: 'hours' as IntervalUnit }
+
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [kind, setKind] = useState<TaskScheduleKind>(task?.schedule.kind ?? 'daily')
+  const [kind, setKind] = useState<TaskScheduleKind>(initialSchedule?.kind ?? 'daily')
   const [timeValue, setTimeValue] = useState(
-    task ? `${String(task.schedule.hour).padStart(2, '0')}:${String(task.schedule.minute).padStart(2, '0')}` : '09:00',
+    initialCalendar ? `${String(initialCalendar.hour).padStart(2, '0')}:${String(initialCalendar.minute).padStart(2, '0')}` : '09:00',
   )
-  const [weekday, setWeekday] = useState(task?.schedule.weekday ?? 1)
-  const [monthDay, setMonthDay] = useState(task?.schedule.monthDay ?? 1)
+  const [weekday, setWeekday] = useState(initialCalendar?.weekday ?? 1)
+  const [monthDay, setMonthDay] = useState(initialCalendar?.monthDay ?? 1)
+  const [onceValue, setOnceValue] = useState(
+    initialSchedule?.kind === 'once'
+      ? toDateTimeLocalValue(initialSchedule.at)
+      : toDateTimeLocalValue(Date.now() + 60 * 60 * 1000),
+  )
+  const [intervalAmount, setIntervalAmount] = useState(initialInterval.amount)
+  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(initialInterval.unit)
+  const [templateId, setTemplateId] = useState('')
   const [workingDir, setWorkingDir] = useState<string | undefined>(task?.workingDir)
   const [modelKey, setModelKey] = useState(task?.model ? `${task.model.providerId}|${task.model.modelId}` : '')
   const [pickingFolder, setPickingFolder] = useState(false)
@@ -182,9 +212,35 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
     return opts
   }, [providers, t])
 
-  const [hour, minute] = timeValue.split(':').map(Number)
-  const validTime = /^\d{2}:\d{2}$/.test(timeValue) && hour >= 0 && hour < 24 && minute >= 0 && minute < 60
-  const canSave = name.trim().length > 0 && prompt.trim().length > 0 && validTime
+  const isCalendarKind = kind !== 'once' && kind !== 'interval'
+
+  /** 表单状态 → 计划；非法（时间不存在、间隔越界）返回 null，保存按钮据此禁用 */
+  const buildSchedule = (): TaskSchedule | null => {
+    if (kind === 'once') {
+      const at = parseDateTimeLocalValue(onceValue)
+      return at === null ? null : { kind: 'once', at }
+    }
+    if (kind === 'interval') {
+      const everyMs = intervalMsFromForm(intervalAmount, intervalUnit)
+      if (everyMs === null) return null
+      // 编辑既有间隔任务时保留原锚点：改间隔不该让已经对齐的序列整体平移
+      const anchorAt = initialSchedule?.kind === 'interval' ? initialSchedule.anchorAt : Date.now()
+      return { kind: 'interval', everyMs, anchorAt }
+    }
+    if (!/^\d{2}:\d{2}$/.test(timeValue)) return null
+    const [hour, minute] = timeValue.split(':').map((v) => Number.parseInt(v, 10))
+    if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null
+    return {
+      kind,
+      hour,
+      minute,
+      ...(kind === 'weekly' ? { weekday } : {}),
+      ...(kind === 'monthly' ? { monthDay } : {}),
+    }
+  }
+
+  const schedule = buildSchedule()
+  const canSave = name.trim().length > 0 && prompt.trim().length > 0 && schedule !== null
 
   // 原生目录选择：WebUI 无原生对话框（返回 null）→ 降级为宿主目录浏览器
   const handlePickFolder = async () => {
@@ -194,17 +250,39 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
   }
 
 
+  /** 模板只是把表单填满：时间、提示词、模型、目录都还能改 */
+  const applySchedule = (next: TaskSchedule) => {
+    setKind(next.kind)
+    if (next.kind === 'once') {
+      setOnceValue(toDateTimeLocalValue(next.at))
+      return
+    }
+    if (next.kind === 'interval') {
+      const form = formFromIntervalMs(next.everyMs)
+      setIntervalAmount(form.amount)
+      setIntervalUnit(form.unit)
+      return
+    }
+    setTimeValue(`${String(next.hour).padStart(2, '0')}:${String(next.minute).padStart(2, '0')}`)
+    setWeekday(next.weekday ?? 1)
+    setMonthDay(next.monthDay ?? 1)
+  }
+
+  const handlePickTemplate = (id: string) => {
+    setTemplateId(id)
+    const template = findTaskTemplate(id)
+    if (!template) return
+    const draft = instantiateTemplate(template, t)
+    setName(draft.name)
+    setPrompt(draft.prompt)
+    setWorkingDir(draft.workingDir)
+    setModelKey(draft.model ? `${draft.model.providerId}|${draft.model.modelId}` : '')
+    applySchedule(draft.schedule)
+  }
+
   const handleSave = () => {
     setSubmitted(true)
-    if (!canSave) return
-    const [h, m] = timeValue.split(':').map((v) => Number.parseInt(v, 10))
-    const schedule = {
-      kind,
-      hour: Number.isFinite(h) ? h : 9,
-      minute: Number.isFinite(m) ? m : 0,
-      ...(kind === 'weekly' ? { weekday } : {}),
-      ...(kind === 'monthly' ? { monthDay } : {}),
-    }
+    if (!canSave || !schedule) return
     let model: TaskModelOverride | null = null
     if (modelKey) {
       const [providerId, modelId] = modelKey.split('|')
@@ -241,6 +319,25 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
       >
         <div className="space-y-5">
           <div>
+            <span className="block text-ui-sm text-dark-onSurfaceVariant mb-1.5">
+              {t('scheduledTasks.editor.templateLabel')}
+            </span>
+            <Select
+              value={templateId}
+              onChange={handlePickTemplate}
+              ariaLabel={t('scheduledTasks.editor.templateLabel')}
+              options={[
+                { value: '', label: t('scheduledTasks.editor.templateNone') },
+                ...SCHEDULED_TASK_TEMPLATES.map((template) => ({ value: template.id, label: t(template.nameKey) })),
+              ]}
+              className="w-72 max-w-full"
+            />
+            <p className="mt-1.5 text-ui-xs text-dark-onSurfaceVariant/60">
+              {t('scheduledTasks.editor.templateHint')}
+            </p>
+          </div>
+
+          <div>
             <label className="block text-ui-sm text-dark-onSurfaceVariant mb-1.5" htmlFor="task-name">
               {t('scheduledTasks.editor.nameLabel')}
             </label>
@@ -269,6 +366,8 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
                   { value: 'weekdays', label: t('scheduledTasks.editor.kindWeekdays') },
                   { value: 'weekly', label: t('scheduledTasks.editor.kindWeekly') },
                   { value: 'monthly', label: t('scheduledTasks.editor.kindMonthly') },
+                  { value: 'once', label: t('scheduledTasks.editor.kindOnce') },
+                  { value: 'interval', label: t('scheduledTasks.editor.kindInterval') },
                 ]}
                 className="w-32 flex-shrink-0"
               />
@@ -296,14 +395,55 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
                   className="w-32 flex-shrink-0"
                 />
               )}
-              <input
-                type="time"
-                value={timeValue}
-                aria-invalid={submitted && !validTime}
-                onChange={(e) => setTimeValue(e.target.value)}
-                aria-label={t('scheduledTasks.editor.timeLabel')}
-                className={`${inputClass} w-32 flex-shrink-0`}
-              />
+              {isCalendarKind && (
+                <input
+                  type="time"
+                  value={timeValue}
+                  aria-invalid={submitted && schedule === null}
+                  onChange={(e) => setTimeValue(e.target.value)}
+                  aria-label={t('scheduledTasks.editor.timeLabel')}
+                  className={`${inputClass} w-32 flex-shrink-0`}
+                />
+              )}
+              {kind === 'once' && (
+                <input
+                  type="datetime-local"
+                  value={onceValue}
+                  aria-invalid={submitted && schedule === null}
+                  onChange={(e) => setOnceValue(e.target.value)}
+                  aria-label={t('scheduledTasks.editor.onceLabel')}
+                  className={`${inputClass} w-56 flex-shrink-0`}
+                />
+              )}
+              {kind === 'interval' && (
+                <>
+                  <input
+                    type="number"
+                    min={1}
+                    value={intervalAmount}
+                    aria-invalid={submitted && schedule === null}
+                    onChange={(e) => setIntervalAmount(e.target.value)}
+                    aria-label={t('scheduledTasks.editor.intervalAmountLabel')}
+                    className={`${inputClass} w-24 flex-shrink-0`}
+                  />
+                  <Select
+                    value={intervalUnit}
+                    onChange={(v) => setIntervalUnit(v as IntervalUnit)}
+                    ariaLabel={t('scheduledTasks.editor.intervalUnitLabel')}
+                    options={INTERVAL_UNITS.map((unit) => ({
+                      value: unit,
+                      label: t(
+                        unit === 'minutes'
+                          ? 'scheduledTasks.editor.intervalUnitMinutes'
+                          : unit === 'hours'
+                            ? 'scheduledTasks.editor.intervalUnitHours'
+                            : 'scheduledTasks.editor.intervalUnitDays',
+                      ),
+                    }))}
+                    className="w-28 flex-shrink-0"
+                  />
+                </>
+              )}
             </div>
           </div>
 
@@ -373,7 +513,16 @@ function TaskEditorModal({ target, onClose }: { target: EditorTarget; onClose: (
 
         {submitted && !canSave && (
           <p role="alert" className="mt-3 rounded-md3-sm border border-md-error/20 bg-md-error/10 px-3 py-2 text-ui-xs text-md-error">
-            {t(!validTime ? 'scheduledTasks.editor.timeValidation' : 'scheduledTasks.editor.validation')}
+            {t(
+              schedule !== null
+                ? 'scheduledTasks.editor.validation'
+                : kind === 'once'
+                  ? 'scheduledTasks.editor.onceValidation'
+                  : kind === 'interval'
+                    ? 'scheduledTasks.editor.intervalValidation'
+                    : 'scheduledTasks.editor.timeValidation',
+              { min: formatInterval(MIN_INTERVAL_MS), max: formatInterval(MAX_INTERVAL_MS) },
+            )}
           </p>
         )}
 

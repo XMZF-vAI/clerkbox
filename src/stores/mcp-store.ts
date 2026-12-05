@@ -3,6 +3,7 @@ import { ipc } from '../lib/ipc-client'
 import { isCloudRemoteMode } from '../remote/browser'
 import { toolRegistry } from '../lib/tool-registry'
 import { useSettingsStore } from './settings-store'
+import { usePluginStore } from './plugin-store'
 import type { McpServerConfig, McpServerStatus, McpToolInfo } from '../types/ipc'
 
 /**
@@ -35,6 +36,19 @@ function applyStatuses(statuses: McpServerStatus[]): void {
   toolRegistry.setMcpTools(tools)
 }
 
+/** 用户自配 + 已注册插件的 MCP 服务器（插件 ID 带包命名空间，同 ID 时用户配置优先） */
+export function pluginAwareMcpServers(base: McpServerConfig[]): McpServerConfig[] {
+  const taken = new Set(base.map((server) => server.id))
+  const fromPlugins = usePluginStore.getState().mcpServers.filter((server) => !taken.has(server.id))
+  return [...base, ...fromPlugins]
+}
+
+/** 配置变化后重新同步（含插件服务器）；云端远控模式不重启宿主服务器 */
+export async function syncMcpServersWithPlugins(): Promise<void> {
+  if (isCloudRemoteMode()) return
+  await syncMcpServers(pluginAwareMcpServers(useSettingsStore.getState().mcpServers ?? []))
+}
+
 /** 全量同步：settings.mcpServers → 主进程建立/断开连接 */
 export async function syncMcpServers(servers: McpServerConfig[]): Promise<void> {
   useMcpStore.setState({ syncing: true })
@@ -56,16 +70,26 @@ export async function syncMcpServers(servers: McpServerConfig[]): Promise<void> 
  * 返回清理函数。
  */
 export function initMcp(): () => void {
+  // 启动时恢复已安装插件包与钩子定义（动态 import，避免与 plugin-host 形成循环依赖）
+  void import('../lib/plugin-bootstrap')
+    .then((module) => module.bootstrapPluginsAndHooks())
+    .catch((error) => console.error('[mcp-store] plugin bootstrap failed:', error))
   if (isCloudRemoteMode()) {
     // Pairing projects redacted configs. Never restart host servers using that projection.
     void ipc.mcpStatus().then(applyStatuses).catch((error) => console.error('[mcp-store] status failed:', error))
     return ipc.onMcpStatus(applyStatuses)
   }
-  void syncMcpServers(useSettingsStore.getState().mcpServers ?? [])
+  void syncMcpServersWithPlugins()
 
   const unsubSettings = useSettingsStore.subscribe((state, prev) => {
     if (state.mcpServers !== prev.mcpServers) {
-      void syncMcpServers(state.mcpServers)
+      void syncMcpServersWithPlugins()
+    }
+  })
+
+  const unsubPlugins = usePluginStore.subscribe((state, prev) => {
+    if (state.mcpServers !== prev.mcpServers) {
+      void syncMcpServersWithPlugins()
     }
   })
 
@@ -73,6 +97,7 @@ export function initMcp(): () => void {
 
   return () => {
     unsubSettings()
+    unsubPlugins()
     unsubStatus()
   }
 }

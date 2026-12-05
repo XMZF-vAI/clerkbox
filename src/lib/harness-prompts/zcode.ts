@@ -70,13 +70,13 @@ trained on are rewritten by this harness to match what is actually callable here
 
 This harness does NOT expose ZCode's \`Skill\`, \`TodoRead\`, \`js\` (Node REPL), \`Cron*\`,
 \`OffPeak*\`, \`EnterPlanMode\` / \`ExitPlanMode\`, or the workflow tools (\`CreateWorkflow\` /
-\`SaveWorkflow\` / \`GetWorkflowRun\` / …), and \`execute_command\` has no \`run_in_background\`.
+\`SaveWorkflow\` / \`GetWorkflowRun\` / …), then follow the \`execute_command\` schema for shell options.
 Do not invent calls to them:
 - Skills are injected into the system prompt when relevant — read the skill body with
   \`read_file\` instead of calling a Skill tool.
 - Task state is write-only through \`todowrite\` (send the full list each call; it replaces the
   previous one and is also what the user sees).
-- Long-running commands block until exit or timeout; to continue a session after an
+- To continue a session after an
   interruption, treat the bare failure as an interruption rather than a command error.
 - Extra capabilities unique to ClerkBox: \`read_image\` returns an image's technical metadata
   only (no visual content), \`list_dir\` lists one directory's entries, \`save_memory\` /
@@ -94,7 +94,7 @@ Do not invent calls to them:
  *   （path/old_str/command/items/...），不承诺 ClerkBox 没有的入参；
  * - ZCode 的 Read 直接返回图片/视频/PDF 视觉内容，ClerkBox 的 read_file 只读文本、
  *   read_image 只给元数据——这一点在描述里说死，避免模型以为 read_file 能看图；
- * - ZCode 的 Bash 支持 run_in_background，ClerkBox 不支持，去掉该条并写明同步阻塞；
+ * - 工具注册表按宿主能力补齐后台参数；
  * - 本模式**不做任何工具裁剪**：ZCode 侧确有跨会话读取能力
  *   （contracts/tools/read-session-context.ts 的 ReadSessionContext），所以 app_* 只读
  *   工具照常暴露；tests/harness-modes.test.ts 钉住「zcode 与 default 工具集严格同名」，
@@ -112,8 +112,8 @@ export function zcodeTransformTools<T extends { name: string; description: strin
             '\n' +
             '- Working directory persists between calls, but prefer absolute paths. Shell state (env vars, functions) does not persist.\n' +
             '- IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user.\n' +
-            '- `timeout` is in milliseconds: default 120000, max 600000. On timeout the process tree is killed and captured output is returned.\n' +
-            '- Output is synchronous — there is no background execution. Long-running commands block until they exit or time out.\n' +
+            '- `timeout` is the foreground wait budget in milliseconds: default 120000, max 600000.\n' +
+            '- Check the tool schema for background execution support.\n' +
             '- Windows runs cmd.exe by default; pass shell="powershell" for PowerShell cmdlets and object pipelines.\n' +
             '\n' +
             '# Git\n' +

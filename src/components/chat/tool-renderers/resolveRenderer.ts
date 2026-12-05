@@ -1,5 +1,7 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react'
 import type { ToolCall, ToolResult } from '../../../types/agent'
+import type { CommandTaskSnapshot } from '../../../types/command-task'
+import type { CommandTaskNotice } from '../../../lib/command-task-notices'
 
 /** 渲染器入参：call=工具调用；result=结果（未返回时 undefined）；args=已解析入参 */
 export interface ToolRendererProps {
@@ -10,6 +12,8 @@ export interface ToolRendererProps {
   vibe?: boolean
   /** 所属会话：个别渲染器（工作流停止按钮）要向宿主发停止命令 */
   sessionId?: string
+  commandTask?: CommandTaskSnapshot
+  commandNotice?: CommandTaskNotice
 }
 
 export type ToolRenderer = LazyExoticComponent<ComponentType<ToolRendererProps>>

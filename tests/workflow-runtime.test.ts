@@ -21,6 +21,10 @@ import {
   listWorkflowRuns,
   listRunningWorkflowRuns,
   launchWorkflowRun,
+  amendWorkflowRun,
+  fillWorkflowInput,
+  setWorkflowNextStepInstruction,
+  setWorkflowConcurrency,
   stopWorkflowRun,
   abortWorkflowRunsForSession,
   resetWorkflowRunsForTests,
@@ -441,6 +445,130 @@ describe('launchWorkflowRun 后台语义', () => {
 
   it('stopWorkflowRun 对未知运行返回 false', () => {
     expect(stopWorkflowRun('wf-nope')).toBe(false)
+  })
+
+  it('启动参数保留 falsy 值，待补参数只接受同会话补值并就地接续', async () => {
+    const host = makeHost(['ok'])
+    const checkpoints: WorkflowRun[] = []
+    const run = launchWorkflowRun({
+      sessionId: 's1',
+      name: '等待参数',
+      args: { count: 0, details: 'use the explicit fill' },
+      script: `
+        const count = await input('count')
+        const details = await hole('details', 'Details', 'Supply the remaining details')
+        return await agent('验证', count + ': ' + details.value)
+      `,
+      host: { ...host, onCheckpoint: (snapshot) => checkpoints.push(snapshot) },
+    })
+    await vi.waitFor(() => expect(run.pendingInputs).toEqual([
+      { id: 'details', label: 'Details', description: 'Supply the remaining details' },
+    ]))
+    expect(fillWorkflowInput('other', run.id, 'details', { value: 'incorrect' })).toBe(false)
+    expect(fillWorkflowInput('s1', run.id, 'details', undefined)).toBe(false)
+    expect(fillWorkflowInput('s1', run.id, 'details', { value: 'correct' })).toBe(true)
+    expect(fillWorkflowInput('s1', run.id, 'details', { value: 'repeated' })).toBe(false)
+    await vi.waitFor(() => expect(run.status).toBe('completed'))
+    expect(host.prompts).toEqual(['0: correct'])
+    expect(run.inputValues).toEqual({ details: { value: 'correct' } })
+    expect(checkpoints.some((snapshot) => snapshot.pendingInputs?.[0]?.id === 'details')).toBe(true)
+    expect(checkpoints.at(-1)?.status).toBe('completed')
+  })
+
+  it('失败或停止会解除其他分支的参数等待', async () => {
+    const host = makeHost([new Error('branch failure')])
+    const run = await executeWorkflowScript({
+      sessionId: 's1', name: '并行等待', host,
+      script: "await parallel([() => hole('choice'), () => agent('failing', 'prompt')])",
+    })
+    expect(run.status).toBe('failed')
+    expect(run.pendingInputs).toBeUndefined()
+    const waiting = launchWorkflowRun({
+      sessionId: 's1', name: '等待中停止', host,
+      script: "await hole('choice'); await agent('unreachable', 'prompt')",
+    })
+    expect(waiting.pendingInputs?.[0].id).toBe('choice')
+    expect(stopWorkflowRun(waiting.id)).toBe(true)
+    await vi.waitFor(() => expect(waiting.status).toBe('aborted'))
+    expect(waiting.pendingInputs).toBeUndefined()
+  })
+
+  it('在原运行上调并发，下一步指令只加到下一个实际派发的步骤', async () => {
+    const g = gatedHost()
+    const run = launchWorkflowRun({
+      sessionId: 's1', name: '并发', host: g.host, maxConcurrency: 1,
+      script: "await parallel([() => agent('a', 'A'), () => agent('b', 'B'), () => agent('c', 'C')])",
+    })
+    expect(g.prompts).toEqual(['A'])
+    expect(setWorkflowNextStepInstruction('other', run.id, '无效')).toBe(false)
+    expect(setWorkflowNextStepInstruction('s1', run.id, '检查交付范围')).toBe(true)
+    expect(setWorkflowConcurrency('s1', run.id, 0)).toBe(false)
+    expect(setWorkflowConcurrency('s1', run.id, 2)).toBe(true)
+    await vi.waitFor(() => expect(g.prompts).toEqual(['A', 'B\n\n[工作流用户补充指令]\n检查交付范围']))
+    expect(g.signals[0]?.aborted).toBe(false)
+    expect(setWorkflowConcurrency('s1', run.id, 1)).toBe(true)
+    g.release(0, 'A finished')
+    await vi.waitFor(() => expect(run.steps[0]?.status).toBe('completed'))
+    expect(g.prompts).toHaveLength(2)
+    g.release(1, 'B finished')
+    await vi.waitFor(() => expect(g.prompts.at(-1)).toBe('C'))
+    g.release(2, 'C finished')
+    await vi.waitFor(() => expect(run.status).toBe('completed'))
+    expect(run.nextStepInstruction).toBeUndefined()
+  })
+
+  it('修订校验通过才停止前序，在飞步骤释放后保留每个已完成的同名步骤', async () => {
+    const g = gatedHost()
+    const run = launchWorkflowRun({
+      sessionId: 's1', name: '修订前', host: g.host, workingDir: '/workspace',
+      script: "await agent('same', 'same'); await agent('same', 'same'); await agent('old', 'old')",
+    })
+    g.release(0, 'first')
+    await vi.waitFor(() => expect(g.prompts).toHaveLength(2))
+    g.release(1, '')
+    await vi.waitFor(() => expect(g.prompts).toHaveLength(3))
+    const revisedHost = makeHost(['new result'])
+    expect(() => amendWorkflowRun('s1', run.id, { host: revisedHost, script: 'invalid(' })).toThrow()
+    expect(g.signals[2]?.aborted).toBe(false)
+    const revised = amendWorkflowRun('s1', run.id, {
+      name: '修订后',
+      host: revisedHost,
+      script: "const a = await agent('same', 'same'); const b = await agent('same', 'same'); return [a, b, await agent('new', 'new')]",
+    })
+    expect(revised.id).not.toBe(run.id)
+    expect(revised.amendedFrom).toBe(run.id)
+    expect(revised.workingDir).toBe('/workspace')
+    expect(run.supersededBy).toBe(revised.id)
+    expect(g.signals[2]?.aborted).toBe(true)
+    expect(revisedHost.prompts).toEqual([])
+    g.release(2, '[aborted]')
+    await vi.waitFor(() => expect(revised.status).toBe('completed'))
+    expect(revised.steps.map((step) => [step.name, step.cached, step.result])).toEqual([
+      ['same', true, 'first'], ['same', true, ''], ['new', undefined, 'new result'],
+    ])
+    expect(revisedHost.prompts).toEqual(['new'])
+    expect(run.status).toBe('aborted')
+  })
+
+  it('连续修订仍等待原始运行释放在飞步骤', async () => {
+    const g = gatedHost()
+    const original = launchWorkflowRun({
+      sessionId: 's1', name: '原始', host: g.host,
+      script: "await agent('completed', 'completed'); await agent('old', 'old')",
+    })
+    g.release(0, 'keep this')
+    await vi.waitFor(() => expect(g.prompts).toEqual(['completed', 'old']))
+    const middleHost = makeHost([])
+    const middle = amendWorkflowRun('s1', original.id, { host: middleHost })
+    const lastHost = makeHost(['latest'])
+    const last = amendWorkflowRun('s1', middle.id, { host: lastHost })
+    await vi.waitFor(() => expect(middle.status).toBe('aborted'))
+    expect(lastHost.prompts).toEqual([])
+    g.release(1, '[aborted]')
+    await vi.waitFor(() => expect(last.status).toBe('completed'))
+    expect(middleHost.prompts).toEqual([])
+    expect(lastHost.prompts).toEqual(['old'])
+    expect(last.steps[0]).toMatchObject({ cached: true, result: 'keep this' })
   })
 })
 

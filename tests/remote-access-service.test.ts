@@ -484,6 +484,19 @@ describe('real-crypto paired remote connector', () => {
     expect(JSON.parse(saved!).receipts).toHaveLength(1)
   })
 
+  it('sends command task status responses without persisting a read receipt', async () => {
+    const { socket, credential, challenge } = await pairedDevice()
+    const id = randomHex(16)
+    const previous = saved
+    await send(socket, 'device-peer', credential.key, { kind: 'request', challenge, id, issuedAt: Date.now(), method: 'listCommandTasks', args: ['s1'] })
+    await vi.waitFor(async () => {
+      const messages = await decrypted(socket, 'device-peer', credential.key)
+      expect(messages).toContainEqual(expect.objectContaining({ kind: 'response', id, result: { ok: true } }))
+    })
+    expect(h.invoke).toHaveBeenCalledWith(expect.objectContaining({ deviceId: credential.deviceId }), 'listCommandTasks', ['s1'])
+    expect(saved).toBe(previous)
+  })
+
   it('rejects a stale request or a validly encrypted request for the wrong connection challenge', async () => {
     const { socket, credential, challenge } = await pairedDevice()
     await send(socket, 'device-peer', credential.key, { kind: 'request', challenge: 'wrong', id: randomHex(16), issuedAt: Date.now(), method: 'dbGetMessages', args: ['s1'] })

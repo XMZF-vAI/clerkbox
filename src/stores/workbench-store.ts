@@ -6,17 +6,19 @@ import { useAgentRunsStore } from './agent-runs-store'
 import { useChatStore } from './chat-store'
 import { ipc } from '../lib/ipc-client'
 
-/** 右侧工作台面板种类。subagent 无用户入口，仅随聊天中的卡片点击打开；git 仅编程模式提供入口 */
-export type WorkbenchTabKind = 'files' | 'terminal' | 'browser' | 'agent-browser' | 'subagent' | 'git'
+/** 右侧工作台面板种类。git 仅编程模式提供入口 */
+export type WorkbenchTabKind = 'files' | 'terminal' | 'browser' | 'agent-browser' | 'subagent' | 'subagent-directory' | 'git' | 'workflow' | 'outline' | 'side-chat'
 
 /** 一个已打开的工作台标签页 */
 export interface WorkbenchTab {
   /** 分片内唯一 id；files 单例，其余面板可各自打开多个 */
   id: string
   kind: WorkbenchTabKind
-  /** 仅 subagent 使用：所属会话与对应 run */
+  /** 所属会话和一条可选的运行记录，供子 Agent 与工作流使用 */
   sessionId?: string
   runId?: string
+  /** 工作流入口被再次打开时，重新定位面板。 */
+  workflowOpenCount?: number
   /** 仅 subagent 使用：标签展示名（agentName），打开时快照 */
   title?: string
   /** 仅 browser 使用：新标签页首次打开的 URL */
@@ -24,8 +26,20 @@ export interface WorkbenchTab {
 }
 
 const FILES_TAB_ID = 'files'
+const OUTLINE_TAB_ID = 'outline'
 const AGENT_BROWSER_TAB_ID = 'agent-browser'
 const GIT_TAB_ID = 'git'
+const WORKFLOW_TAB_ID = 'workflow'
+export const SUBAGENT_DIRECTORY_TAB_ID = 'subagent-directory'
+
+export function subAgentTabId(sessionId: string, runId: string): string {
+  return `subagent:${sessionId}:${runId}`
+}
+
+/** 划词侧聊标签 id：一条侧聊一个标签，重复打开只会聚焦它 */
+export function sideChatTabId(sideSessionId: string): string {
+  return `side-chat:${sideSessionId}`
+}
 
 const MIN_WIDTH = 300
 const MAX_WIDTH = 760
@@ -88,8 +102,16 @@ interface WorkbenchState extends WorkbenchSlice {
   setWidth: (w: number) => void
   /** 打开（或聚焦）文件面板；WebUI 模式下是否可用由调用方菜单过滤 */
   openFiles: () => void
+  /** 打开（或聚焦）会话目录面板（单例，按用户提问列骨架） */
+  openOutline: () => void
   /** 打开（或聚焦）Git 审查面板（单例，随会话的工作目录） */
   openGit: () => void
+  openWorkflow: (sessionId: string, runId?: string) => void
+  /**
+   * 在主会话的分片里打开（或聚焦）一条划词侧聊。
+   * 不改绑当前视图：标签挂在主会话名下，用户仍看着原文，侧聊只在右侧展开。
+   */
+  openSideChat: (sessionId: string, sideSessionId: string) => void
   /** 每次新建一个独立终端标签页 */
   openTerminal: () => void
   /** 新建浏览器面板，可选定向到指定 URL */
@@ -109,10 +131,9 @@ interface WorkbenchState extends WorkbenchSlice {
   openAgentBrowserFor: (sessionId: string) => void
   /** 主进程报告「Agent 刚操作了一次浏览器」，把呼吸图标的截止时间推后 5s */
   markAgentBrowserOperation: () => void
-  /**
-   * 子 Agent 详情的唯一打开入口（聊天中的卡片点击）。
-   * 已存在该 run 的标签 → 聚焦它；若其本就是当前激活标签则视为「再点一次关闭」。
-   */
+  openSubAgentDirectory: (sessionId: string) => void
+  openSubAgent: (sessionId: string, runId: string, agentName: string) => void
+  /** 聊天中的卡片再次点击当前详情标签时关闭它。 */
   toggleSubAgent: (sessionId: string, runId: string, agentName: string) => void
   /** 聚焦某个标签（点击标签栏）。不存在则忽略 */
   activateTab: (id: string) => void
@@ -178,6 +199,14 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             activeTabId: FILES_TAB_ID,
           })),
 
+        openOutline: () =>
+          patch((s) => ({
+            ...s,
+            visible: true,
+            tabs: s.tabs.some((t) => t.kind === 'outline') ? s.tabs : [...s.tabs, { id: OUTLINE_TAB_ID, kind: 'outline' }],
+            activeTabId: OUTLINE_TAB_ID,
+          })),
+
         openGit: () =>
           patch((s) => ({
             ...s,
@@ -186,12 +215,41 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             activeTabId: GIT_TAB_ID,
           })),
 
+        openWorkflow: (sessionId, runId) => {
+          if (get().boundSessionId !== sessionId) get().bindSession(sessionId)
+          patch((s) => {
+            const previous = s.tabs.find((tab) => tab.id === WORKFLOW_TAB_ID)
+            const tab: WorkbenchTab = {
+              id: WORKFLOW_TAB_ID,
+              kind: 'workflow',
+              sessionId,
+              runId,
+              workflowOpenCount: (previous?.workflowOpenCount ?? 0) + 1,
+            }
+            const tabs = previous ? s.tabs.map((item) => item === previous ? tab : item) : [...s.tabs, tab]
+            return { ...s, visible: true, tabs, activeTabId: tab.id }
+          })
+        },
+
         openTerminal: () =>
           patch((s) => {
             const seq = s.terminalSeq + 1
             const id = `terminal-${seq}`
             return { ...s, visible: true, terminalSeq: seq, tabs: [...s.tabs, { id, kind: 'terminal' }], activeTabId: id }
           }),
+
+        openSideChat: (sessionId, sideSessionId) => {
+          const id = sideChatTabId(sideSessionId)
+          patch(
+            (s) => ({
+              ...s,
+              visible: true,
+              tabs: s.tabs.some((t) => t.id === id) ? s.tabs : [...s.tabs, { id, kind: 'side-chat', sessionId: sideSessionId }],
+              activeTabId: id,
+            }),
+            sessionId,
+          )
+        },
 
         openBrowser: (url) =>
           patch((s) => {
@@ -237,31 +295,40 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         markAgentBrowserOperation: () =>
           patch((s) => ({ ...s, agentBrowserOperationUntil: Date.now() + AGENT_BROWSER_OPERATION_WINDOW_MS })),
 
-        toggleSubAgent: (sessionId, runId, agentName) => {
-          const id = `subagent:${sessionId}:${runId}`
-          // 卡片所在的会话就是它自己的归属（卡片只出现在活跃会话里），
-          // 所以这里显式切到那个分片，不依赖当前绑定 —— 事件回调里没有 React 上下文可依赖
+        openSubAgentDirectory: (sessionId) => {
           if (get().boundSessionId !== sessionId) get().bindSession(sessionId)
-          const existing = current().tabs.find((t) => t.id === id)
-          if (!existing) {
-            // 新开：建标签、激活、显示面板，并同步卡片选中态
-            useAgentRunsStore.getState().selectRun(runId)
-            patch((s) => ({
-              ...s,
-              visible: true,
-              tabs: [...s.tabs, { id, kind: 'subagent', sessionId, runId, title: agentName }],
-              activeTabId: id,
-            }))
-            return
-          }
-          // 已是该激活标签 → 再点一次=关闭
+          patch((s) => ({
+            ...s,
+            visible: true,
+            tabs: s.tabs.some((t) => t.id === SUBAGENT_DIRECTORY_TAB_ID)
+              ? s.tabs
+              : [...s.tabs, { id: SUBAGENT_DIRECTORY_TAB_ID, kind: 'subagent-directory', sessionId }],
+            activeTabId: SUBAGENT_DIRECTORY_TAB_ID,
+          }))
+        },
+
+        openSubAgent: (sessionId, runId, agentName) => {
+          const id = subAgentTabId(sessionId, runId)
+          if (get().boundSessionId !== sessionId) get().bindSession(sessionId)
+          useAgentRunsStore.getState().selectRun(runId)
+          patch((s) => ({
+            ...s,
+            visible: true,
+            tabs: s.tabs.some((t) => t.id === id)
+              ? s.tabs
+              : [...s.tabs, { id, kind: 'subagent', sessionId, runId, title: agentName }],
+            activeTabId: id,
+          }))
+        },
+
+        toggleSubAgent: (sessionId, runId, agentName) => {
+          const id = subAgentTabId(sessionId, runId)
+          if (get().boundSessionId !== sessionId) get().bindSession(sessionId)
           if (current().activeTabId === id && current().visible) {
             get().closeTab(id)
             return
           }
-          // 存在但未激活 → 仅聚焦，不改变关闭语义
-          useAgentRunsStore.getState().selectRun(runId)
-          patch((s) => ({ ...s, visible: true, activeTabId: id }))
+          get().openSubAgent(sessionId, runId, agentName)
         },
 
         activateTab: (id) =>
@@ -313,7 +380,7 @@ function useBindSession(sessionId: string | null, bind: (id: string) => void): v
  *
  * 切会话时自动换成新会话的那一份，组件不需要知道会话这个概念。
  */
-export function useWorkbench(): WorkbenchSlice & Pick<WorkbenchState, 'width' | 'setVisible' | 'toggleVisible' | 'setWidth' | 'openFiles' | 'openGit' | 'openTerminal' | 'openBrowser' | 'openAgentBrowser' | 'openAgentBrowserFor' | 'markAgentBrowserOperation' | 'toggleSubAgent' | 'activateTab' | 'closeTab'> {
+export function useWorkbench(): WorkbenchSlice & Pick<WorkbenchState, 'width' | 'setVisible' | 'toggleVisible' | 'setWidth' | 'openFiles' | 'openOutline' | 'openGit' | 'openWorkflow' | 'openSideChat' | 'openTerminal' | 'openBrowser' | 'openAgentBrowser' | 'openAgentBrowserFor' | 'markAgentBrowserOperation' | 'toggleSubAgent' | 'activateTab' | 'closeTab'> {
   const activeSessionId = useChatStore((s) => s.activeSessionId)
   const bind = useWorkbenchStore((s) => s.bindSession)
   const slice = useWorkbenchStore((s) => (s.boundSessionId ? s.slices[s.boundSessionId] : undefined))
@@ -324,7 +391,10 @@ export function useWorkbench(): WorkbenchSlice & Pick<WorkbenchState, 'width' | 
       toggleVisible: s.toggleVisible,
       setWidth: s.setWidth,
       openFiles: s.openFiles,
+      openOutline: s.openOutline,
       openGit: s.openGit,
+      openWorkflow: s.openWorkflow,
+      openSideChat: s.openSideChat,
       openTerminal: s.openTerminal,
       openBrowser: s.openBrowser,
       openAgentBrowser: s.openAgentBrowser,

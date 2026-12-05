@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { useWorkbenchStore } from '../src/stores/workbench-store'
+import { SUBAGENT_DIRECTORY_TAB_ID, subAgentTabId, useWorkbenchStore } from '../src/stores/workbench-store'
 
 /**
  * 工作台按会话隔离的回归守卫。
@@ -24,6 +24,39 @@ const reset = (): void => {
 beforeEach(reset)
 
 describe('per-session workbench slices', () => {
+  it('reuses the workflow tab and opens the requested run in its owning conversation', () => {
+    const store = useWorkbenchStore.getState()
+    store.openWorkflow('s1')
+    store.openWorkflow('s1', 'workflow-1')
+    expect(useWorkbenchStore.getState().tabs).toEqual([
+      { id: 'workflow', kind: 'workflow', sessionId: 's1', runId: 'workflow-1', workflowOpenCount: 2 },
+    ])
+    expect(useWorkbenchStore.getState().activeTabId).toBe('workflow')
+
+    store.openWorkflow('s2', 'workflow-2')
+    expect(useWorkbenchStore.getState().tabs[0]?.runId).toBe('workflow-2')
+    store.bindSession('s1')
+    expect(useWorkbenchStore.getState().tabs[0]?.runId).toBe('workflow-1')
+  })
+
+  it('restores the sub-agent directory per session and reuses its detail tab', () => {
+    const store = useWorkbenchStore.getState()
+    store.openSubAgentDirectory('s1')
+    store.openSubAgent('s1', 'run-1', 'Review')
+    store.openSubAgent('s1', 'run-1', 'Review')
+
+    const detail = subAgentTabId('s1', 'run-1')
+    expect(useWorkbenchStore.getState().tabs.map((tab) => tab.id)).toEqual([SUBAGENT_DIRECTORY_TAB_ID, detail])
+    expect(useWorkbenchStore.getState().activeTabId).toBe(detail)
+    store.bindSession('s2')
+    expect(useWorkbenchStore.getState().tabs).toEqual([])
+    store.bindSession('s1')
+    expect(useWorkbenchStore.getState().activeTabId).toBe(detail)
+    store.toggleSubAgent('s1', 'run-1', 'Review')
+    expect(useWorkbenchStore.getState().activeTabId).toBe(SUBAGENT_DIRECTORY_TAB_ID)
+    expect(useWorkbenchStore.getState().tabs.map((tab) => tab.id)).toEqual([SUBAGENT_DIRECTORY_TAB_ID])
+  })
+
   it('两个会话各有一份分片，互不污染', () => {
     const store = useWorkbenchStore.getState()
     store.bindSession('s1')

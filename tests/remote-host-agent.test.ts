@@ -9,7 +9,14 @@ import type { SessionContext } from '../src/agent-core/session-context'
 import type { Message } from '../src/types/agent'
 
 const h = vi.hoisted(() => ({
-  runs: [] as Array<{ ports: AgentPorts; ctx: SessionContext; messages: Message[]; finish: () => void }>,
+  runs: [] as Array<{
+    ports: AgentPorts
+    ctx: SessionContext
+    controller: AbortController
+    messages: Message[]
+    notifications: string[]
+    finish: () => void
+  }>,
   nextId: 0,
   buildMemoryPrompt: vi.fn(async () => 'private-global-memory'),
   findAgent: vi.fn(async () => null),
@@ -20,7 +27,7 @@ vi.mock('../src/agent-core/loop', () => ({
   runReactLoop: (ports: AgentPorts, ctx: SessionContext, messages: Message[], controller: AbortController) => new Promise<void>((resolve) => {
     const finish = () => { controller.signal.removeEventListener('abort', finish); resolve() }
     controller.signal.addEventListener('abort', finish, { once: true })
-    h.runs.push({ ports, ctx, messages, finish })
+    h.runs.push({ ports, ctx, controller, messages, notifications: ctx.pendingSubagentNotifications.splice(0), finish })
   }),
 }))
 vi.mock('../src/lib/tool-registry', () => ({
@@ -147,6 +154,60 @@ describe('desktop and paired device concurrency', () => {
     expect(h.runs).toHaveLength(2)
     expect(manager.snapshot('s1').queue.s1).toEqual([])
     expect(lastUserText(h.runs[1])).toBe('send-once')
+  })
+
+  it('wakes the original session for child results arriving after the next turn starts', async () => {
+    await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'initial' }, paired())
+    await vi.waitFor(() => expect(h.runs).toHaveLength(1))
+    const { ctx, controller } = h.runs[0]
+    const promote = vi.spyOn(ctx, 'promoteForegroundSubagents').mockImplementation((parent) => {
+      expect(parent).toBe(controller)
+      expect(parent.signal.aborted).toBe(false)
+    })
+    await manager.handleCommand({ type: 'queue.enqueue', sessionId: 's1', item: { id: 'send-now', content: 'next', queuedAt: 1 } }, paired())
+    expect(await manager.handleCommand({ type: 'queue.flush', sessionId: 's1', id: 'send-now' })).toEqual({ ok: true })
+    expect(promote).toHaveBeenCalledTimes(1)
+    expect(controller.signal.aborted).toBe(true)
+    await vi.waitFor(() => expect(h.runs).toHaveLength(2))
+    expect(lastUserText(h.runs[1])).toBe('next')
+
+    const first = '<subagent-notification agentId="child-1">finished</subagent-notification>'
+    ctx.pendingSubagentNotifications.push(first)
+    ctx.requestWake?.()
+    expect(h.runs).toHaveLength(2)
+    h.runs[1].finish()
+    await vi.waitFor(() => expect(h.runs).toHaveLength(3))
+    expect(h.runs[2]).toMatchObject({ notifications: [first] })
+    expect(lastUserText(h.runs[2])).toBe('next')
+    expect(h.runs[2].ports.sessionId).toBe('s1')
+
+    const second = '<subagent-notification agentId="child-2">finished</subagent-notification>'
+    ctx.pendingSubagentNotifications.push(second)
+    ctx.requestWake?.()
+    h.runs[2].finish()
+    await vi.waitFor(() => expect(h.runs).toHaveLength(4))
+    expect(h.runs[3].notifications).toEqual([second])
+    h.runs[3].finish()
+    await idle()
+    expect(h.runs).toHaveLength(4)
+    expect(ctx.pendingSubagentNotifications).toEqual([])
+  })
+
+  it('delivers a late child result in the next queued user turn when one is waiting', async () => {
+    await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'initial', settings })
+    await vi.waitFor(() => expect(h.runs).toHaveLength(1))
+    await manager.handleCommand({ type: 'queue.enqueue', sessionId: 's1', item: { id: 'queued', content: 'next', queuedAt: 1 } })
+    const { ctx } = h.runs[0]
+    const notice = '<subagent-notification agentId="child">finished</subagent-notification>'
+    ctx.pendingSubagentNotifications.push(notice)
+    ctx.requestWake?.()
+    h.runs[0].finish()
+    await vi.waitFor(() => expect(h.runs).toHaveLength(2))
+    expect(lastUserText(h.runs[1])).toBe('next')
+    expect(h.runs[1].notifications).toEqual([notice])
+    h.runs[1].finish()
+    await idle()
+    expect(h.runs).toHaveLength(2)
   })
 
   it('reserves the same queue head across remote admission IO and keeps later desktop work in order', async () => {
@@ -290,13 +351,14 @@ describe('paired remote agent source and permissions', () => {
     h.runs[0].finish()
     await idle()
     const ctx = h.runs[0].ctx
-    ctx.pendingSubagentNotifications.push({ message: 'finished' } as never)
+    ctx.pendingSubagentNotifications.push('<subagent-notification agentId="child-1">finished</subagent-notification>')
     ctx.requestWake?.()
     await vi.waitFor(() => expect(h.runs).toHaveLength(2))
     expect(h.runs[1].ports.settings.approvalMode).toBe('manual')
     h.runs[1].finish()
     await idle()
     active = false
+    ctx.pendingSubagentNotifications.push('<subagent-notification agentId="child-2">finished</subagent-notification>')
     ctx.requestWake?.()
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(h.runs).toHaveLength(2)

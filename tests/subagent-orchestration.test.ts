@@ -342,6 +342,118 @@ describe('后台运行与通知注入', () => {
   }, 10000)
 })
 
+describe('前台子代理转入后台', () => {
+  function startForegroundCommand() {
+    let finishCommand!: () => void
+    let commandSignal: AbortSignal | undefined
+    const commandGate = new Promise<void>((resolve) => { finishCommand = resolve })
+    const fixture = makePorts({
+      execute: async (name, args, ctx) => {
+        if (name !== 'execute_command') return orchestrationExecute(name, args, ctx)
+        commandSignal = ctx?.signal
+        await commandGate
+        return 'command output'
+      },
+    })
+    fixture.model.mainQueue.push(() => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'run a command' }))
+    fixture.model.subQueue.push(
+      () => toolTurn('execute_command', { command: 'echo test' }),
+      () => textTurn('PROMOTED CHILD RESULT'),
+    )
+    const ctx = new SessionContext(fixture.session.id)
+    const parent = new AbortController()
+    const turn = runReactLoop(fixture.ports, ctx, [userMsg('start work')], parent)
+    const runningCommand = async () => {
+      await vi.waitFor(() => expect(commandSignal).toBeDefined())
+      const run = fixture.ui.addSubAgentRun.mock.calls[0][1]
+      return { run, signal: commandSignal! }
+    }
+    return { ...fixture, ctx, parent, turn, finishCommand, runningCommand }
+  }
+
+  it('原回合停止后同一子代理继续执行，结果在后续回合中只投递一次', async () => {
+    const { ports, ui, session, model, ctx, parent, turn, finishCommand, runningCommand } = startForegroundCommand()
+    let releaseReply!: () => void
+    const replyGate = new Promise<void>((resolve) => { releaseReply = resolve })
+    let nextTurn: Promise<void> | undefined
+    try {
+      const { run, signal } = await runningCommand()
+      expect(run).toMatchObject({ id: expect.stringMatching(/^subagent-/), status: 'running' })
+      expect(run.background).toBeFalsy()
+
+      ctx.promoteForegroundSubagents(parent)
+      parent.abort()
+      await vi.waitFor(() => expect(findToolResult(session, 'tc1')).toContain(run.id))
+      await turn
+      expect(signal.aborted).toBe(false)
+      expect(ctx.subagentRuns.get(run.id)?.running).toBe(true)
+      expect(ui.patchSubAgentRun).toHaveBeenCalledWith(session.id, run.id, { background: true })
+
+      model.mainQueue.push(async function* () {
+        await replyGate
+        yield* toolTurn('read_file', { path: 'reply.txt' }, 'reply-read')
+      }, () => textTurn('reply finished'))
+      nextTurn = runReactLoop(ports, ctx, [userMsg('send now')], new AbortController())
+      await vi.waitFor(() => expect(model.mainBodies).toHaveLength(2))
+      expect(ctx.subagentRuns.get(run.id)?.running).toBe(true)
+
+      finishCommand()
+      await vi.waitFor(() => expect(ctx.pendingSubagentNotifications).toHaveLength(1))
+      expect(ui.completeSubAgentRun.mock.calls).toEqual([[session.id, run.id, 'PROMOTED CHILD RESULT']])
+      expect(ui.addSubAgentRun).toHaveBeenCalledTimes(1)
+      expect(ui.abortSubAgentRun).not.toHaveBeenCalled()
+      expect(ctx.pendingSubagentNotifications[0]).toContain(`agentId="${run.id}"`)
+
+      releaseReply()
+      await nextTurn
+      expect(model.mainBodies[2]).toMatchObject({
+        messages: expect.arrayContaining([expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('PROMOTED CHILD RESULT'),
+        })]),
+      })
+      expect(ctx.pendingSubagentNotifications).toHaveLength(0)
+
+      model.mainQueue.push(() => textTurn('following reply'))
+      await runReactLoop(ports, ctx, [userMsg('follow up')], new AbortController())
+      expect(session.messages.filter((message) => message.isSubAgentNotice)).toHaveLength(1)
+    } finally {
+      parent.abort()
+      finishCommand()
+      releaseReply()
+      await Promise.allSettled([turn, nextTurn])
+    }
+  })
+
+  it.each([
+    { label: '普通停止仍会中止前台子代理', promote: false },
+    { label: '转入后台后仍可单独停止子代理', promote: true },
+  ])('$label', async ({ promote }) => {
+    const { ui, session, ctx, parent, turn, finishCommand, runningCommand } = startForegroundCommand()
+    try {
+      const { run, signal } = await runningCommand()
+      if (promote) ctx.promoteForegroundSubagents(parent)
+      parent.abort()
+      if (promote) {
+        expect(signal.aborted).toBe(false)
+        expect(abortSubagentLocal(session.id, run.id)).toBe(true)
+      }
+      expect(signal.aborted).toBe(true)
+      finishCommand()
+      await turn
+      await vi.waitFor(() => expect(ui.abortSubAgentRun.mock.calls).toEqual([[session.id, run.id]]))
+      expect(ui.completeSubAgentRun).not.toHaveBeenCalled()
+      expect(ctx.pendingSubagentNotifications).toHaveLength(promote ? 1 : 0)
+      if (promote) expect(ctx.pendingSubagentNotifications[0]).toContain('status="aborted"')
+      expect(abortSubagentLocal(session.id, run.id)).toBe(false)
+    } finally {
+      parent.abort()
+      finishCommand()
+      await Promise.allSettled([turn])
+    }
+  })
+})
+
 // ═══════════════ send_message_to_agent 三态 ═══════════════
 
 describe('send_message_to_agent 三态投递', () => {

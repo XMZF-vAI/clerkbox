@@ -28,8 +28,8 @@ import { compactConversation, findKeepBoundaryIndex } from '../src/lib/compact'
 import { normalizeHarnessMode } from '../src/lib/harness-modes'
 import { buildPermissionPreview, formatPermissionAuditContent, type PermissionDecision } from '../src/lib/permission-preview'
 import i18n from '../src/i18n'
-import { makeId, runReactLoop } from '../src/agent-core/loop'
-import { SessionContextStore, abortSubagentLocal, steerSubagentLocal } from '../src/agent-core/session-context'
+import { approveManagedWorkflow, createManagedWorkflowHost, makeId, runReactLoop } from '../src/agent-core/loop'
+import { SessionContextStore, abortSessionSubagents, abortSubagentLocal, steerSubagentLocal } from '../src/agent-core/session-context'
 import { createSeqCounter } from '../src/agent-core/protocol'
 import type { AgentCommand, AgentCommandResult, AgentEvent, AgentSnapshot } from '../src/agent-core/protocol'
 import type { AgentPermissionRequest, AgentPorts, AgentSettings, PermissionApproval } from '../src/agent-core/ports'
@@ -39,11 +39,15 @@ import type { Message, RewindScope, Session, SubAgentRun, TodoItem, TokenUsage }
 import { buildRewindPlan, isRewindableUserMessage } from '../src/lib/rewind'
 import { buildRewindIo, executeRewind } from '../src/lib/rewind-service'
 import { saveFileMutation } from '../src/lib/checkpoint-recorder'
-import { abortWorkflowRunsForSession, listRunningWorkflowRuns, stopWorkflowRun } from '../src/lib/workflow-runtime'
+import { abortWorkflowRunsForSession, getWorkflowRun, listRunningWorkflowRuns, stopWorkflowRun } from '../src/lib/workflow-runtime'
+import { manageWorkflow, readWorkflowManagement } from '../src/lib/workflow-tools'
 import { getWorkflowJournal } from './workflow-journal'
 import type { QueuedMessageItem } from '../src/stores/chat-store'
 import type { RemotePrincipal } from '../src/remote/protocol'
 import { assertRemoteActive, resolveRemoteWorkspacePath } from './remote-host-dispatcher'
+import { workspaceTargets } from './workspace-targets'
+import { assertCapability, targetCapabilities } from '../src/agent-core/workspace-target'
+import type { AgentWorkspacePort } from '../src/agent-core/ports'
 
 /** 审批挂起上限（计划 §3.3）：超时即拒绝 */
 const PERMISSION_TIMEOUT_MS = 120_000
@@ -400,10 +404,26 @@ export class AgentSessionManager {
     void this.startRun(s, { ...cmd, content: '' }, { ...this.snapshotOrigins.get(s.sessionId), wake: true }).catch(() => undefined)
   }
 
-  private buildPorts(s: HostSession, cmd: Extract<AgentCommand, { type: 'run' }>, settings: AgentSettings): AgentPorts {
+  /**
+   * 会话的工作区目标端口：任务在哪里运行。
+   *
+   * 与设备配对无关——配对决定谁操控宿主，这里决定文件/shell/终端/Git 落在哪个目标上。
+   * 未登记目标时是本机目标，行为与改动前一致。
+   */
+  private workspacePort(sessionId: string): AgentWorkspacePort {
+    const targetId = workspaceTargets.sessionTarget(sessionId)
+    const target = targetId ? workspaceTargets.require(targetId) : workspaceTargets.local()
+    return {
+      target,
+      linkState: workspaceTargets.linkState(target.id),
+      capabilities: () => targetCapabilities(target),
+      assertCapability: (capability) => assertCapability(target, capability),
+    }
+  }
+
+  private buildPorts(s: HostSession, cmd: Extract<AgentCommand, { type: 'run' }>, settings: AgentSettings, origin = s.run?.origin): AgentPorts {
     const sessionId = s.sessionId
     const ctx = this.contexts.get(sessionId)
-    const origin = s.run?.origin
     // 唤醒入口常驻：ctx 是会话级单例，后台任务可能在两轮 run 之间 settle
     ctx.requestWake = () => this.wakeIdleSession(s)
 
@@ -422,8 +442,8 @@ export class AgentSessionManager {
         ),
       },
       tools: {
-        definitions: (harnessMode) => {
-          const definitions = toolRegistry.getDefinitionsForMode(harnessMode)
+        definitions: (harnessMode, allowBackgroundCommands) => {
+          const definitions = toolRegistry.getDefinitionsForMode(harnessMode, allowBackgroundCommands)
           return origin?.pairedRemote && origin.pairedRemote.scope !== 'desktop'
             ? definitions.filter((tool) => PAIRED_REMOTE_TOOLS.has(tool.name))
             : definitions
@@ -502,7 +522,7 @@ export class AgentSessionManager {
         },
       },
       permission: {
-        confirm: (request) => this.requestPermission(s, request, settings.approvalMode),
+        confirm: (request, signal) => this.requestPermission(s, request, settings.approvalMode, origin?.pairedRemote, signal),
       },
       ui: {
         askQuestion: (_sid, questions) => this.requestQuestion(s, questions),
@@ -658,6 +678,7 @@ export class AgentSessionManager {
           } finally { await handle.close() }
         },
       },
+      workspace: this.workspacePort(sessionId),
       emit: (event) => this.emit(s, event),
     }
   }
@@ -675,10 +696,16 @@ export class AgentSessionManager {
    * 但"拒绝"不是唯一的静默路径——批过一次的目标进会话放行集合，后续直接批准，
    * 否则无人看管的后台 run 会一次次撞上 120s 超时被拒。
    */
-  private requestPermission(s: HostSession, request: AgentPermissionRequest, mode: AgentSettings['approvalMode']): Promise<PermissionApproval> {
+  private requestPermission(
+    s: HostSession,
+    request: AgentPermissionRequest,
+    mode: AgentSettings['approvalMode'],
+    principal?: AgentCommandMeta['pairedRemote'],
+    signal?: AbortSignal,
+  ): Promise<PermissionApproval> {
+    if (signal?.aborted || s.dropped) return Promise.resolve({ approved: false, scope: 'once' })
     const sessionId = s.sessionId
     const preview = buildPermissionPreview(request.tool, request.args, { workingDir: request.workingDir })
-    const principal = s.run?.origin.pairedRemote
     if (principal && (!principal.isActive() || !principal.control)) return Promise.resolve({ approved: false, scope: 'once' })
     if ((!principal || (principal.scope === 'desktop' && principal.approve)) && s.sessionGrants.has(preview.grantKey)) {
       console.log(`[agent-host] 会话级放行命中：${request.tool} ${preview.target}`)
@@ -702,21 +729,26 @@ export class AgentSessionManager {
       reason: request.reason,
       workingDir: request.workingDir,
     }
-    this.emit(s, event)
     return new Promise<PermissionApproval>((resolve) => {
+      const onAbort = () => this.settlePermission(s, requestId, false, false, 'once')
       const timer = setTimeout(() => {
         if (!s.pendingPermissions.has(requestId)) return
         console.warn(`[agent-host] 审批超时 ${Math.round(PERMISSION_TIMEOUT_MS / 1000)}s，按拒绝处理: ${request.title}`)
         this.settlePermission(s, requestId, false, true, 'once')
       }, PERMISSION_TIMEOUT_MS)
       s.pendingPermissions.set(requestId, {
-        resolve,
+        resolve: (approval) => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(approval)
+        },
         timer,
         event,
         request,
         grantKey: preview.grantKey,
         requestedAt: Date.now(),
       })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.emit(s, event)
     })
   }
 
@@ -851,6 +883,7 @@ export class AgentSessionManager {
       case 'abort': {
         if (!s.run) return { ok: false, error: 'no-run' }
         s.run.controller.abort()
+        for (const id of s.pendingQuestions.keys()) this.settleQuestion(s, id, {}, false)
         // 停止会话 = 停止该会话所有在跑的后台工作流（兑现 create_workflow 描述的承诺）
         abortWorkflowRunsForSession(s.sessionId)
         // 中断语义（计划 §5.4）：停模型流 + 杀本会话仍在跑的 shell + 清运行态，缺一不可
@@ -881,6 +914,7 @@ export class AgentSessionManager {
         return { ok: true }
       case 'queue.flush': {
         if (s.rewinding) return { ok: false, error: 'session-busy' }
+        if (!s.queue.length) return { ok: false, error: 'queue-item-missing' }
         if (cmd.id && !s.queue.some((item) => item.id === cmd.id)) return { ok: false, error: 'queue-item-missing' }
         if (!this.snapshots.get(s.sessionId)?.settings) return { ok: false, error: MISSING_SETTINGS }
         // 「立即发送」指定某一条时先把它提到队首，否则只能按 FIFO 发第一条
@@ -894,10 +928,13 @@ export class AgentSessionManager {
         }
         // 立即发送队首：先中断当前 run 并等它释放，与渲染层 sendQueuedNow 语义一致
         if (s.run) {
-          s.run.controller.abort()
+          const current = s.run
+          this.contexts.peek(s.sessionId)?.promoteForegroundSubagents(current.controller)
+          current.controller.abort()
+          for (const id of s.pendingQuestions.keys()) this.settleQuestion(s, id, {}, false)
           abortWorkflowRunsForSession(s.sessionId)
           void ipc.cancelSessionCommands(s.sessionId).catch(() => undefined)
-          for (let i = 0; i < 100 && s.run; i++) await new Promise((r) => setTimeout(r, 50))
+          for (let i = 0; i < 100 && s.run === current; i++) await new Promise((r) => setTimeout(r, 50))
         }
         void this.flushQueue(s)
         return { ok: true }
@@ -934,8 +971,35 @@ export class AgentSessionManager {
       }
       case 'workflow.stop': {
         // 单工作流取消（运行看板的停止按钮）：只中止该 run，不影响会话。
-        const workflowStopped = stopWorkflowRun(cmd.runId)
+        const workflowStopped = getWorkflowRun(cmd.runId)?.sessionId === s.sessionId && stopWorkflowRun(cmd.runId)
         return workflowStopped ? { ok: true } : { ok: false, error: 'workflow-not-running' }
+      }
+      case 'workflow.list': {
+        if (meta.remote || principal) return { ok: false, error: 'workflow-local-only' }
+        const session = await this.refreshSession(s.sessionId)
+        if (s.dropped || !session) return { ok: false, error: 'workflow-unavailable' }
+        return { ok: true, workflows: await readWorkflowManagement(s.sessionId, session.workingDir || session.defaultWorkDir || '') }
+      }
+      case 'workflow.manage': {
+        if (meta.remote || principal) return { ok: false, error: 'workflow-local-only' }
+        const session = await this.refreshSession(s.sessionId)
+        if (s.dropped || !session || s.rewinding || s.compacting) return { ok: false, error: 'workflow-unavailable' }
+        const previous = this.snapshots.get(s.sessionId)
+        const settings = cmd.settings ?? this.lastLocalSettings ?? previous?.settings
+        if (!settings) return { ok: false, error: MISSING_SETTINGS }
+        const base = { ...previous, type: 'run' as const, sessionId: s.sessionId, content: '', settings }
+        const ports = this.buildPorts(s, base, settings, meta)
+        const available = () => !s.dropped && !s.rewinding && !s.compacting
+        const result = await manageWorkflow(s.sessionId, session.workingDir || session.defaultWorkDir || '', cmd.operation,
+          (name, script, workingDir, saved) => approveManagedWorkflow(ports, name, script, workingDir, saved),
+          (workingDir, key) => createManagedWorkflowHost(ports, this.contexts.get(s.sessionId), workingDir, key, () => !s.dropped),
+          available)
+        if (!s.dropped && result.ok && (!previous || !s.run)) {
+          this.snapshots.set(s.sessionId, base)
+          this.snapshotOrigins.set(s.sessionId, meta)
+          this.wakeIdleSession(s)
+        }
+        return result
       }
       case 'subagent.steer': {
         const steered = steerSubagentLocal(cmd.sessionId, cmd.runId, cmd.text)
@@ -1212,9 +1276,6 @@ export class AgentSessionManager {
       ctx.activeTaskMode = null
       s.run = undefined
       s.status = 'idle'
-      // 本轮结束时还挂着的审批（多为 abort 打断等待）：按超时收尾，
-      // 否则界面上的待批卡片会永远留在"等待宿主"
-      for (const requestId of [...s.pendingPermissions.keys()]) this.settlePermission(s, requestId, false, true, 'once')
       // 终态单点决定：abort 落在等流窗口时循环是优雅收尾的（与渲染层现状一致），
       // 只凭 catch 会漏报中断——UI 会显示"完成"而用户明明按了停止。
       if (controller.signal.aborted) {
@@ -1224,7 +1285,10 @@ export class AgentSessionManager {
       }
       // 错误串随本轮收尾一并广播，下一轮 startRun 清空（渲染层错误横幅靠它显示与消失）
       this.emit(s, { type: 'run.status', sessionId, status: s.status, error: s.error })
-      if (!s.error) void this.flushQueue(s)
+      if (!s.error) {
+        if (controller.signal.aborted) void this.flushQueue(s)
+        else this.wakeIdleSession(s)
+      }
     }
   }
 
@@ -1355,6 +1419,9 @@ export class AgentSessionManager {
   /** 会话删除时清运行态与上下文，避免宿主留下僵尸 run 与陈旧 token 锚点 */
   dropSession(sessionId: string): void {
     this.droppedSessions.add(sessionId)
+    const context = this.contexts.peek(sessionId)
+    if (context) context.requestWake = undefined
+    abortSessionSubagents(sessionId)
     const s = this.sessions.get(sessionId)
     if (s) {
       // 先立碑：此后所有写入与事件都停手，否则迟到的回调会把用户删掉的会话复活
@@ -1377,6 +1444,7 @@ export class AgentSessionManager {
       s.queueOrigins.clear()
       this.sessions.delete(sessionId)
     }
+    abortWorkflowRunsForSession(sessionId)
     this.contexts.delete(sessionId)
     this.snapshots.delete(sessionId)
     this.snapshotOrigins.delete(sessionId)

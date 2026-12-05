@@ -7,11 +7,13 @@
   safeStorage,
   session,
   powerSaveBlocker,
+  globalShortcut,
 } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 import { spawn } from 'child_process'
-import * as iconv from 'iconv-lite'
+import { commandTasks, decodeCommandOutput, resolveCommandShell } from './command-tasks'
+import type { CommandTaskCall, CommandTaskRequest, CommandTaskStartResult } from '../src/types/command-task'
 import * as https from 'https'
 import * as http from 'http'
 import * as net from 'net'
@@ -20,7 +22,10 @@ import * as os from 'os'
 import * as cheerio from 'cheerio'
 import * as yaml from 'js-yaml'
 import { registerApiProxyHandlers, bindApiProxyCleanup, startChatStream, abortChatStream, type ApiConnConfig } from './api-proxy'
-import { handlerRegistry, setStreamHandlers, startWebUI, stopWebUI, getWebUIStatus, getLanAddresses, pushAgentEvent, setAgentEventBridge } from './webui-server'
+import { handlerRegistry, setStreamHandlers, startWebUI, stopWebUI, getWebUIStatus, getLanAddresses, pushAgentEvent, setAgentEventBridge, setShareService } from './webui-server'
+import { createDesktopShareService } from './share-service'
+import { ShareServiceError } from '../src/lib/share-store'
+import { isShareMode } from '../src/lib/share-projection'
 import * as rtAccount from './rt-account'
 import * as jouleAccount from './joule-account'
 import * as agentMemory from './agent-memory'
@@ -28,13 +33,31 @@ import { mcpManager } from './mcp-manager'
 import { winAcrylic } from './win-acrylic'
 import { systemMedia } from './system-media'
 import { registerTerminalHandlers, disposeAllTerminals, disposeRemoteTerminals } from './terminal'
+import { installQuitActivityTracking, installQuitGuard, attachQuitSignalsToWindow, requestQuitConfirmation, beginQuitPipeline, isQuitPipelineStarted, claimQuitReclaim, markTrayQuit, markWindowCloseQuit } from './quit-confirmation'
+import { installCrashRecovery, isCrashLoopActive, isCrashRecoveryActive } from './crash-recovery'
+import { initDocumentTools, registerDocumentToolsIpc } from './document-tools-ipc'
 import { initUpdater, isAgentBusyNow } from './updater'
 import { initMainLogger, registerLogIpcHandlers } from './logger'
 import { createChatStore, registerDbIpcHandlers, type ChatStore } from './db'
-import { registerCheckpointIpcHandlers } from './checkpoint-store'
+import { getCheckpointStore, registerCheckpointIpcHandlers } from './checkpoint-store'
+import { searchWorkspaceFiles } from './workspace-search'
+import { makeForkSessionId } from '../src/lib/session-fork'
+import { PluginBundleReadError, readPluginBundle } from '../src/lib/plugin-bundle-fs'
 import { registerWorkflowJournalIpcHandlers, getWorkflowJournal } from './workflow-journal'
 import { registerGitIpcHandlers } from './git-service'
+import { workspaceTargets } from './workspace-targets'
+import { readHostKeyFingerprint } from './workspace-backends'
+import {
+  authorizeTarget,
+  parseWorkspaceTarget,
+  pinHostKey,
+  targetCapabilities,
+  unsupportedCapabilities,
+} from '../src/agent-core/workspace-target'
+import type { WorkspaceTarget, WorkspaceTargetInfo } from '../src/types/workspace-target'
+import { registerGitWorktreeIpcHandlers, revalidateWorktreeRecordsOnStartup } from './git-worktree'
 import { registerAgentHostIpc, getAgentSessionManager, registerAgentEventSink, setRuntimeAgentHostMode } from './agent-host'
+import { BUILT_IN_TENCENT_ASR_CREDENTIALS, recognizeTencentSentence } from './voice-recognition'
 import { RemoteAccessService } from './remote-access'
 import { createRemoteCredentialStore } from './remote-credential-store'
 import { mergeRemoteState } from './remote-state'
@@ -45,10 +68,13 @@ import {
   AGENT_BROWSER_PARTITION,
   attachAgentBrowserGuest,
   detachAgentBrowserGuest,
+  forgetAttachedGuestsOfHost,
   isAgentBrowserReady,
+  registerAttachedGuest,
   runAgentBrowserCommand,
   setAgentBrowserOperationListener,
 } from './agent-browser'
+import { runBrowserViewportAction } from './browser-viewport'
 import { isBrowserCommand, isComputerAction } from '../src/lib/agent-actions'
 import type { BrowserCommandResult, ComputerActionResult } from '../src/lib/agent-actions'
 import { runComputerAction, resetComputerUseFrame, endComputerUseControl, setUserStoppedNotifier, disposeComputerUseCursors } from './computer-use'
@@ -70,6 +96,7 @@ import {
   type TraySessionItem,
 } from './tray'
 import type { AccountSyncKind, McpMarketConnection, McpServerConfig, SystemMediaState, VibeGlassTrack } from '../src/types/ipc'
+import type { PluginBundleReadResult } from '../src/types/ipc'
 
 // 日志初始化必须最先执行：此后主进程所有 console.* 同步落盘（见 electron/logger.ts）
 initMainLogger()
@@ -503,6 +530,8 @@ function parseSkillMd(content: string): {
 }
 
 let mainWindow: BrowserWindow | null = null
+/** 本进程当前占用的系统级组合键（退出前全部让出，避免残留注册影响其它应用） */
+const registeredGlobalShortcuts = new Set<string>()
 let remoteAccessService: RemoteAccessService | null = null
 let remoteRestorePromise: Promise<void> = Promise.resolve()
 
@@ -657,6 +686,23 @@ function createWindow() {
     },
   })
 
+  const appOrigin = devUrl ? new URL(devUrl).origin : 'file://'
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const securityOrigin = 'securityOrigin' in details ? details.securityOrigin : undefined
+    const originAllowed = devUrl
+      ? securityOrigin === appOrigin
+      : typeof securityOrigin === 'string' && securityOrigin.startsWith('file:')
+    const audioOnly = permission === 'media'
+      && 'mediaTypes' in details
+      && details.mediaTypes?.includes('audio') === true
+      && details.mediaTypes?.includes('video') !== true
+    callback(
+      webContents === mainWindow?.webContents
+      && originAllowed
+      && audioOnly
+    )
+  })
+
   // ── webview 安全加固 ──
   // 工作台浏览器面板的 <webview> 使用独立分区 persist:workbench-browser
   // （见 src/components/workbench/BrowserPanel.tsx）。对该分区的权限请求默认
@@ -713,6 +759,13 @@ function createWindow() {
       }
       return { action: 'deny' }
     })
+    // 登记 guest 归属（宿主窗口 id）：设备预览与导出只认登记在自己名下的 guest，
+    // 别的窗口或已销毁的 guest 一律取不到（见 agent-browser.ts 的 attachedGuests）
+    try {
+      registerAttachedGuest(guestContents, hostWindow.webContents)
+    } catch (err) {
+      console.error('[browser-viewport] guest registration failed:', err)
+    }
     // Agent 浏览器用独立分区：cookie / 登录态与人类浏览器隔离，页面里的脚本也认不出彼此。
     // 分区是判定 guest 归属的唯一依据（webview 标签本身不带可读名字）。
     try {
@@ -724,8 +777,10 @@ function createWindow() {
     }
   })
   // guest 销毁（标签关闭 / 渲染进程崩溃）后作废会话，避免后续命令打在死 webContents 上
+  const hostWebContentsId = mainWindow.webContents.id
   mainWindow.webContents.on('destroyed', () => {
     detachAgentBrowserGuest()
+    forgetAttachedGuestsOfHost(hostWebContentsId)
   })
 
   const trustedOrigin = devUrl ? new URL(devUrl).origin : null
@@ -767,7 +822,8 @@ function createWindow() {
   if (process.platform !== 'darwin') {
     const windowRef = mainWindow
     mainWindow.on('close', (event) => {
-      if (isQuitting || !isTrayAvailable() || getCloseBehavior() !== 'tray') return
+      // 未被托盘拦下的关窗 = 真退出：退出路径要按「关窗」记，而不是笼统的主动退出
+      if (isQuitting || !isTrayAvailable() || getCloseBehavior() !== 'tray') { markWindowCloseQuit(); return }
       event.preventDefault()
       if (!windowRef.isDestroyed()) windowRef.hide()
       notifyFirstHide()
@@ -779,6 +835,8 @@ function createWindow() {
 
   // MCP 状态变化通过该窗口推送给渲染进程
   mcpManager.setMainWindow(mainWindow)
+  // 关机 / 注销信号只挂在窗口上：每个新窗口都要重新挂
+  attachQuitSignalsToWindow(mainWindow)
 
   // 系统媒体状态变化通过该窗口推送给渲染进程
   systemMedia.setMainWindow(mainWindow)
@@ -910,6 +968,13 @@ function registerIpcHandlers(chatStore: ChatStore) {
 
   // 工作台终端（node-pty 真 TTY）
   registerTerminalHandlers()
+  // 退出确认要读终端与命令任务的实时占用：必须在终端 handler 注册之后包一层
+  installQuitActivityTracking()
+
+  // 文档工具（docx / xlsx / pdf 技能依赖的外部二进制）：只做检测与清单发布，
+  // 下载/更新/回滚一律由用户点按钮触发；清单路径进 process.env，前后台子进程一致。
+  initDocumentTools()
+  registerDocumentToolsIpc()
 
   // 自动更新：检测/下载/安装状态机 + agent 忙碌双保险（工具子进程探测在此注入）
   initUpdater({
@@ -952,6 +1017,60 @@ function registerIpcHandlers(chatStore: ChatStore) {
 
   ipcMain.handle('removeApiKey', async (_event, id: unknown): Promise<void> => {
     secretRemove(id)
+  })
+
+  ipcMain.handle('voiceRecognitionStatus', (event): boolean => {
+    if (!event) throw new Error('voice-recognition-local-only')
+    return Boolean(
+      BUILT_IN_TENCENT_ASR_CREDENTIALS.secretId && BUILT_IN_TENCENT_ASR_CREDENTIALS.secretKey,
+    )
+  })
+
+  ipcMain.handle('recognizeVoice', async (event, audio: unknown, language: unknown) => {
+    if (!event) throw new Error('voice-recognition-local-only')
+    if (!(audio instanceof Uint8Array) && !(audio instanceof ArrayBuffer)) throw new Error('voice-recognition-invalid-audio')
+    if (language !== 'zh' && language !== 'en') throw new Error('voice-recognition-invalid-language')
+    const { secretId, secretKey } = BUILT_IN_TENCENT_ASR_CREDENTIALS
+    if (!secretId || !secretKey) throw new Error('voice-recognition-not-configured')
+    return recognizeTencentSentence(audio, secretId, secretKey, language)
+  })
+
+  // ── 系统全局快捷键（scope: 'global'）──
+  // 只接受主窗口的请求：远程视图（WebUI / 配对端）能注册 OS 级组合键等于劫持本机按键。
+  // 传空数组 = 全部注销（渲染层卸载钩子时调用）。注册失败的组合键连同原因回给设置页。
+  ipcMain.handle('shortcuts:register-global', (event, bindings: unknown) => {
+    if (!event || event.sender !== mainWindow?.webContents) throw new Error('global-shortcuts-local-only')
+    if (!Array.isArray(bindings) || bindings.length > 32) throw new Error('global-shortcuts-invalid-payload')
+    const wanted = bindings.map((entry) => {
+      const candidate = entry as { id?: unknown; accelerator?: unknown }
+      if (typeof candidate?.id !== 'string' || typeof candidate?.accelerator !== 'string') {
+        throw new Error('global-shortcuts-invalid-entry')
+      }
+      if (candidate.id.length > 64 || candidate.accelerator.length > 64) throw new Error('global-shortcuts-invalid-entry')
+      return { id: candidate.id, accelerator: candidate.accelerator }
+    })
+    for (const accelerator of registeredGlobalShortcuts) {
+      try { globalShortcut.unregister(accelerator) } catch { /* 已失效的注册忽略 */ }
+    }
+    registeredGlobalShortcuts.clear()
+    const failed: Array<{ id: string; accelerator: string; reason: string }> = []
+    const registered: string[] = []
+    for (const entry of wanted) {
+      try {
+        const ok = globalShortcut.register(entry.accelerator, () => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('shortcut:triggered', entry.id)
+        })
+        if (ok) {
+          registeredGlobalShortcuts.add(entry.accelerator)
+          registered.push(entry.id)
+        } else {
+          failed.push({ ...entry, reason: 'accelerator-unavailable' })
+        }
+      } catch (error) {
+        failed.push({ ...entry, reason: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    return { registered, failed }
   })
 
   // ── Joule 账号（设备码授权）──
@@ -1153,6 +1272,16 @@ function registerIpcHandlers(chatStore: ChatStore) {
       ],
     })
     return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]
+  })
+
+  ipcMain.handle('pluginReadBundle', async (_event, dir: string): Promise<PluginBundleReadResult> => {
+    try {
+      const payload = await readPluginBundle(dir)
+      return { ok: true, root: payload.root, manifestRaw: payload.manifestRaw, files: payload.files }
+    } catch (error) {
+      const code = error instanceof PluginBundleReadError ? error.code : 'invalid-root'
+      return { ok: false, error: { code, message: (error as Error).message } }
+    }
   })
 
   /** 解析自定义技能文件，返回 SKILL.md 内容、完整文件列表与元数据 */
@@ -1497,19 +1626,120 @@ function registerIpcHandlers(chatStore: ChatStore) {
     return null
   }
 
-  /**
-   * 解码子进程输出：先用 UTF-8 解码，若含 U+FFFD 替换字符则回退用 GBK(CP936) 解码。
-   * 返回解码后的文本及是否触发了 GBK 回退的标记。
-   */
-  function decodeOutput(buf: Buffer): { text: string; fallbackUsed: boolean } {
-    if (buf.length === 0) return { text: '', fallbackUsed: false }
-    const utf8Text = buf.toString('utf8')
-    if (utf8Text.includes('\uFFFD')) {
-      // UTF-8 解码出现替换字符，回退用 GBK 解码
-      return { text: iconv.decode(buf, 'gbk'), fallbackUsed: true }
+  commandTasks.subscribe((snapshot) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('command-task:changed', snapshot)
+  })
+
+  const trustedCommandTaskCaller = (event: Electron.IpcMainInvokeEvent | null) =>
+    event === null || (!!mainWindow && event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame)
+  const validCommandTaskId = (value: unknown): value is string =>
+    typeof value === 'string' && value.length > 0 && value.length <= 256
+  const validCommandTaskCall = (call?: CommandTaskCall): call is CommandTaskCall =>
+    !!call && validCommandTaskId(call.sessionId) && validCommandTaskId(call.toolCallId) && validCommandTaskId(call.executionId)
+
+  ipcMain.handle('startCommandTask', (_event, request: CommandTaskRequest): Promise<CommandTaskStartResult> => {
+    if (!trustedCommandTaskCaller(_event)) throw new Error('Command tasks require the trusted desktop window')
+    const blockReason = checkDangerousCommand(request?.command)
+    if (blockReason) {
+      return Promise.resolve({ kind: 'finished', stdout: '', stderr: `命令被主进程拒绝：${blockReason}`, exitCode: -1 })
     }
-    return { text: utf8Text, fallbackUsed: false }
+    if (!validCommandTaskCall(request) ||
+        (request.subAgentId !== undefined && !validCommandTaskId(request.subAgentId)) ||
+        (request.cwd !== undefined && typeof request.cwd !== 'string') ||
+        typeof request.shellType !== 'string' || typeof request.timeoutMs !== 'number' ||
+        !Number.isFinite(request.timeoutMs) || typeof request.runInBackground !== 'boolean' ||
+        typeof request.allowBackground !== 'boolean') {
+      return Promise.resolve({ kind: 'finished', stdout: '', stderr: 'Invalid command task', exitCode: -1 })
+    }
+    return commandTasks.start(request)
+  })
+  ipcMain.handle('listCommandTasks', (_event, sessionId: string) => commandTasks.list(sessionId))
+  ipcMain.handle('waitForCommandTask', (_event, sessionId: string, taskId: string) => commandTasks.waitForTask(sessionId, taskId))
+  ipcMain.handle('stopCommandTask', (event, sessionId: string, taskId: string) =>
+    trustedCommandTaskCaller(event) && validCommandTaskId(sessionId) && validCommandTaskId(taskId) && commandTasks.stopTask(sessionId, taskId))
+  ipcMain.handle('cancelCommandTaskCall', (event, call: CommandTaskCall) =>
+    trustedCommandTaskCaller(event) && validCommandTaskCall(call) && commandTasks.cancelCall(call))
+
+  // ── 工作区目标（SSH / WSL）──
+  // 设备配对决定谁操控宿主；这里决定任务在哪里运行。两者各自授权，互不借用，
+  // 且整组通道只接受桌面主窗口的调用（见 webui-server.ts 的 REMOTE_INVOKE_BLOCKLIST）。
+  const describeTarget = (target: WorkspaceTarget): WorkspaceTargetInfo => ({
+    target,
+    linkState: workspaceTargets.linkState(target.id),
+    capabilities: targetCapabilities(target),
+    unsupported: unsupportedCapabilities(target),
+  })
+  const persistWorkspaceTargets = (): void => {
+    const handler = handlerRegistry.get('kvSet')
+    if (!handler) return
+    void handler(null, 'workspace-targets', JSON.stringify(workspaceTargets.snapshot()))
+    void handler(null, 'workspace-session-targets', JSON.stringify(workspaceTargets.snapshotSessionTargets()))
   }
+
+  ipcMain.handle('workspaceListTargets', (event): WorkspaceTargetInfo[] => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    return workspaceTargets.list().map(describeTarget)
+  })
+  ipcMain.handle('workspaceListWslDistros', async (event): Promise<string[]> => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    if (process.platform !== 'win32') return []
+    // 只枚举发行版名（wsl.exe --list --quiet），不进入任何发行版，也不读发行版内部。
+    return new Promise((resolve) => {
+      let child
+      try {
+        child = spawn('wsl.exe', ['--list', '--quiet'], { windowsHide: true })
+      } catch {
+        resolve([])
+        return
+      }
+      let out = ''
+      const timer = setTimeout(() => { try { child.kill() } catch { /* 已退出 */ } resolve([]) }, 10_000)
+      child.stdout?.on('data', (chunk: Buffer) => { out += chunk.toString('utf16le') })
+      child.once('error', () => { clearTimeout(timer); resolve([]) })
+      child.once('close', () => {
+        clearTimeout(timer)
+        resolve(out.split(/\r?\n/).map((line) => line.replace(/\u0000/g, '').trim()).filter(Boolean))
+      })
+    })
+  })
+  ipcMain.handle('workspaceProbeHostKey', async (event, raw: unknown) => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    const target = parseWorkspaceTarget(raw)
+    try {
+      return { ok: true as const, fingerprint: await readHostKeyFingerprint(target) }
+    } catch (error) {
+      return { ok: false as const, code: error instanceof Error ? error.message : 'workspace-target-disconnected' }
+    }
+  })
+  ipcMain.handle('workspaceAuthorizeTarget', (event, raw: unknown): WorkspaceTargetInfo => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    let target = parseWorkspaceTarget(raw)
+    // SSH 目标必须先钉住主机指纹：没有指纹就没有「主机身份变更」这个可判定的状态。
+    if (target.kind === 'ssh' && !target.hostKeyFingerprint) {
+      throw new Error('workspace-target-host-key-unpinned')
+    }
+    target = authorizeTarget(target)
+    if (target.kind === 'ssh' && target.hostKeyFingerprint) target = pinHostKey(target, target.hostKeyFingerprint)
+    const stored = workspaceTargets.upsert(target)
+    workspaceTargets.applyLinkEvent(stored.id, 'connect')
+    workspaceTargets.applyLinkEvent(stored.id, 'connected')
+    persistWorkspaceTargets()
+    return describeTarget(stored)
+  })
+  ipcMain.handle('workspaceRevokeTarget', (event, targetId: unknown): void => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    if (typeof targetId !== 'string' || !targetId) return
+    workspaceTargets.revoke(targetId)
+    persistWorkspaceTargets()
+  })
+  ipcMain.handle('workspaceSetSessionTarget', (event, sessionId: unknown, targetId: unknown): void => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Workspace targets require the trusted desktop window')
+    if (typeof sessionId !== 'string' || !sessionId) return
+    if (targetId !== null && typeof targetId !== 'string') throw new Error('workspace-target-invalid')
+    if (typeof targetId === 'string' && targetId && targetId !== 'local') workspaceTargets.require(targetId)
+    workspaceTargets.setSessionTarget(sessionId, typeof targetId === 'string' ? targetId : undefined)
+    persistWorkspaceTargets()
+  })
 
   // Shell
   // sessionId → 当前活动子进程集合。用户点中断按钮时通过 cancelSessionCommands 杀掉。
@@ -1542,8 +1772,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
     'cancelSessionCommands',
     async (_event, sessionId: string) => {
       const set = sessionChildProcesses.get(sessionId)
-      if (!set) return { killed: 0 }
-      let killed = 0
+      let killed = commandTasks.cancelSession(sessionId)
+      if (!set) return { killed }
       for (const child of set) {
         try {
           child.kill('SIGTERM')
@@ -1593,8 +1823,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
           clearTimeout(timer)
           if (forceTimer) clearTimeout(forceTimer)
           unregisterChild(sessionId, child)
-          const out = decodeOutput(Buffer.concat(stdoutChunks))
-          const err = decodeOutput(Buffer.concat(stderrChunks))
+          const out = decodeCommandOutput(Buffer.concat(stdoutChunks))
+          const err = decodeCommandOutput(Buffer.concat(stderrChunks))
           resolve({
             stdout: out.text,
             stderr: err.text,
@@ -1647,29 +1877,9 @@ function registerIpcHandlers(chatStore: ChatStore) {
       if (blockReason) {
         return { stdout: '', stderr: `命令被主进程拒绝：${blockReason}`, exitCode: -1 }
       }
-      const isWin = process.platform === 'win32'
-      // Windows 只认 cmd/powershell；POSIX 上允许 cmd/powershell（作为 /bin/sh 的兜底，
-      // 兼容旧调用点与硬编码 'cmd' 的 runShell）以及显式的 bash/zsh。
-      const posixShells: Record<string, string> = { bash: '/bin/bash', zsh: '/bin/zsh', sh: '/bin/sh' }
-      let shellPath: string
-      let shellArgs: string[]
-      if (isWin) {
-        if (shellType !== 'cmd' && shellType !== 'powershell') {
-          return { stdout: '', stderr: 'Unsupported shell type', exitCode: -1 }
-        }
-        const isPS = shellType === 'powershell'
-        shellPath = isPS ? 'powershell.exe' : 'cmd.exe'
-        // 强制 UTF-8 控制台代码页（仅 Windows）
-        const shellCmd = isPS
-          ? `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; chcp 65001 > $null; ${command} }`
-          : `chcp 65001 >nul 2>&1 && ${command}`
-        shellArgs = isPS ? ['-NoProfile', '-Command', shellCmd] : ['/c', shellCmd]
-      } else {
-        // macOS / Linux：cmd/powershell 在 POSIX 上不存在，统一兜底到 /bin/sh -c，
-        // 不注入任何 Windows 语法（chcp / >nul / & { }），与 executeCommand handler 保持一致。
-        shellPath = posixShells[shellType] || '/bin/sh'
-        shellArgs = ['-c', command]
-      }
+      const shell = resolveCommandShell(command, shellType)
+      if (!shell) return { stdout: '', stderr: 'Unsupported shell type', exitCode: -1 }
+      const { shellPath, shellArgs } = shell
       const MAX_BUFFER = 10 * 1024 * 1024
       // 可调超时：默认 120s，钳制到 1s ~ 600s（防误传导致永久挂起或秒杀正常命令）
       const TIMEOUT_MS = Math.min(Math.max(Number(timeoutMs) || 120_000, 1_000), 600_000)
@@ -1694,8 +1904,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
           clearTimeout(timer)
           if (forceTimer) clearTimeout(forceTimer)
           unregisterChild(sessionId, child)
-          const out = decodeOutput(Buffer.concat(stdoutChunks))
-          const err = decodeOutput(Buffer.concat(stderrChunks))
+          const out = decodeCommandOutput(Buffer.concat(stdoutChunks))
+          const err = decodeCommandOutput(Buffer.concat(stderrChunks))
           resolve({
             stdout: out.text,
             stderr: err.text,
@@ -2083,6 +2293,137 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // ── 会话存储（A3：SQLite 主引擎 + 旧 JSON 降级兜底，实现见 electron/db.ts）──
   // IPC 契约（db* handler 名称/参数/返回）与 JSON 时代完全一致，渲染层零感知。
   registerDbIpcHandlers(chatStore)
+  // 会话分叉：行级复制由存储引擎在单事务内完成；这里只补「快照正文复制到新会话目录」，
+  // 让分叉在源会话被截断/删除后仍能独立回滚文件。复制失败只记日志，不推翻已提交的分叉。
+  ipcMain.handle('dbForkSession', async (event, payload: unknown) => {
+    if (!event || event.sender !== mainWindow?.webContents) throw new Error('fork-local-only')
+    const request = payload as { sessionId?: unknown; anchorMessageId?: unknown; expectedHistoryVersion?: unknown }
+    if (typeof request?.sessionId !== 'string' || !request.sessionId) throw new Error('fork-invalid-source')
+    if (typeof request?.anchorMessageId !== 'string' || !request.anchorMessageId) throw new Error('fork-invalid-anchor')
+    const expectedHistoryVersion = typeof request.expectedHistoryVersion === 'string' ? request.expectedHistoryVersion : undefined
+    const newSessionId = makeForkSessionId()
+    const result = await chatStore.forkSession({
+      sourceSessionId: request.sessionId,
+      anchorMessageId: request.anchorMessageId,
+      newSessionId,
+      expectedHistoryVersion,
+    })
+    try {
+      await getCheckpointStore().copyRefs(request.sessionId, newSessionId, result.snapshotRefs)
+    } catch (error) {
+      console.error('[fork] snapshot copy failed（分叉已成立，仅文件回滚受影响）:', error)
+    }
+    return { sessionId: result.sessionId, anchorMessageId: result.anchorMessageId }
+  })
+  // ── 会话分享（handoff 第 7 项）──
+  // 所有者授权与只读访问是两套独立判定：
+  //  - 创建 / 列 / 撤销只认本机主窗口（远控视图整组在 REMOTE_INVOKE_BLOCKLIST 里）；
+  //  - 读取面只认分享令牌，且每次读正文、每次读附件都由分享服务重新判有效期与撤销状态。
+  // 收件人的公开只读面是 webui-server 里那条刻意不走 WebUI token 门的 /share/<token> 路由。
+  const shareService = createDesktopShareService({
+    storageDir: path.join(app.getPath('userData'), 'share-store'),
+    baseUrl: () => {
+      const status = getWebUIStatus()
+      if (!status.running || !status.url) return null
+      // 只取 origin：WebUI token 绝不能跟着分享链接一起流出去。
+      try {
+        return new URL(status.url).origin
+      } catch {
+        return null
+      }
+    },
+  })
+  setShareService(shareService)
+  const requireLocalShareCaller = (event: Electron.IpcMainInvokeEvent, channel: string): void => {
+    if (!event || event.sender !== mainWindow?.webContents) throw new Error(`${channel}-local-only`)
+  }
+  const rethrowShareError = (error: unknown): never => {
+    // IPC 只传 message：把稳定 code 与限额 issues 编进消息，渲染层按它出文案，不显示英文原文。
+    if (error instanceof ShareServiceError) {
+      throw new Error(`share-error:${error.code}:${JSON.stringify(error.issues)}`)
+    }
+    throw error
+  }
+  ipcMain.handle('shareCreate', async (event, payload: unknown) => {
+    requireLocalShareCaller(event, 'shareCreate')
+    const request = payload as { projection?: unknown; ttlMs?: unknown; mode?: unknown }
+    if (!isShareMode(request?.mode)) throw new Error('share-error:share-invalid-selection:[]')
+    const ttlMs = typeof request?.ttlMs === 'number' ? request.ttlMs : Number.NaN
+    try {
+      return await shareService.create({ projection: request?.projection, ttlMs, mode: request.mode })
+    } catch (error) {
+      return rethrowShareError(error)
+    }
+  })
+  ipcMain.handle('shareList', async (event) => {
+    requireLocalShareCaller(event, 'shareList')
+    return shareService.list()
+  })
+  ipcMain.handle('shareRevoke', async (event, shareId: unknown) => {
+    requireLocalShareCaller(event, 'shareRevoke')
+    if (typeof shareId !== 'string' || !shareId) throw new Error('share-error:share-not-found:[]')
+    try {
+      await shareService.revoke(shareId)
+    } catch (error) {
+      rethrowShareError(error)
+    }
+  })
+  ipcMain.handle('shareRead', async (event, token: unknown) => {
+    requireLocalShareCaller(event, 'shareRead')
+    if (typeof token !== 'string' || !token) throw new Error('share-error:share-not-found:[]')
+    try {
+      return await shareService.read(token)
+    } catch (error) {
+      return rethrowShareError(error)
+    }
+  })
+  ipcMain.handle('shareReadAttachment', async (event, token: unknown, attachmentId: unknown) => {
+    requireLocalShareCaller(event, 'shareReadAttachment')
+    if (typeof token !== 'string' || !token) throw new Error('share-error:share-not-found:[]')
+    if (typeof attachmentId !== 'string' || !attachmentId) throw new Error('share-error:share-attachment-missing:[]')
+    try {
+      const { entry, bytes } = await shareService.readAttachment(token, attachmentId)
+      return { entry, data: bytes.toString('base64') }
+    } catch (error) {
+      return rethrowShareError(error)
+    }
+  })
+  ipcMain.handle('shareImport', async (event, payload: unknown) => {
+    requireLocalShareCaller(event, 'shareImport')
+    const request = payload as { token?: unknown; confirmed?: unknown }
+    if (typeof request?.token !== 'string' || !request.token) throw new Error('share-error:share-not-found:[]')
+    // 收件人本人的显式确认：缺了它一律不写任何数据（服务侧再判一次）。
+    if (request.confirmed !== true) throw new Error('share-error:share-import-unconfirmed:[]')
+    // 新会话主键由主进程生成：调用方给什么都不能决定落库 id。
+    const sessionId = makeForkSessionId()
+    try {
+      return await shareService.importShare({
+        token: request.token,
+        confirmed: true,
+        sessionId,
+        target: {
+          createSession: (row) => chatStore.createSession(row),
+          writeMessages: (id, rows) => chatStore.compactMessages(id, rows),
+          deleteSession: (id) => chatStore.deleteSession(id),
+        },
+      })
+    } catch (error) {
+      return rethrowShareError(error)
+    }
+  })
+  // ── 工作区文件内容搜索（命令面板的文件结果）──
+  // 会读本机文件正文：远程视图一律 403（见 webui-server.ts 黑名单），且只接受主窗口调用。
+  ipcMain.handle('searchWorkspaceFiles', async (event, payload: unknown) => {
+    if (!event || event.sender !== mainWindow?.webContents) throw new Error('workspace-search-local-only')
+    const request = payload as { root?: unknown; query?: unknown; limit?: unknown }
+    if (typeof request?.root !== 'string' || !request.root) throw new Error('workspace-search-invalid-root')
+    if (typeof request?.query !== 'string') throw new Error('workspace-search-invalid-query')
+    return searchWorkspaceFiles({
+      root: request.root,
+      query: request.query,
+      limit: typeof request.limit === 'number' ? request.limit : 40,
+    })
+  })
   // 文件变更前快照仓库（消息撤回 / 改动回滚）：正文落 userData/checkpoints，
   // 索引随消息行持久化。必须先于 agent 宿主注册——宿主端口装配会直接取用。
   registerCheckpointIpcHandlers(app.getPath('userData'))
@@ -2093,6 +2434,10 @@ function registerIpcHandlers(chatStore: ChatStore) {
   void getWorkflowJournal().sweep()
   // Git 服务（编程模式：分支/审查/图谱）：只读+写操作两组通道，全部不对 WebUI 放行
   registerGitIpcHandlers()
+  // 每任务独立 Git worktree：创建/移除都在本机目录上跑 git，全部进远程黑名单；
+  // 启动后立刻复核全部记录（Git 登记 + 磁盘路径两头核实），不成立的一律标 failed。
+  registerGitWorktreeIpcHandlers(app.getPath('userData'))
+  void revalidateWorktreeRecordsOnStartup(app.getPath('userData'))
   // Agent 宿主（批次 B · P3）：装配主进程端口并注册 agent:command / agent:snapshot 通道。
   // 运行模式默认 renderer（P6 才切 main），故此处只挂通道，不改变现有渲染层驱动路径；
   // 桥接的 handler 查找是惰性的，放在这里不依赖其它 handler 已注册。
@@ -2469,6 +2814,11 @@ function registerIpcHandlers(chatStore: ChatStore) {
   })
   ipcMain.handle('agentBrowser:ready', () => isAgentBrowserReady())
 
+  // 内置浏览器设备预览与导出：只有 setViewport / capturePng / exportPdf 三个动作（入参白名单在
+  // src/lib/browser-viewport.ts），guest 必须是**调用窗口已登记**的那一个，导出路径只能来自保存对话框。
+  // 远程 / WebUI 调用没有 sender，handler 直接回 not_available（该通道同时在 REMOTE_INVOKE_BLOCKLIST 里）。
+  ipcMain.handle('browserViewport:action', (event, request: unknown) => runBrowserViewportAction(event, request))
+
   /**
    * 「AI 要用浏览器了，请把 Agent 浏览器标签打开」。
    *
@@ -2513,6 +2863,18 @@ function registerIpcHandlers(chatStore: ChatStore) {
     if (!mainWindow || mainWindow.isDestroyed()) return
     mainWindow.webContents.send('agentBrowser:operation', event)
   })
+
+  // 工作区目标注册表：只恢复「连接身份 + 目标路径 + 主机指纹」，凭据永远不在其中。
+  // 恢复出的目标一律是「已登记但未连接」——授权与连接都要在运行期重新确认。
+  try {
+    const store = readKvStore()
+    const raw = store['workspace-targets']
+    if (typeof raw === 'string') workspaceTargets.hydrate(JSON.parse(raw))
+    const sessionRaw = store['workspace-session-targets']
+    if (typeof sessionRaw === 'string') workspaceTargets.hydrateSessionTargets(JSON.parse(sessionRaw))
+  } catch (err) {
+    console.warn('[workspace-targets] restore skipped:', err)
+  }
 
   ipcMain.handle('kvGet', (_event, key: unknown): string | null => {
     if (typeof key !== 'string') return null
@@ -3933,6 +4295,7 @@ app.whenReady().then(async () => {
   const chatStore = await createChatStore({
     userDataDir: app.getPath('userData'),
     wasmBinary: loadSqlWasmBinary(),
+    onSessionDeleted: (id) => commandTasks.deleteSession(id),
   })
   chatStoreRef = chatStore
   console.log(`[db] chat store engine: ${chatStore.kind}`)
@@ -3942,6 +4305,35 @@ app.whenReady().then(async () => {
   // restore starts network reconnection in the background; this waits only for local state.
   await remoteRestorePromise
   createWindow()
+
+  // 崩溃恢复与退出确认：两者都必须在任何退出路径可能发生之前装好
+  installCrashRecovery({
+    getMainWindow: () => mainWindow,
+    reopenWindow: () => {
+      const win = mainWindow
+      if (win && !win.isDestroyed()) {
+        try {
+          win.webContents.reload()
+          return
+        } catch (error) {
+          console.error('[crash] reload failed, recreating the window:', error)
+        }
+      }
+      createWindow()
+    },
+    restartApp: () => {
+      app.relaunch()
+      app.quit()
+    },
+  })
+  installQuitGuard({
+    getMainWindow: () => mainWindow,
+    getSessionManager: () => (chatStoreRef ? getAgentSessionManager(chatStoreRef) : null),
+    isHostBusy: isAgentBusyNow,
+    isCrashLoop: isCrashLoopActive,
+    requestQuit: () => app.quit(),
+    persist: () => { chatStoreRef?.flush() },
+  })
 
   // Joule 账号：有 Key 时启动即刷一次模型+额度，之后 5 分钟刷额度、每小时刷模型
   jouleAccount.initJouleAccount({
@@ -3999,27 +4391,13 @@ app.whenReady().then(async () => {
     getRecentSessions: () => (recentSessionsProvider ? recentSessionsProvider() : Promise.resolve([])),
     isAgentBusy: isAgentBusyNow,
     requestQuit: () => {
+      markTrayQuit()
       isQuitting = true
       app.quit()
     },
-    confirmQuit: async (title, message) => {
-      const options: Electron.MessageBoxOptions = {
-        type: 'question',
-        buttons: ['Cancel', 'OK'],
-        defaultId: 1,
-        cancelId: 0,
-        title,
-        message,
-      }
-      try {
-        const result = mainWindow && !mainWindow.isDestroyed()
-          ? await dialog.showMessageBox(mainWindow, options)
-          : await dialog.showMessageBox(options)
-        return result.response === 1
-      } catch {
-        return false
-      }
-    },
+    // 托盘自带的那句「仍在执行」只按心跳判断，退出确认现在由 before-quit 按真实占用统一问一次，
+    // 这里放行避免同一件事弹两遍框
+    confirmQuit: async () => true,
   })
   // 托盘创建失败（如 Linux 无 StatusNotifierItem 宿主）：关闭行为自动降级为"直接退出"，
   // 因为 close 拦截里已用 isTrayAvailable() 短路，不会把用户关进看不见的窗口。
@@ -4064,6 +4442,8 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
+  // 崩溃恢复正在重建主窗口：此时「最后一个窗口关了」是假象，不能把应用带走
+  if (isCrashRecoveryActive()) return
   if (process.platform !== 'darwin') app.quit()
 })
 
@@ -4072,6 +4452,11 @@ app.on('window-all-closed', () => {
 // MCP 回收（限时 3s 兜底，防个别连接 close 挂死卡住退出），最后 app.exit 保证一定退出。
 app.on('before-quit', (event) => {
   event.preventDefault()
+  // 二次进入（确认后重新 app.quit() / 关闭流程重入）不得把回收流程再做一遍
+  if (isQuitPipelineStarted()) return
+  // 有任务且用户在场时先问一句；取消即什么都不动，任务继续跑
+  if (requestQuitConfirmation()) return
+  if (!beginQuitPipeline()) return
   // 真退出：置位后 close 拦截不再把窗口藏进托盘，并回收托盘图标与定时器
   isQuitting = true
   remoteAccessService?.dispose()
@@ -4085,16 +4470,21 @@ app.on('before-quit', (event) => {
   disposeComputerUseIndicator()
   disposeScreenAura()
   disposeComputerUseCursors()
-  disposeAllTerminals()
+  // 终端整体回收：确认退出时已经收过一遍，账本保证不重复杀
+  if (claimQuitReclaim('terminals')) disposeAllTerminals()
+  for (const accelerator of registeredGlobalShortcuts) {
+    try { globalShortcut.unregister(accelerator) } catch { /* 已失效的注册忽略 */ }
+  }
+  registeredGlobalShortcuts.clear()
   // IM 机器人：断掉长轮询与长连接、回收扫码会话。内部各步都有超时兜底，
   // 这里 fire-and-forget：真的卡住由末尾的 app.exit 收口，不能拖累退出流程。
   void disposeImBots()
   // A3：退出前强制落盘会话存储（SQLite 防抖未落的变更在此收口）
-  chatStoreRef?.flush()
+  if (claimQuitReclaim('persist')) chatStoreRef?.flush()
   void (async () => {
     try {
       await Promise.race([
-        mcpManager.disposeAll(),
+        Promise.allSettled([mcpManager.disposeAll(), claimQuitReclaim('command-tasks') ? commandTasks.dispose() : Promise.resolve()]),
         new Promise<void>((resolve) => { setTimeout(resolve, 3_000).unref() }),
       ])
     } catch {

@@ -7,11 +7,12 @@
  * 弹层向上展开（输入区贴着窗口底部），Escape / 外点关闭。
  */
 import { useEffect, useRef, useState } from 'react'
-import { Check, GitBranch, Loader2, Network, Plus } from 'lucide-react'
+import { Check, FolderGit2, GitBranch, Loader2, Network, Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
 import type { GitBranchListResult } from '../../types/ipc'
 import GitGraphDialog from './GitGraphDialog'
+import WorktreeDialog from './WorktreeDialog'
 import { emitGitRefresh, useGitStatus } from './use-git'
 
 export default function BranchSwitcher({ workDir }: { workDir?: string }) {
@@ -26,6 +27,7 @@ export default function BranchSwitcher({ workDir }: { workDir?: string }) {
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [showGraph, setShowGraph] = useState(false)
+  const [showWorktree, setShowWorktree] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -246,6 +248,17 @@ export default function BranchSwitcher({ workDir }: { workDir?: string }) {
                   <Network size={12} />
                   {t('git.openGraph')}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false)
+                    setShowWorktree(true)
+                  }}
+                  className="flex h-7 items-center gap-1.5 rounded-md3-sm px-2 text-[11px] text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer hover:text-dark-onSurface transition-colors"
+                >
+                  <FolderGit2 size={12} />
+                  {t('git.worktree.newTaskAction')}
+                </button>
               </div>
             )}
           </div>
@@ -253,6 +266,9 @@ export default function BranchSwitcher({ workDir }: { workDir?: string }) {
       )}
 
       {showGraph && workDir && <GitGraphDialog workDir={workDir} onClose={() => setShowGraph(false)} />}
+      {showWorktree && workDir && (
+        <WorktreeDialog mode="new-task" sourceDir={workDir} onClose={() => setShowWorktree(false)} />
+      )}
     </div>
   )
 }

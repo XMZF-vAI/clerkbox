@@ -12,6 +12,8 @@ import subprocess
 import sys
 import platform
 
+from office.soffice import clerkbox_tool
+
 
 def _run(cmd):
     try:
@@ -83,11 +85,16 @@ def main():
     osname = platform.system()
     print(f"docx-pro doctor  (OS: {osname})\n" + "-" * 40)
 
-    pandoc = bool(shutil.which("pandoc"))
+    # ClerkBox 官方管理版本优先；被用户禁用的工具一律报告为不可用（即使 PATH 里有）。
+    pandoc_path, pandoc_origin = clerkbox_tool("pandoc", ("pandoc",))
+    soffice_path, soffice_origin = clerkbox_tool("libreoffice", ("soffice", "libreoffice"))
+    pdftoppm_path, pdftoppm_origin = clerkbox_tool("poppler", ("pdftoppm",))
+
+    pandoc = bool(pandoc_path) and pandoc_origin != "disabled"
     node = bool(shutil.which("node"))
     npm_docx = _node_has_docx()
-    soffice = bool(shutil.which("soffice") or shutil.which("libreoffice"))
-    pdftoppm = bool(shutil.which("pdftoppm"))
+    soffice = bool(soffice_path) and soffice_origin != "disabled"
+    pdftoppm = bool(pdftoppm_path) and pdftoppm_origin != "disabled"
 
     def line(label, ok, hint_key=None, extra=""):
         mark = "OK " if ok else "-- "
@@ -98,11 +105,18 @@ def main():
             msg += f"\n       install: {hint(hint_key)}"
         print(msg)
 
-    line("pandoc", pandoc, "pandoc", _run(["pandoc", "--version"]) if pandoc else "")
+    def origin_note(origin):
+        if origin == "managed":
+            return "  (ClerkBox managed version)"
+        if origin == "disabled":
+            return "  (DISABLED by the user in ClerkBox settings)"
+        return ""
+
+    line("pandoc", pandoc, "pandoc", (_run([pandoc_path, "--version"]) if pandoc else "") + origin_note(pandoc_origin))
     line("node", node, None, _run(["node", "--version"]) if node else "")
     line("docx (npm global)", npm_docx, "docx-npm")
-    line("LibreOffice (soffice)", soffice, "soffice")
-    line("pdftoppm (poppler)", pdftoppm, "pdftoppm")
+    line("LibreOffice (soffice)", soffice, "soffice", origin_note(soffice_origin))
+    line("pdftoppm (poppler)", pdftoppm, "pdftoppm", origin_note(pdftoppm_origin))
 
     print("-" * 40)
     if pandoc:

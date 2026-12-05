@@ -12,8 +12,7 @@
  * v2 语义（对标 ZCode CreateWorkflow 的 backgrounded）：工具调用**立即返回**，
  * 脚本在后台跑（launchWorkflowRun），终态经 onSettle 回调由宿主注回——
  * 通知进 pendingSubagentNotifications 队列（与后台子代理同一信封），UI 尾巴
- * 落回工具结果，journal 落盘。resume-from-journal / Amend / hole / 保存复跑
- * 仍是三期。
+ * 落回工具结果，journal 落盘。
  */
 
 /** 脚本体积上限（ZCode 同款 512KB 收窄到 128KB——CB 单工具入参本就有截断） */
@@ -23,6 +22,7 @@ export const MAX_WORKFLOW_SCRIPT_BYTES = 128 * 1024
 export const STEP_EXCERPT_CHARS = 400
 
 import { escapeEnvelopeSpoofing, SYSTEM_INJECTION_DISCLAIMER } from './injection-hygiene'
+import { publishWorkflowArtifact, type WorkflowArtifact } from './workflow-artifacts'
 
 export type WorkflowRunStatus = 'running' | 'completed' | 'failed' | 'aborted'
 export type WorkflowStepStatus = 'running' | 'completed' | 'failed' | 'aborted'
@@ -36,6 +36,8 @@ export interface WorkflowStep {
   phase?: string
   /** 截断后的 prompt（簿记用；完整 prompt 已交给子代理） */
   prompt: string
+  /** 新记录按原脚本参数及本次出现次数复用已完成步骤。 */
+  cacheKey?: string
   agentId?: string
   status: WorkflowStepStatus
   /** 结果摘录（展示与报告用，400 字符） */
@@ -51,6 +53,12 @@ export interface WorkflowStep {
 export interface WorkflowPhase {
   name: string
   at: number
+}
+
+export interface WorkflowPendingInput {
+  id: string
+  label: string
+  description?: string
 }
 
 export interface WorkflowRun {
@@ -75,6 +83,14 @@ export interface WorkflowRun {
   script?: string
   /** 脚本入参（随 script 一起进 journal） */
   args?: Record<string, unknown>
+  workingDir?: string
+  inputValues?: Record<string, unknown>
+  pendingInputs?: WorkflowPendingInput[]
+  nextStepInstruction?: string
+  maxConcurrency?: number
+  artifacts?: WorkflowArtifact[]
+  amendedFrom?: string
+  supersededBy?: string
   /** 本 run 是从哪次 run 续跑来的（resume_workflow 的血缘） */
   resumedFrom?: string
 }
@@ -88,6 +104,7 @@ export interface WorkflowRun {
  */
 export interface WorkflowProgressSnapshot {
   runId: string
+  sessionId?: string
   name: string
   status: WorkflowRunStatus
   /** 已经发出的 phase 标记（声明序，允许重名） */
@@ -103,6 +120,10 @@ export interface WorkflowProgressSnapshot {
   }>
   startedAt: number
   updatedAt: number
+  pendingInputs?: WorkflowPendingInput[]
+  nextStepInstruction?: string
+  maxConcurrency?: number
+  artifacts?: WorkflowArtifact[]
 }
 
 // ── 运行注册表（进程内） ──────────────────────────────────────────
@@ -110,9 +131,56 @@ const MAX_RUNS = 100
 const runs = new Map<string, WorkflowRun>()
 /** 在跑的运行各自的停止开关：stopWorkflowRun / 会话级收敛都从这里拿 */
 const runControllers = new Map<string, AbortController>()
+const liveRuns = new Map<string, {
+  fillInput(id: string, value: unknown): boolean
+  instructNextStep(instruction: string): boolean
+  setConcurrency(maxConcurrency: number | null): boolean
+  done: Promise<void>
+  activeSteps: Set<Promise<string>>
+  startsAfter?: Promise<void>
+  stepCache?: Map<string, string>
+}>()
+const MAX_PENDING_INPUTS = 16
+const MAX_INPUT_VALUE_LENGTH = 16 * 1024
+const MAX_STEP_INSTRUCTION_LENGTH = 4000
+export const MAX_WORKFLOW_CONCURRENCY = 32
 
 export function getWorkflowRun(id: string): WorkflowRun | undefined {
   return runs.get(id)
+}
+
+function workflowProgress(run: WorkflowRun): WorkflowProgressSnapshot {
+  return {
+    runId: run.id,
+    sessionId: run.sessionId,
+    name: run.name,
+    status: run.status,
+    phases: run.phases.map((phase) => phase.name),
+    steps: run.steps.map(({ key, name, phase, status, startedAt, endedAt }) => ({
+      key, name, phase: phase ?? '', status, startedAt, endedAt,
+    })),
+    startedAt: run.startedAt,
+    updatedAt: Date.now(),
+    pendingInputs: run.pendingInputs?.map((input) => ({ ...input })),
+    nextStepInstruction: run.nextStepInstruction,
+    maxConcurrency: run.maxConcurrency,
+    artifacts: run.artifacts?.map((artifact) => ({
+      ...artifact,
+      versions: artifact.versions.map((version) => ({ ...version })),
+    })),
+  }
+}
+
+export function fillWorkflowInput(sessionId: string, runId: string, inputId: string, value: unknown): boolean {
+  return getWorkflowRun(runId)?.sessionId === sessionId && (liveRuns.get(runId)?.fillInput(inputId, value) ?? false)
+}
+
+export function setWorkflowNextStepInstruction(sessionId: string, runId: string, instruction: string): boolean {
+  return getWorkflowRun(runId)?.sessionId === sessionId && (liveRuns.get(runId)?.instructNextStep(instruction) ?? false)
+}
+
+export function setWorkflowConcurrency(sessionId: string, runId: string, maxConcurrency: number | null): boolean {
+  return getWorkflowRun(runId)?.sessionId === sessionId && (liveRuns.get(runId)?.setConcurrency(maxConcurrency) ?? false)
 }
 
 /** 最近优先的运行清单（供 get/list 类工具与调试） */
@@ -129,6 +197,7 @@ export function listRunningWorkflowRuns(sessionId: string): WorkflowRun[] {
 export function resetWorkflowRunsForTests(): void {
   runs.clear()
   runControllers.clear()
+  liveRuns.clear()
 }
 
 // ── 脚本校验 ──────────────────────────────────────────────────────
@@ -193,6 +262,8 @@ export interface WorkflowHostPort {
    * 宿主据此点亮运行看板；未装配时工作流行为与今天完全一致。
    */
   onProgress?(snapshot: WorkflowProgressSnapshot): void
+  /** 写入独立快照，允许重启后读取已有步骤、填入的参数和产物。 */
+  onCheckpoint?(run: WorkflowRun): void
   /**
    * 终态回调（可选，v2 后台语义）：run 落进 completed/failed/aborted 时调用一次。
    * 宿主据此注回通知、更新工具尾巴、落 journal。未装配时调用方自行 await。
@@ -205,33 +276,54 @@ export interface ExecuteWorkflowInput {
   name: string
   script: string
   args?: Record<string, unknown>
+  workingDir?: string
+  inputValues?: Record<string, unknown>
+  maxConcurrency?: number
   host: WorkflowHostPort
   /** 发起运行的工具调用 id（进 run 记录，journal 与尾巴更新用） */
   toolCallId?: string
   /** 承载工具调用的 assistant 消息 id（恢复时寻址） */
   assistantMessageId?: string
   /**
-   * 续跑缓存（resume_workflow）：键 = `phase|name|prompt`，值 = 上次已完成的
-   * 完整结果。命中即短路——不派发子代理、零 token，步骤记 cached 标记。
-   * 脚本改过一个字都会导致键不匹配 → 照常重跑（诚实的缓存失效）。
+   * 已完成步骤的结果缓存。阶段、名称、提示和同一调用的出现序号一致时复用。
    */
   stepCache?: Map<string, string>
   /** 血缘：本次 run 从哪次 run 续跑 */
   resumedFrom?: string
+  amendedFrom?: string
 }
 
-/** 续跑缓存的键（phase|name|prompt——脚本重放时同一逻辑步骤的稳定身份） */
+export interface AmendWorkflowRunOptions {
+  name?: string
+  script?: string
+  args?: Record<string, unknown>
+  maxConcurrency?: number | null
+  host: WorkflowHostPort
+  toolCallId?: string
+  assistantMessageId?: string
+}
+
+/** 阶段、名称和提示共同标识同一逻辑步骤。 */
 export function workflowStepCacheKey(phase: string | undefined, name: string, prompt: string): string {
-  return `${phase ?? ''}|${name}|${prompt}`
+  return JSON.stringify([phase ?? '', name, prompt])
+}
+
+function workflowStepCacheKeyAt(base: string, occurrences: Map<string, number>): string {
+  const count = (occurrences.get(base) ?? 0) + 1
+  occurrences.set(base, count)
+  return count === 1 ? base : JSON.stringify([base, count])
 }
 
 /** 从一次终态 run 构建续跑缓存（completed 步骤才有资格短路） */
 export function buildStepCacheFromRun(run: WorkflowRun, fullResults?: Record<string, string>): Map<string, string> {
   const cache = new Map<string, string>()
+  const occurrences = new Map<string, number>()
   for (const step of run.steps) {
+    const legacyBase = workflowStepCacheKey(step.phase, step.name, step.prompt)
+    const key = step.cacheKey ?? workflowStepCacheKeyAt(legacyBase, occurrences)
     if (step.status !== 'completed') continue
-    const full = fullResults?.[step.key] ?? step.excerpt
-    if (full) cache.set(workflowStepCacheKey(step.phase, step.name, step.prompt), full)
+    const full = fullResults?.[step.key] ?? step.result ?? step.excerpt
+    if (full !== undefined) cache.set(key, full)
   }
   return cache
 }
@@ -251,6 +343,14 @@ function safeText(value: unknown, limit: number): string {
  * 脚本错误不抛出——全部落在 run.status/error 上，调用方拿 run 出报告。
  */
 export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promise<WorkflowRun> {
+  return executeWorkflow(input)
+}
+
+async function executeWorkflow(
+  input: ExecuteWorkflowInput,
+  onRegister?: (run: WorkflowRun) => void,
+  startAfter?: Promise<void>,
+): Promise<WorkflowRun> {
   const run: WorkflowRun = {
     id: `wf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     sessionId: input.sessionId,
@@ -263,8 +363,12 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
     toolCallId: input.toolCallId,
     assistantMessageId: input.assistantMessageId,
     script: input.script,
-    args: input.args,
+    args: input.args ? structuredClone(input.args) : undefined,
+    workingDir: input.workingDir,
+    inputValues: input.inputValues ? structuredClone(input.inputValues) : undefined,
+    maxConcurrency: input.maxConcurrency,
     resumedFrom: input.resumedFrom,
+    amendedFrom: input.amendedFrom,
   }
   runs.set(run.id, run)
   while (runs.size > MAX_RUNS) {
@@ -277,102 +381,164 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
   }
 
   const aborted = () => input.host.signal?.aborted === true || abortSeen
+  const abortError = () => new Error('[aborted] 工作流已停止')
   // 宿主以 '[aborted]' 字面量回报子代理被停止（mainSpawnSubAgent 的中止哨兵）——
   // 它是比 signal 更早到达的停止信号，见到即记账，后续步骤不再派发
   let abortSeen = false
 
   /** 当前阶段名（phase() 声明序）；步骤派发时记进 step.phase，看板据此挂站 */
   let currentPhase = ''
+  const occurrences = new Map<string, number>()
+  let nextStepNumber = 0
+  const waitingInputs = new Map<string, {
+    promise: Promise<unknown>
+    resolve(value: unknown): void
+    reject(error: Error): void
+  }>()
+  const queuedAgents: Array<{ start(): void; cancel(error: Error): void }> = []
+  const activeSteps = new Set<Promise<string>>()
+  let activeAgents = 0
+  let resolveFinished!: () => void
+  const done = new Promise<void>((resolve) => { resolveFinished = resolve })
 
   /** 推一次快照。回调由宿主提供，出错绝不能反过来打断工作流 */
   const emitProgress = () => {
-    const onProgress = input.host.onProgress
-    if (!onProgress) return
     try {
-      onProgress({
-        runId: run.id,
-        name: run.name,
-        status: run.status,
-        phases: run.phases.map((phase) => phase.name),
-        steps: run.steps.map((step) => ({
-          key: step.key,
-          name: step.name,
-          phase: step.phase ?? '',
-          status: step.status,
-          startedAt: step.startedAt,
-          endedAt: step.endedAt,
-        })),
-        startedAt: run.startedAt,
-        updatedAt: Date.now(),
-      })
+      if (input.host.onCheckpoint) input.host.onCheckpoint(structuredClone(run))
     } catch {
-      // 看板故障不影响编排
+      // 持久化或看板故障不影响编排
     }
+    try {
+      if (input.host.onProgress) input.host.onProgress(workflowProgress(run))
+    } catch {
+      // 同上
+    }
+  }
+
+  const cancelWaiting = (error: Error) => {
+    if (run.pendingInputs?.length) {
+      run.pendingInputs = undefined
+      for (const pending of waitingInputs.values()) pending.reject(error)
+      waitingInputs.clear()
+    }
+    for (const queued of queuedAgents.splice(0)) queued.cancel(error)
+  }
+  let rejectStart: ((error: Error) => void) | undefined
+  const onAbort = () => {
+    rejectStart?.(abortError())
+    cancelWaiting(abortError())
+    emitProgress()
+  }
+  input.host.signal?.addEventListener('abort', onAbort, { once: true })
+
+  const hasCapacity = () => activeAgents < (run.maxConcurrency ?? Infinity)
+  const startQueuedAgents = () => {
+    while (!aborted() && run.status === 'running' && hasCapacity() && queuedAgents.length) {
+      activeAgents++
+      queuedAgents.shift()!.start()
+    }
+  }
+
+  liveRuns.set(run.id, {
+    done,
+    activeSteps,
+    startsAfter: startAfter,
+    stepCache: input.stepCache,
+    fillInput: (id, value) => {
+      const pending = waitingInputs.get(id)
+      if (!pending || aborted() || run.status !== 'running') return false
+      let parsed: unknown
+      try {
+        const serialized = JSON.stringify(value)
+        if (!serialized || serialized.length > MAX_INPUT_VALUE_LENGTH) return false
+        parsed = JSON.parse(serialized)
+      } catch {
+        return false
+      }
+      run.inputValues = { ...run.inputValues, [id]: parsed }
+      waitingInputs.delete(id)
+      run.pendingInputs = run.pendingInputs?.filter((item) => item.id !== id)
+      pending.resolve(structuredClone(parsed))
+      emitProgress()
+      return true
+    },
+    instructNextStep: (instruction) => {
+      if (aborted() || run.status !== 'running' || typeof instruction !== 'string') return false
+      const value = instruction.trim()
+      if (!value || value.length > MAX_STEP_INSTRUCTION_LENGTH) return false
+      run.nextStepInstruction = value
+      emitProgress()
+      return true
+    },
+    setConcurrency: (maxConcurrency) => {
+      if (aborted() || run.status !== 'running') return false
+      if (maxConcurrency !== null && (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > MAX_WORKFLOW_CONCURRENCY)) {
+        return false
+      }
+      run.maxConcurrency = maxConcurrency ?? undefined
+      startQueuedAgents()
+      emitProgress()
+      return true
+    },
+  })
+  onRegister?.(run)
+
+  const readInput = (name: unknown, label: unknown, description: unknown, useLaunchValue: boolean): Promise<unknown> => {
+    if (aborted() || run.status !== 'running') throw abortError()
+    if (typeof name !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(name)) {
+      throw new Error('工作流参数名须以字母或下划线开头，长度不得超过 64 个字符')
+    }
+    if (useLaunchValue && run.args && Object.hasOwn(run.args, name)) return Promise.resolve(structuredClone(run.args[name]))
+    if (run.inputValues && Object.hasOwn(run.inputValues, name)) return Promise.resolve(structuredClone(run.inputValues[name]))
+    const waiting = waitingInputs.get(name)
+    if (waiting) return waiting.promise
+    if (waitingInputs.size >= MAX_PENDING_INPUTS) throw new Error('工作流待补参数已达上限')
+
+    let resolve!: (value: unknown) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<unknown>((accept, deny) => { resolve = accept; reject = deny })
+    void promise.catch(() => undefined)
+    waitingInputs.set(name, { promise, resolve, reject })
+    run.pendingInputs = [...run.pendingInputs ?? [], {
+      id: name,
+      label: safeText(label, 80).trim() || name,
+      description: safeText(description, 400).trim() || undefined,
+    }]
+    emitProgress()
+    return promise
   }
 
   const facade = {
     /** 派发一个子代理并等它完成，返回结果正文 */
     agent: async (name: unknown, prompt: unknown): Promise<string> => {
-      const stepName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : `步骤 ${run.steps.length + 1}`
+      const stepNumber = ++nextStepNumber
+      const stepPhase = currentPhase
+      const stepName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : '步骤 ' + stepNumber
       const stepPrompt = typeof prompt === 'string' ? prompt : safeText(prompt, 4000)
-      if (!stepPrompt.trim()) {
-        throw new Error(`agent("${stepName}") 的 prompt 是空的——子代理看不到主对话，prompt 必须自带全部上下文`)
+      if (aborted() || run.status !== 'running') throw abortError()
+      if (hasCapacity()) {
+        activeAgents++
+      } else {
+        await new Promise<void>((start, cancel) => queuedAgents.push({ start, cancel }))
       }
-      if (aborted()) throw new Error('[aborted] 会话已停止')
-      // 续跑短路：同一逻辑步骤（phase|name|prompt 全同）在上次 run 已完成 →
-      // 直接复用 journal 里的结果，不派发子代理（零 token）。脚本改过一个字
-      // 键就不匹配，缓存自动失效照常重跑——诚实优先。
-      const cacheHit = input.stepCache?.get(workflowStepCacheKey(currentPhase, stepName, stepPrompt))
-      if (cacheHit !== undefined) {
-        const step: WorkflowStep = {
-          key: `step-${run.steps.length + 1}`,
-          name: stepName,
-          agentType: 'general',
-          phase: currentPhase,
-          prompt: stepPrompt.slice(0, 2000),
-          status: 'completed',
-          cached: true,
-          excerpt: cacheHit.slice(0, STEP_EXCERPT_CHARS),
-          result: cacheHit.slice(0, RESUME_RESULT_CAP),
-          startedAt: Date.now(),
-          endedAt: Date.now(),
-        }
-        run.steps.push(step)
-        emitProgress()
-        return cacheHit
-      }
-      const step: WorkflowStep = {
-        key: `step-${run.steps.length + 1}`,
-        name: stepName,
-        agentType: 'general',
-        phase: currentPhase,
-        prompt: stepPrompt.slice(0, 2000),
-        status: 'running',
-        startedAt: Date.now(),
-      }
-      run.steps.push(step)
-      emitProgress()
+      let step: Promise<string> | undefined
       try {
-        // signal 透传给宿主：停止工作流时要能掐断**在飞**的子代理，而不只是挡住下一步
-        const { result, agentId } = await input.host.runAgent({ name: stepName, prompt: stepPrompt, agentType: step.agentType, signal: input.host.signal })
-        if (result === '[aborted]') {
-          abortSeen = true
-          throw new Error('[aborted] 会话已停止')
-        }
-        step.status = 'completed'
-        step.endedAt = Date.now()
-        step.agentId = agentId ?? undefined
-        step.excerpt = result.slice(0, STEP_EXCERPT_CHARS)
-        step.result = result.slice(0, RESUME_RESULT_CAP)
-        emitProgress()
-        return result
-      } catch (e) {
-        step.status = aborted() ? 'aborted' : 'failed'
-        step.endedAt = Date.now()
-        step.excerpt = e instanceof Error ? e.message.slice(0, STEP_EXCERPT_CHARS) : String(e).slice(0, STEP_EXCERPT_CHARS)
-        emitProgress()
-        throw e
+        if (aborted() || run.status !== 'running') throw abortError()
+        step = runStep('step-' + stepNumber, stepPhase, stepName, stepPrompt)
+        activeSteps.add(step)
+        return await step
+      } finally {
+        if (step) activeSteps.delete(step)
+        activeAgents--
+        startQueuedAgents()
       }
+    },
+    input: (id: unknown, label?: unknown, description?: unknown) => readInput(id, label, description, true),
+    hole: (id: unknown, label?: unknown, description?: unknown) => readInput(id, label, description, false),
+    publishArtifact: (artifact: unknown) => {
+      if (aborted() || run.status !== 'running') throw abortError()
+      run.artifacts = publishWorkflowArtifact(run.artifacts ?? [], artifact)
+      emitProgress()
     },
     /** 并行派发：parallel([() => agent(...), () => agent(...)])，全部完成后一起返回 */
     parallel: async (fns: unknown): Promise<unknown[]> => {
@@ -390,27 +556,107 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
     },
     /** 阶段标记：写给用户看的进度锚点 */
     phase: (name: unknown): void => {
+      if (aborted() || run.status !== 'running') throw abortError()
       currentPhase = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : `阶段 ${run.phases.length + 1}`
       run.phases.push({ name: currentPhase, at: Date.now() })
       emitProgress()
     },
     /** 进度行（进 run.logs，终态报告附带） */
     log: (msg: unknown): void => {
+      if (aborted() || run.status !== 'running') throw abortError()
       run.logs.push(safeText(msg, 200))
     },
+  }
+
+  async function runStep(stepKey: string, stepPhase: string, stepName: string, stepPrompt: string): Promise<string> {
+    if (!stepPrompt.trim()) {
+      throw new Error(`agent("${stepName}") 的 prompt 是空的——子代理看不到主对话，prompt 必须自带全部上下文`)
+    }
+    const baseKey = workflowStepCacheKey(stepPhase, stepName, stepPrompt)
+    const key = workflowStepCacheKeyAt(baseKey, occurrences)
+    const cacheHit = input.stepCache?.get(key)
+    if (cacheHit !== undefined) {
+      const step: WorkflowStep = {
+        key: stepKey,
+        name: stepName,
+        agentType: 'general',
+        phase: stepPhase,
+        prompt: stepPrompt.slice(0, 2000),
+        cacheKey: key,
+        status: 'completed',
+        cached: true,
+        excerpt: cacheHit.slice(0, STEP_EXCERPT_CHARS),
+        result: cacheHit.slice(0, RESUME_RESULT_CAP),
+        startedAt: Date.now(),
+        endedAt: Date.now(),
+      }
+      run.steps.push(step)
+      emitProgress()
+      return cacheHit
+    }
+    const instruction = run.nextStepInstruction
+    run.nextStepInstruction = undefined
+    const effectivePrompt = instruction
+      ? `${stepPrompt}\n\n[工作流用户补充指令]\n${instruction}`
+      : stepPrompt
+    const step: WorkflowStep = {
+      key: stepKey,
+      name: stepName,
+      agentType: 'general',
+      phase: stepPhase,
+      prompt: effectivePrompt.slice(0, 2000),
+      cacheKey: key,
+      status: 'running',
+      startedAt: Date.now(),
+    }
+    run.steps.push(step)
+    emitProgress()
+    try {
+      // signal 透传给宿主：停止工作流时要能掐断**在飞**的子代理，而不只是挡住下一步
+      const { result, agentId } = await input.host.runAgent({ name: stepName, prompt: effectivePrompt, agentType: step.agentType, signal: input.host.signal })
+      if (run.status !== 'running') throw abortError()
+      if (result === '[aborted]') {
+        abortSeen = true
+      }
+      if (aborted()) throw abortError()
+      step.status = 'completed'
+      step.endedAt = Date.now()
+      step.agentId = agentId ?? undefined
+      step.excerpt = result.slice(0, STEP_EXCERPT_CHARS)
+      step.result = result.slice(0, RESUME_RESULT_CAP)
+      emitProgress()
+      return result
+    } catch (e) {
+      if (run.status !== 'running') throw e
+      step.status = aborted() ? 'aborted' : 'failed'
+      step.endedAt = Date.now()
+      step.excerpt = e instanceof Error ? e.message.slice(0, STEP_EXCERPT_CHARS) : String(e).slice(0, STEP_EXCERPT_CHARS)
+      emitProgress()
+      throw e
+    }
   }
 
   // 起跑即推一帧：确认卡上的空心图换成运行看板的那一刻，灯要先亮成"未到"
   emitProgress()
   try {
+    if (startAfter && !aborted()) {
+      const cancelled = new Promise<never>((_resolve, reject) => { rejectStart = reject })
+      try {
+        await Promise.race([startAfter, cancelled])
+      } finally {
+        rejectStart = undefined
+      }
+    }
+    if (aborted()) throw abortError()
     // 脚本以裸标识符使用 facade（agent/parallel/phase/log）——先解构再进入脚本体，
     // 「写脚本的人不该知道 ctx 这个实现细节」
     const factory = new Function(
       'ctx',
       'args',
-      `"use strict";\nconst { agent, parallel, phase, log } = ctx;\nreturn (async () => {\n${input.script}\n})()`,
+      `"use strict";\nconst { agent, parallel, phase, log, input, hole, publishArtifact } = ctx;\nreturn (async () => {\n${input.script}\n})()`,
     )
-    const value: unknown = await (factory as (ctx: unknown, args: unknown) => Promise<unknown>)(facade, input.args ?? {})
+    const value: unknown = await (factory as (ctx: unknown, args: unknown) => Promise<unknown>)(facade, structuredClone(run.args ?? {}))
+    if (aborted()) throw abortError()
     run.result = safeText(value, 8000)
     run.status = 'completed'
   } catch (e) {
@@ -419,6 +665,9 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
     run.error = message.slice(0, 2000)
   } finally {
     run.endedAt = Date.now()
+    input.host.signal?.removeEventListener('abort', onAbort)
+    liveRuns.delete(run.id)
+    cancelWaiting(new Error('工作流已经结束'))
     // 收尾：仍在 running 的步骤（脚本抛错时未走到赋值）按运行终态归档
     for (const step of run.steps) {
       if (step.status === 'running') {
@@ -435,6 +684,7 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
     } catch {
       /* 注回失败只影响展示，工作流本身已闭环 */
     }
+    resolveFinished()
   }
   return run
 }
@@ -451,28 +701,61 @@ export async function executeWorkflowScript(input: ExecuteWorkflowInput): Promis
  * （run 创建 + 注册表写入）在首个 await 之前同步完成，所以下方必然查得到。
  */
 export function launchWorkflowRun(input: ExecuteWorkflowInput): WorkflowRun {
+  return launchWorkflow(input)
+}
+
+function launchWorkflow(input: ExecuteWorkflowInput, startAfter?: Promise<void>): WorkflowRun {
   const controller = new AbortController()
-  const host: WorkflowHostPort = {
-    ...input.host,
-    signal: controller.signal,
-    onSettle: (run) => {
-      runControllers.delete(run.id)
-      input.host.onSettle?.(run)
-    },
-  }
-  void executeWorkflowScript({ ...input, host })
-  const started = listWorkflowRuns(input.sessionId).find(
-    (r) => r.toolCallId === input.toolCallId && r.status === 'running',
-  )
+  const host = { ...input.host, signal: controller.signal }
+  let started: WorkflowRun | undefined
+  void executeWorkflow({ ...input, host }, (run) => {
+    started = run
+    runControllers.set(run.id, controller)
+  }, startAfter)
   if (!started) throw new Error('workflow launch failed: run not registered')
-  runControllers.set(started.id, controller)
   return started
+}
+
+/** 修订运行使用新 ID，沿用已匹配的结果，并等旧运行收尾释放正在执行的步骤。 */
+export function amendWorkflowRun(sessionId: string, runId: string, changes: AmendWorkflowRunOptions): WorkflowRun {
+  const previous = getWorkflowRun(runId)
+  const controller = runControllers.get(runId)
+  const active = liveRuns.get(runId)
+  if (!previous || previous.sessionId !== sessionId || !controller || !active ||
+      controller.signal.aborted || previous.status !== 'running' || previous.supersededBy) {
+    throw new Error('工作流已结束或不属于当前会话')
+  }
+  const script = changes.script ?? previous.script ?? ''
+  const check = checkWorkflowScript(script)
+  if (!check.ok) throw new Error(check.issues.join('\n'))
+  const maxConcurrency = changes.maxConcurrency === undefined ? previous.maxConcurrency : changes.maxConcurrency ?? undefined
+  if (maxConcurrency !== undefined && (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > MAX_WORKFLOW_CONCURRENCY)) {
+    throw new Error('无效的工作流并发上限')
+  }
+  const stopped = Promise.allSettled([active.startsAfter, active.done, ...active.activeSteps]).then(() => undefined)
+  const next = launchWorkflow({
+    sessionId,
+    name: changes.name?.trim() || previous.name,
+    script,
+    args: changes.args ?? previous.args,
+    workingDir: previous.workingDir,
+    inputValues: previous.inputValues,
+    maxConcurrency,
+    host: changes.host,
+    toolCallId: changes.toolCallId,
+    assistantMessageId: changes.assistantMessageId,
+    stepCache: new Map([...(active.stepCache ?? []), ...buildStepCacheFromRun(previous)]),
+    amendedFrom: previous.id,
+  }, stopped)
+  previous.supersededBy = next.id
+  controller.abort()
+  return next
 }
 
 /** 停止单个运行：掐断在飞子代理 + 阻止后续派发；归档由执行侧 finally 完成 */
 export function stopWorkflowRun(runId: string): boolean {
   const controller = runControllers.get(runId)
-  if (!controller) return false
+  if (!controller || controller.signal.aborted) return false
   controller.abort(new Error('[aborted] 工作流已被用户停止'))
   return true
 }
@@ -564,7 +847,7 @@ export function collectResumeResults(run: WorkflowRun): Record<string, string> {
   for (const step of run.steps) {
     if (step.status !== 'completed') continue
     const full = step.result ?? step.excerpt
-    if (full) out[step.key] = full.slice(0, RESUME_RESULT_CAP)
+    if (full !== undefined) out[step.key] = full.slice(0, RESUME_RESULT_CAP)
   }
   return out
 }
@@ -576,6 +859,8 @@ export function encodeWorkflowRunTail(run: WorkflowRun): string {
     name: run.name,
     status: run.status,
     resumedFrom: run.resumedFrom,
+    amendedFrom: run.amendedFrom,
+    supersededBy: run.supersededBy,
     phases: run.phases.map((p) => p.name),
     durationMs: run.endedAt ? run.endedAt - run.startedAt : undefined,
     error: run.error,
@@ -607,6 +892,8 @@ export interface WorkflowRunTail {
   error?: string
   result?: string
   resumedFrom?: string
+  amendedFrom?: string
+  supersededBy?: string
   steps: Array<{ key: string; name: string; phase?: string; status: WorkflowStepStatus; agentId?: string; excerpt?: string; durationMs?: number; cached?: boolean }>
 }
 

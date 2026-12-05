@@ -7,6 +7,7 @@
  * 组身份锚定首个工具调用 id：流式追加只更新 children，不重建组件（展开态不丢）。
  */
 import type { Message, StreamingToolCall, ToolCall, ToolResult } from '../../types/agent'
+import { commandTaskIdFromResult } from '../../lib/command-task-notices'
 import { isRenderedByUnifiedEntry } from './tool-renderers/resolveRenderer'
 
 export interface ToolRowItem {
@@ -178,6 +179,12 @@ export function isThinkingActive(message: Message): boolean {
   )
 }
 
+function groupedToolFamily({ call, result }: ToolRowItem): 'explore' | 'execute' | null {
+  if (call.name === 'execute_command' && (call.arguments.run_in_background === true || commandTaskIdFromResult(result))) return null
+  if (isExploreTool(call)) return 'explore'
+  return isExecuteTool(call) ? 'execute' : null
+}
+
 function groupConsecutiveTools(rows: StreamRow[]): StreamRow[] {
   const out: StreamRow[] = []
   let i = 0
@@ -188,7 +195,7 @@ function groupConsecutiveTools(rows: StreamRow[]): StreamRow[] {
       i += 1
       continue
     }
-    const family = isExploreTool(row.item.call) ? 'explore' : isExecuteTool(row.item.call) ? 'execute' : null
+    const family = groupedToolFamily(row.item)
     if (!family) {
       out.push(row)
       i += 1
@@ -199,7 +206,7 @@ function groupConsecutiveTools(rows: StreamRow[]): StreamRow[] {
     while (i < rows.length) {
       const next = rows[i]!
       if (next.kind !== 'tool') break
-      const nextFamily = isExploreTool(next.item.call) ? 'explore' : isExecuteTool(next.item.call) ? 'execute' : null
+      const nextFamily = groupedToolFamily(next.item)
       if (nextFamily !== family) break
       group.push(next.item)
       i += 1

@@ -54,6 +54,29 @@ export function assertRemoteActive(principal: RemotePrincipal): void {
   if (!principal.isActive()) throw new Error('remote-disconnected')
 }
 
+/**
+ * 设备配对与工作区目标是两条独立的轴：
+ * 配对决定**谁操控宿主**，WorkspaceTarget 决定**任务在哪里运行**。
+ *
+ * 这条守卫把第二轴彻底挡在远控面之外：远程请求既不能选择工作区目标，
+ * 也永远拿不到「因为选了某个目标而多出来的权限」。目标授权只在桌面主窗口上做。
+ */
+const WORKSPACE_TARGET_METHODS = new Set([
+  'workspaceListTargets', 'workspaceAuthorizeTarget', 'workspaceRevokeTarget',
+  'workspaceTargetCapabilities', 'workspaceSetSessionTarget', 'workspaceProbeHostKey',
+])
+const WORKSPACE_TARGET_ARG_KEYS = new Set(['targetId', 'workspaceTargetId', 'workspaceTarget', 'target'])
+
+export function assertNoWorkspaceTargetSelection(method: string, args: readonly unknown[]): void {
+  if (WORKSPACE_TARGET_METHODS.has(method)) throw new Error('remote-workspace-target-forbidden')
+  for (const arg of args) {
+    if (!arg || typeof arg !== 'object' || Array.isArray(arg)) continue
+    for (const key of Object.keys(arg as Record<string, unknown>)) {
+      if (WORKSPACE_TARGET_ARG_KEYS.has(key)) throw new Error('remote-workspace-target-forbidden')
+    }
+  }
+}
+
 function inside(root: string, target: string): boolean {
   const relative = path.relative(root, target)
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
@@ -200,6 +223,8 @@ export function createRemoteHostDispatcher({ store, manager, handlers = handlerR
     const rows = await store.getAllSessions()
     const allowed: Row[] = []
     for (const row of rows) {
+      // 归档会话不进远控列表：归档的语义就是从日常入口隐退，远程视图同样只列活动会话
+      if (typeof row.archived_at === 'number') continue
       const dir = row.working_dir || row.default_work_dir
       if (typeof dir !== 'string' && principal.scope !== 'desktop') continue
       try {
@@ -401,6 +426,7 @@ export function createRemoteHostDispatcher({ store, manager, handlers = handlerR
   async function invoke(principal: RemotePrincipal, method: string, args: unknown[] = []): Promise<unknown> {
     notePrincipal(principal)
     if (!Array.isArray(args) || args.length > 8) throw new Error('remote-invalid-arguments')
+    assertNoWorkspaceTargetSelection(method, args)
     switch (method) {
       case 'remote:bootstrap': return bootstrap(principal)
       case 'agent:host-mode': return 'main'
@@ -514,6 +540,18 @@ export function createRemoteHostDispatcher({ store, manager, handlers = handlerR
         await requireSession(principal, args[0])
         assertRemoteActive(principal)
         return store.updateSessionTitle(identifier(args[0]), string(args[1], 240, true), Date.now())
+      }
+      case 'listCommandTasks':
+      case 'stopCommandTask': {
+        if (principal.scope !== 'desktop') throw new Error('remote-forbidden-method')
+        const stopping = method === 'stopCommandTask'
+        if (args.length !== (stopping ? 2 : 1)) throw new Error('remote-invalid-arguments')
+        if (stopping) requireControl(principal)
+        const session = await requireSession(principal, args[0])
+        const handler = handlers.get(method)
+        if (!handler) throw new Error('remote-method-unavailable')
+        assertRemoteActive(principal)
+        return stopping ? handler(null, session.id, identifier(args[1])) : handler(null, session.id)
       }
       case 'agent:command': {
         const command = await parseCommand(principal, args[0])

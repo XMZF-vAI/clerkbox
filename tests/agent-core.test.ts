@@ -657,7 +657,7 @@ describe('runReactLoop · harness 兼容模式', () => {
     expect(systems.join('\n')).toContain('## Current Working Directory')
     expect(systems.join('\n')).toContain('## Environment')
     // 工具定义按模式取（注册表里做描述覆盖，工具名与实现不变）
-    expect(tools.definitions).toHaveBeenCalledWith('zcode')
+    expect(tools.definitions).toHaveBeenCalledWith('zcode', true)
   })
 
   it('default 档：不出现任何兼容模式的静态段', async () => {
@@ -723,7 +723,8 @@ describe('runReactLoop · 权限与运行时防护', () => {
         args: expect.objectContaining({ command: 'rm -rf /tmp/x' }),
         reason: 'dangerous-command',
         risk: 'dangerous',
-      })
+      }),
+      expect.any(AbortSignal)
     )
     const [request] = permission.confirm.mock.calls[0]
     // 命令原文不靠已渲染文案传递（测试环境里 i18n 未装载资源，只能断言结构字段）：

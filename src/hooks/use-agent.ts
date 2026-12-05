@@ -12,6 +12,7 @@ import { useChatStore, getSessionAbortController, setSessionAbortController, pre
 import { useTokenUsageStore } from '../stores/token-usage-store'
 import { useSkillsStore } from '../stores/skills-store'
 import { toolRegistry } from '../lib/tool-registry'
+import { emitSessionHook } from '../lib/session-hook-emit'
 import { ipc } from '../lib/ipc-client'
 import { buildMemoryPrompt } from '../lib/memory'
 import { compactConversation, findKeepBoundaryIndex } from '../lib/compact'
@@ -21,7 +22,7 @@ import { SYSTEM_PROMPT } from '../lib/prompts'
 import { findAgent } from '../lib/agent-registry'
 import { useAgentRunsStore } from '../stores/agent-runs-store'
 import { useWorkflowRunsStore } from '../stores/workflow-runs-store'
-import { requestLocalPermission, cancelLocalPermissions } from '../stores/permission-store'
+import { requestLocalPermission } from '../stores/permission-store'
 import { agentClient } from '../lib/agent-client'
 import { hostQueue } from '../lib/host-queue'
 import { useShallow } from 'zustand/react/shallow'
@@ -33,11 +34,12 @@ import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from 
 import { useInteractiveStore, useTodoStore } from '../stores/interactive-store'
 import { useGoalStore } from '../stores/goal-store'
 import { buildRelevantSkillReminder } from '../lib/skill-matcher'
-import { makeId, runReactLoop } from '../agent-core/loop'
+import { approveManagedWorkflow, createManagedWorkflowHost, getWorkingDir, makeId, runReactLoop } from '../agent-core/loop'
 import { saveFileMutation } from '../lib/checkpoint-recorder'
 import { SessionContextStore } from '../agent-core/session-context'
-import type { AgentPorts } from '../agent-core/ports'
-import { abortWorkflowRunsForSession, parseWorkflowRunTail, type WorkflowRun } from '../lib/workflow-runtime'
+import type { AgentPorts, AgentSettings } from '../agent-core/ports'
+import { abortWorkflowRunsForSession, getWorkflowRun, parseWorkflowRunTail, type WorkflowRun } from '../lib/workflow-runtime'
+import { manageWorkflow, readWorkflowManagement, type WorkflowManagementList, type WorkflowManagementOperation, type WorkflowManagementResult } from '../lib/workflow-tools'
 import { formatWorkflowRunReport, encodeWorkflowRunTail } from '../lib/workflow-runtime'
 import { getRemoteConnection, isCloudRemoteMode } from '../remote/browser'
 
@@ -58,19 +60,21 @@ function hostRejectionText(error?: string): string {
 export interface SessionAgentEntry {
   manualCompact: (instructions?: string) => Promise<boolean>
   getUsage: (messages: Message[]) => ContextUsageInfo
+  listWorkflows: () => Promise<WorkflowManagementList>
+  manageWorkflow: (operation: WorkflowManagementOperation) => Promise<WorkflowManagementResult>
+  getSettings: () => AgentSettings
 }
 const sessionAgentRegistry = new Map<string, SessionAgentEntry>()
 const queuedSendInFlight = new Set<string>()
 
-function abortRendererSession(sessionId: string): void {
-  getSessionAbortController(sessionId)?.abort()
+function abortRendererSession(sessionId: string, controller = getSessionAbortController(sessionId)): void {
+  controller?.abort()
   abortWorkflowRunsForSession(sessionId)
   void ipc.cancelSessionCommands(sessionId).catch(() => undefined)
   const chat = useChatStore.getState()
   chat.setStreaming(false, sessionId)
   chat.setSessionStatus(sessionId, null)
   useInteractiveStore.getState().cancelQuestion(sessionId)
-  cancelLocalPermissions(sessionId)
 }
 export function getSessionAgent(sessionId: string | null | undefined): SessionAgentEntry | undefined {
   return sessionId ? sessionAgentRegistry.get(sessionId) : undefined
@@ -186,8 +190,18 @@ export function useAgent(sessionId: string) {
       ),
     },
     tools: {
-      definitions: (harnessMode) => toolRegistry.getDefinitionsForMode(harnessMode),
-      execute: (name, args, ctx) => toolRegistry.execute(name, args, ctx),
+      definitions: (harnessMode, allowBackgroundCommands) => toolRegistry.getDefinitionsForMode(harnessMode, allowBackgroundCommands),
+      execute: (name, args, ctx) => {
+        const hookContext = {
+          sessionId: ctx?.sessionId ?? sessionId,
+          toolName: name,
+          workingDir: ctx?.workingDir ?? '',
+        }
+        emitSessionHook('tool.before', hookContext)
+        return toolRegistry
+          .execute(name, args, ctx)
+          .finally(() => emitSessionHook('tool.after', hookContext))
+      },
       findAgent: (agentType, workingDir) => findAgent(agentType, workingDir),
     },
     store: {
@@ -226,9 +240,8 @@ export function useAgent(sessionId: string) {
       // 对话内确认：所有权限 reason 统一挂进 permission-store 的本地待批队列，
       // 由 PermissionApprovalCard 渲染同一张卡（富预览 / 写文件 diff / 流程图 /
       // 键盘 1/2/3）。用户点完 resolveLocalPermission 兑现 promise，loop 继续。
-      // 会话停止时 cancelLocalPermissions 会把挂起项兑现为拒绝，绝不把 loop 挂死。
-      confirmInChat: async (request) => {
-        return requestLocalPermission({ sessionId, requestId: makeId(), ...request })
+      confirmInChat: async (request, signal) => {
+        return requestLocalPermission({ sessionId, requestId: makeId(), ...request }, signal)
       },
     },
     ui: {
@@ -423,6 +436,11 @@ export function useAgent(sessionId: string) {
         ...(skills && skills.length > 0 ? { skills } : {}),
       }
       addMessage(sessionId, userMsg)
+      emitSessionHook('user.message.submitted', {
+        sessionId,
+        messageId: userMsg.id,
+        workingDir: useChatStore.getState().sessions.find((s) => s.id === sessionId)?.workingDir ?? '',
+      })
 
       // Get all messages for context.
       // addMessage 已同步把 userMsg 追加进会话，session.messages 里已包含它；
@@ -470,7 +488,8 @@ export function useAgent(sessionId: string) {
               notifyIfNotViewing(sessionId, 'done')
             }
             if (useChatStore.getState().sessionStatus[sessionId] !== 'error') {
-              scheduleQueuedFlush()
+              if (useChatStore.getState().queuedMessages[sessionId]?.length) scheduleQueuedFlush()
+              else ctx.requestWake?.()
             }
           }
         }
@@ -493,6 +512,7 @@ export function useAgent(sessionId: string) {
     window.setTimeout(() => {
       const state = useChatStore.getState()
       if (!state.sessions.some((s) => s.id === sessionId)) return
+      if (queuedSendInFlight.has(sessionId)) return
       if (state.streamingSessionIds.has(sessionId)) return
       if (getSessionAbortController(sessionId)) return
       if (state.compactingSessionIds.has(sessionId)) return
@@ -531,7 +551,8 @@ export function useAgent(sessionId: string) {
         if (!useChatStore.getState().queuedMessages[sessionId]?.some((queued) => queued.id === item.id)) return false
         const ctrl = getSessionAbortController(sessionId)
         if (ctrl) {
-          abortRendererSession(sessionId)
+          contextsRef.current.peek(sessionId)?.promoteForegroundSubagents(ctrl)
+          abortRendererSession(sessionId, ctrl)
           // 等旧 run 收尾释放 controller（abort 后流式立刻抛错，通常 <300ms；5s 兜底）
           for (let i = 0; i < 100; i++) {
             if (!getSessionAbortController(sessionId)) break
@@ -711,9 +732,28 @@ export function useAgent(sessionId: string) {
 
   // 注册到模块级注册表（切换会话/卸载时清理），供 TitleBar 的上下文用量面板调用
   useEffect(() => {
-    sessionAgentRegistry.set(sessionId, { manualCompact, getUsage: getContextUsage })
+    sessionAgentRegistry.set(sessionId, {
+      manualCompact,
+      getUsage: getContextUsage,
+      listWorkflows: () => readWorkflowManagement(sessionId, getWorkingDir(makePorts(), contextsRef.current.get(sessionId))),
+      getSettings: () => makePorts().settings,
+      manageWorkflow: (operation) => {
+        const ports = makePorts()
+        const ctx = contextsRef.current.get(sessionId)
+        const available = () => useChatStore.getState().sessions.some((session) => session.id === sessionId)
+        const provider = settings.providers.find((item) => item.id === settings.activeProviderId)
+        if ((operation.kind === 'launch' || operation.kind === 'resume' || operation.kind === 'amend') &&
+            (!settings.baseUrl || (!settings.apiKey && requiresApiKey(settings.baseUrl, provider?.presetId)))) {
+          return Promise.resolve({ ok: false, error: 'run-command-missing-settings' })
+        }
+        return manageWorkflow(sessionId, getWorkingDir(ports, ctx), operation,
+          (name, script, workingDir, saved) => approveManagedWorkflow(ports, name, script, workingDir, saved),
+          (workingDir, key) => createManagedWorkflowHost(ports, ctx, workingDir, key, available),
+          available)
+      },
+    })
     return () => { sessionAgentRegistry.delete(sessionId) }
-  }, [sessionId, manualCompact, getContextUsage])
+  }, [sessionId, manualCompact, getContextUsage, makePorts, settings])
 
   // ── v2 后台工作流：空闲唤醒 ──
   // 工作流在会话空闲时 settle → ctx.requestWake() → 这里发起一次「无用户消息的续跑」：
@@ -725,6 +765,7 @@ export function useAgent(sessionId: string) {
   const wakeSession = useCallback(async (): Promise<void> => {
     const state = useChatStore.getState()
     if (!state.sessions.some((s) => s.id === sessionId)) return
+    if (queuedSendInFlight.has(sessionId) || state.queuedMessages[sessionId]?.length) return
     if (state.streamingSessionIds.has(sessionId)) return
     if (getSessionAbortController(sessionId)) return
     if (state.compactingSessionIds.has(sessionId)) return
@@ -738,6 +779,7 @@ export function useAgent(sessionId: string) {
     if (!settings.apiKey && requiresApiKey(settings.baseUrl, activeProvider?.presetId)) return
     // await 之后重查一次：模式询问的间隙里用户可能刚好发出新消息
     const recheck = useChatStore.getState()
+    if (queuedSendInFlight.has(sessionId) || recheck.queuedMessages[sessionId]?.length) return
     if (recheck.streamingSessionIds.has(sessionId) || getSessionAbortController(sessionId)) return
     if (recheck.compactingSessionIds.has(sessionId)) return
     if (recheck.rewindingSessionIds.has(sessionId)) return
@@ -752,8 +794,10 @@ export function useAgent(sessionId: string) {
     ctx.activeTaskMode = null
     setStreaming(true, sessionId)
     setSessionStatus(sessionId, 'working')
+    let completed = false
     try {
       await runReactLoop(makePorts(), ctx, currentSession.messages, controller, undefined, undefined)
+      completed = !controller.signal.aborted
     } catch {
       // 唤醒轮失败不打扰用户：通知留在队列，随下一条用户消息注入
     } finally {
@@ -766,14 +810,19 @@ export function useAgent(sessionId: string) {
         setSessionStatus(sessionId, null)
         notifyIfNotViewing(sessionId, 'done')
       }
+      if (completed) {
+        if (useChatStore.getState().queuedMessages[sessionId]?.length) scheduleQueuedFlush()
+        else if (ctx.pendingSubagentNotifications.length > 0) ctx.requestWake?.()
+      }
     }
-  }, [sessionId, settings, makePorts, setStreaming, setSessionStatus])
+  }, [sessionId, settings, makePorts, setStreaming, setSessionStatus, scheduleQueuedFlush])
   wakeFnRef.current = wakeSession
 
   // ctx.requestWake 装配：ctx 惰性创建，挂载/切换会话时把唤醒入口接上（经 ref 取最新闭包）
   useEffect(() => {
     const ctx = contextsRef.current.get(sessionId)
     ctx.requestWake = () => wakeFnRef.current?.()
+    if (ctx.pendingSubagentNotifications.length > 0) ctx.requestWake()
     return () => { ctx.requestWake = undefined }
   }, [sessionId])
 
@@ -786,19 +835,21 @@ export function useAgent(sessionId: string) {
     let cancelled = false
     void (async () => {
       try {
+        if (await agentClient.ensureMode() === 'main') return
         const entries = (await ipc.workflowJournalList()) as Array<{
           runId: string; sessionId: string; toolCallId?: string; assistantMessageId?: string
           name: string; status: string; payload: unknown; savedAt: number
         }>
         for (const entry of entries) {
           if (cancelled) return
-          if (entry.status !== 'running') continue
+          if (entry.status !== 'running' || getWorkflowRun(entry.runId)) continue
           const run = entry.payload as WorkflowRun
           const interrupted: WorkflowRun = {
             ...run,
             status: 'aborted',
             error: run.error ?? i18n.t('agent.workflowInterrupted'),
             endedAt: run.endedAt ?? Date.now(),
+            pendingInputs: undefined,
             steps: (run.steps ?? []).map((s) =>
               s.status === 'running' ? { ...s, status: 'aborted' as const, endedAt: s.endedAt ?? Date.now() } : s),
           }

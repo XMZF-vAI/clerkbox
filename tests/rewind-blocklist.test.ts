@@ -15,8 +15,8 @@ vi.mock('electron', () => ({ app: { getPath: () => '' }, ipcMain: { handle: () =
 
 import { REMOTE_INVOKE_BLOCKLIST } from '../electron/webui-server'
 
-/** 撤回/回滚相关通道的名字特征（ckpt* 快照仓库 + 两条消息改写原语 + 文件删除） */
-const REWIND_CHANNEL_RE = /^(ckpt|dbDeleteMessagesFrom$|dbPatchMessage$|deleteFile$)/
+/** 撤回/回滚相关通道的名字特征（ckpt* 快照仓库 + 两条消息改写原语 + 文件删除 + 会话分叉） */
+const REWIND_CHANNEL_RE = /^(ckpt|dbDeleteMessagesFrom$|dbPatchMessage$|dbForkSession$|deleteFile$)/
 
 function rewindChannelsInCode(): string[] {
   const dir = path.join(process.cwd(), 'electron')
@@ -34,10 +34,10 @@ function rewindChannelsInCode(): string[] {
 describe('撤回/回滚通道的远程门', () => {
   it('扫描确实找到了这几条通道（写法变了要先让这条锁失败，别假绿）', () => {
     const channels = rewindChannelsInCode()
-    expect(channels.length).toBeGreaterThanOrEqual(7)
+    expect(channels.length).toBeGreaterThanOrEqual(8)
     expect(channels).toEqual(expect.arrayContaining([
       'ckptPut', 'ckptGet', 'ckptRemove', 'ckptRemoveSession',
-      'dbDeleteMessagesFrom', 'dbPatchMessage', 'deleteFile',
+      'dbDeleteMessagesFrom', 'dbPatchMessage', 'dbForkSession', 'deleteFile',
     ]))
   })
 

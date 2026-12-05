@@ -1,15 +1,17 @@
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
-  Bot,
   Folder,
   GitBranch,
   Globe,
+  ListTree,
   Loader2,
+  MessageSquareQuote,
   MousePointerClick,
   PanelRight,
   Plus,
   Search,
   SquareTerminal,
+  Workflow,
   X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -18,6 +20,8 @@ import { useWorkbench, useWorkbenchStore, type WorkbenchTabKind } from '../../st
 import { useChatStore } from '../../stores/chat-store'
 import { useSettingsStore } from '../../stores/settings-store'
 import { getRemoteBootstrap, isCloudRemoteMode } from '../../remote/browser'
+import SubAgentDirectory from '../chat/SubAgentDirectory'
+import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
 
 // 文件预览包含 PDF/Office/3D 等重依赖，只在用户打开对应标签时下载。
 const FilesPanel = lazy(() => import('./FilesPanel'))
@@ -26,10 +30,13 @@ const BrowserPanel = lazy(() => import('./BrowserPanel'))
 const AgentBrowserPanel = lazy(() => import('./AgentBrowserPanel'))
 const SubAgentDetailContent = lazy(() => import('../chat/SubAgentDetailPanel').then((module) => ({ default: module.SubAgentDetailContent })))
 const GitPanel = lazy(() => import('./GitPanel'))
+const WorkflowPanel = lazy(() => import('./WorkflowPanel'))
+const OutlinePanel = lazy(() => import('./OutlinePanel'))
+const SideChatPanel = lazy(() => import('./SideChatPanel'))
 
-/** 「+」菜单与空态引导条目。子 Agent 为对话产物，刻意不提供任何用户入口 */
+/** 「+」菜单与空态引导只列工具面板。子 Agent 入口在会话内。 */
 type MenuEntry = {
-  kind: Exclude<WorkbenchTabKind, 'subagent'>
+  kind: Exclude<WorkbenchTabKind, 'subagent' | 'subagent-directory' | 'side-chat'>
   icon: typeof Folder
   nameKey: string
   descKey: string
@@ -46,18 +53,22 @@ type MenuEntry = {
  */
 const MENU_ENTRIES: MenuEntry[] = [
   { kind: 'files', icon: Folder, nameKey: 'workbench.tabFiles', descKey: 'workbench.filesDesc', desktopOnly: false },
+  { kind: 'outline', icon: ListTree, nameKey: 'workbench.tabOutline', descKey: 'workbench.outlineDesc', desktopOnly: false },
   { kind: 'git', icon: GitBranch, nameKey: 'workbench.tabGit', descKey: 'workbench.gitDesc', desktopOnly: true },
   { kind: 'terminal', icon: SquareTerminal, nameKey: 'workbench.tabTerminal', descKey: 'workbench.terminalDesc', desktopOnly: true },
   { kind: 'browser', icon: Globe, nameKey: 'workbench.tabBrowser', descKey: 'workbench.browserDesc', desktopOnly: true },
+  { kind: 'workflow', icon: Workflow, nameKey: 'workbench.tabWorkflow', descKey: 'workbench.workflowDesc', desktopOnly: true },
 ]
 
-const KIND_ICON: Record<WorkbenchTabKind, typeof Folder> = {
+const KIND_ICON: Partial<Record<WorkbenchTabKind, typeof Folder>> = {
   files: Folder,
+  outline: ListTree,
   git: GitBranch,
   terminal: SquareTerminal,
   browser: Globe,
   'agent-browser': MousePointerClick,
-  subagent: Bot,
+  workflow: Workflow,
+  'side-chat': MessageSquareQuote,
 }
 
 /**
@@ -70,13 +81,14 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
   const { t } = useTranslation()
   const cloudRemote = isCloudRemoteMode()
   const cloudFiles = !cloudRemote || getRemoteBootstrap()?.capabilities.files === true
+  const workflowAvailable = !isWebUIMode
   const {
     visible, width, tabs: storedTabs, activeTabId: storedActiveTabId,
-    setWidth, openFiles, openGit, openTerminal, openBrowser, activateTab, closeTab, toggleVisible,
+    setWidth, openFiles, openOutline, openGit, openTerminal, openBrowser, openWorkflow, activateTab, closeTab, toggleVisible,
   } = useWorkbench()
   // Git and terminal operate on the paired host. Electron webviews remain native-only.
   const tabs = storedTabs.filter(tab => !isWebUIMode || (
-    tab.kind === 'subagent' || (cloudFiles && tab.kind === 'files') ||
+    tab.kind === 'subagent' || tab.kind === 'subagent-directory' || tab.kind === 'side-chat' || (cloudFiles && tab.kind === 'files') ||
     (cloudRemote && (tab.kind === 'git' || tab.kind === 'terminal'))
   ))
   const activeTabId = tabs.some(tab => tab.id === storedActiveTabId) ? storedActiveTabId : tabs[0]?.id ?? null
@@ -117,15 +129,21 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
   const availableEntries = useMemo(
     () =>
       MENU_ENTRIES.filter(
-        (e) => (!isWebUIMode || !e.desktopOnly || (cloudRemote && (e.kind === 'git' || e.kind === 'terminal'))) && (e.kind !== 'files' || cloudFiles) && (e.kind !== 'git' || isCodingMode),
+        (e) => e.kind === 'workflow'
+          ? workflowAvailable && activeSessionId !== null
+          : (!isWebUIMode || !e.desktopOnly || (cloudRemote && (e.kind === 'git' || e.kind === 'terminal'))) && (e.kind !== 'files' || cloudFiles) && (e.kind !== 'git' || isCodingMode),
       ),
-    [isCodingMode, cloudFiles, cloudRemote],
+    [activeSessionId, isCodingMode, cloudFiles, cloudRemote, workflowAvailable],
   )
 
   const openByKind = (kind: MenuEntry['kind']) => {
     if (kind === 'files') openFiles()
+    else if (kind === 'outline') openOutline()
     else if (kind === 'git') openGit()
     else if (kind === 'terminal') openTerminal()
+    else if (kind === 'workflow') {
+      if (activeSessionId) openWorkflow(activeSessionId)
+    }
     else openBrowser()
   }
 
@@ -174,7 +192,7 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
   //
   // foreignAgentBrowserSessions 也要算进来：别的会话里可能正跑着浏览器任务，
   // 收起本面板不该顺手把那个 guest 也摘掉。
-  const keepAlive = tabs.some((t) => t.kind === 'agent-browser') || foreignAgentBrowserSessions.length > 0
+  const keepAlive = tabs.some((t) => t.kind === 'agent-browser' || t.kind === 'workflow') || foreignAgentBrowserSessions.length > 0
   if (!visible && !keepAlive) return null
 
   const filteredEntries = availableEntries.filter((e) =>
@@ -253,7 +271,11 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
             const label =
               tab.kind === 'subagent'
                 ? tab.title || t('workbench.subAgentGone')
-                : t(`workbench.tab${tab.kind.charAt(0).toUpperCase()}${tab.kind.slice(1)}` as const)
+                : tab.kind === 'subagent-directory'
+                  ? t('chat.subAgentDirectoryTitle')
+                  : tab.kind === 'side-chat'
+                    ? t('workbench.tabSideChat')
+                    : t(`workbench.tab${tab.kind.charAt(0).toUpperCase()}${tab.kind.slice(1)}` as const)
             const isActive = tab.id === activeTabId
             return (
               <div
@@ -292,7 +314,7 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
                   className="md-focus flex h-full min-w-0 items-center gap-2 rounded-md3-sm px-2.5 text-left"
                   title={label}
                 >
-                  <Icon size={14} className="shrink-0" aria-hidden />
+                  {Icon ? <Icon size={14} className="shrink-0" aria-hidden /> : <ClerkBoxIcon className="h-4 w-4 shrink-0" />}
                   <span className="max-w-32 truncate">{label}</span>
                 </button>
                 {/* 标签与关闭是同级按钮，避免嵌套 button 导致事件与焦点归属不一致。 */}
@@ -447,10 +469,28 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
             return (
               <div key={tab.kind === 'agent-browser' ? tab.id : `${contentSessionKey}:${tab.id}`} id={`${panelId}-panel-${tab.id}`} role="tabpanel" aria-labelledby={`${panelId}-tab-${tab.id}`} className={`h-full ${isActive ? '' : 'hidden'}`}>
                 {tab.kind === 'files' && <Suspense fallback={panelLoading}><FilesPanel vibe={vibe} rootDir={activeWorkingDir} /></Suspense>}
+                {tab.kind === 'outline' && <Suspense fallback={panelLoading}><OutlinePanel vibe={vibe} /></Suspense>}
                 {tab.kind === 'git' && <Suspense fallback={panelLoading}><GitPanel active={isActive && visible && !suspended} vibe={vibe} workDir={activeWorkingDir} onClose={() => closeTab(tab.id)} /></Suspense>}
                 {tab.kind === 'terminal' && <Suspense fallback={panelLoading}><TerminalPanel termId={`${contentSessionKey}:${tab.id}`} active={isActive && visible && !suspended} vibe={vibe} cwd={activeWorkingDir} /></Suspense>}
-                {tab.kind === 'browser' && <Suspense fallback={panelLoading}><BrowserPanel vibe={vibe} active={isActive && visible && !suspended} initialUrl={tab.url} onOpenNewTab={openBrowser} /></Suspense>}
+                {tab.kind === 'browser' && <Suspense fallback={panelLoading}><BrowserPanel vibe={vibe} active={isActive && visible && !suspended} initialUrl={tab.url} onOpenNewTab={openBrowser} sessionId={boundSessionId ?? activeSessionId ?? undefined} /></Suspense>}
                 {tab.kind === 'agent-browser' && <Suspense fallback={panelLoading}><AgentBrowserPanel vibe={vibe} /></Suspense>}
+                {tab.kind === 'workflow' && tab.sessionId && (
+                  <Suspense fallback={panelLoading}>
+                    <WorkflowPanel
+                      key={tab.workflowOpenCount}
+                      sessionId={tab.sessionId}
+                      initialRunId={tab.runId}
+                      active={isActive && visible && !suspended}
+                      vibe={vibe}
+                    />
+                  </Suspense>
+                )}
+                {tab.kind === 'subagent-directory' && tab.sessionId && <SubAgentDirectory sessionId={tab.sessionId} vibe={vibe} />}
+                {tab.kind === 'side-chat' && tab.sessionId && (
+                  <Suspense fallback={panelLoading}>
+                    <SideChatPanel sideSessionId={tab.sessionId} vibe={vibe} />
+                  </Suspense>
+                )}
                 {tab.kind === 'subagent' && (
                   <Suspense fallback={panelLoading}>
                     <SubAgentDetailContent

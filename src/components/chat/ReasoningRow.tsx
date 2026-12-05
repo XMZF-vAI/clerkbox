@@ -11,6 +11,7 @@ import { Brain, ChevronRight } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ToolShell } from './tool-renderers/ToolShell'
 import { getToolCardOpen, setToolCardOpen } from '../../lib/tool-card-state'
+import { useSettingsStore } from '../../stores/settings-store'
 import { isThinkingActive } from './stream-rows'
 import type { Message } from '../../types/agent'
 
@@ -68,7 +69,9 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
   const active = isThinkingActive(message)
   const stateKey = `reasoning:${message.id}`
   const detailId = useId()
-  const [open, setOpen] = useState(() => getToolCardOpen(stateKey) ?? false)
+  const expandByDefault = useSettingsStore((state) => state.expandReasoningByDefault)
+  const [manualOpen, setManualOpen] = useState(() => getToolCardOpen(stateKey))
+  const open = manualOpen ?? expandByDefault
   const [duration, setDuration] = useState<number | undefined>(() => durations.get(message.id))
 
   // 计时：流式开始记起点（重挂续用同一起点），结束算秒数；展开时才每秒补算
@@ -87,7 +90,7 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
 
   const toggle = () => {
     const next = !open
-    setOpen(next)
+    setManualOpen(next)
     setToolCardOpen(stateKey, next, { userAction: true })
   }
 
@@ -128,7 +131,7 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
       >
         <Brain size={16} className="shrink-0" />
         <span className="shrink-0 whitespace-nowrap">
-          {active && !open ? (
+          {active ? (
             <span className="thinking-shimmer font-medium">{t('chat.reasoning.thinking')}</span>
           ) : (
             <span className="inline-flex items-center gap-2">

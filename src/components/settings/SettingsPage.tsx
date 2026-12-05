@@ -1,5 +1,5 @@
 import { useState, useEffect, useId, useRef } from 'react'
-import { Cpu, Palette, RotateCcw, Check, AlertCircle, Info, X, Plus, Pencil, Trash2, Sparkles, Languages, FileText, Settings, User, LogOut, Upload, Download, Loader2, RefreshCw, Plug, KeyRound, Monitor, Globe, MonitorSmartphone } from 'lucide-react'
+import { Cpu, Palette, RotateCcw, Check, AlertCircle, X, Plus, Pencil, Trash2, Sparkles, Languages, FileText, Settings, User, LogOut, Upload, Download, Loader2, RefreshCw, KeyRound, Monitor } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
 import { useAccountStore, avatarColorFor, initialOf } from '../../stores/account-store'
@@ -10,14 +10,20 @@ import { SUPPORTED_LANGUAGES } from '../../i18n'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import ProvidersSection from './ProvidersSection'
 import McpSection from './McpSection'
+import PluginBundlesSection from './PluginBundlesSection'
+import SessionHooksSection from './SessionHooksSection'
+import DocumentToolsSection from './DocumentToolsSection'
+import WorkspaceTargetsSection from './WorkspaceTargetsSection'
 import TokenUsageStats from './TokenUsageStats'
+import SettingsSearch, { SETTINGS_SEARCH_HIGHLIGHT_CLASS, useSettingsSearchNavigation, type SettingsSearchDestination } from './SettingsSearch'
+import { SETTINGS_GROUPS, SETTINGS_ICONS, SETTINGS_TABS, type SettingsTab as Tab } from './settings-navigation'
+import AgentSettingsSection from './AgentSettingsSection'
+import ShortcutsSection from './ShortcutsSection'
 import ConfirmDialog from '../ui/ConfirmDialog'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 import { useIsMobile } from '../../hooks/use-mobile'
 
 import APP_ICON from '../../assets/icon.png'
-
-type Tab = 'api' | 'mcp' | 'general' | 'appearance' | 'account' | 'about'
 
 const THEME_LABEL_KEY: Record<string, string> = {
   light: 'settings.appearance.light',
@@ -33,7 +39,7 @@ const FONT_LABEL_KEY: Record<string, string> = {
 export default function SettingsPage({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation()
   // 初始 tab 消费侧边栏账户入口留下的 transient 标记（useState 初始值只取一次）
-  const [activeTab, setActiveTab] = useState<Tab>(() => useSettingsStore.getState().pendingSettingsTab ?? 'api')
+  const [activeTab, setActiveTab] = useState<Tab>(() => useSettingsStore.getState().pendingSettingsTab ?? 'general')
   const settings = useSettingsStore()
   const account = useAccountStore()
   const isVibeMode = useVibeStore((s) => s.isVibeMode)
@@ -54,11 +60,22 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   const [encError, setEncError] = useState('')
   const titleId = useId()
   const closeButtonRef = useRef<HTMLButtonElement>(null)
-  const dialogRef = useModalAccessibility(onClose, closeButtonRef)
-  const contentRef = useRef<HTMLDivElement>(null)
+  const { contentRef, searchRef, setDestination } = useSettingsSearchNavigation(activeTab)
+  const dialogRef = useModalAccessibility(() => {
+    if (!searchRef.current?.dismiss()) onClose()
+  }, closeButtonRef)
   const isMobile = useIsMobile()
 
-  useEffect(() => { contentRef.current?.scrollTo({ top: 0 }) }, [activeTab])
+  const goToSearchResult = (destination: SettingsSearchDestination) => {
+    if (destination.tab === 'root') return
+    setActiveTab(destination.tab)
+    setDestination(destination)
+  }
+
+  const changeTab = (tab: Tab) => {
+    setDestination(null)
+    setActiveTab(tab)
+  }
 
   // 消费后立即清空标记，下次打开设置页回到默认 tab
   useEffect(() => {
@@ -96,31 +113,24 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const tabs: { key: Tab; label: string; icon: typeof Cpu }[] = [
-    { key: 'api', label: t('settings.tabs.api'), icon: Cpu },
-    { key: 'mcp', label: t('settings.tabs.mcp'), icon: Plug },
-    { key: 'general', label: t('settings.tabs.general'), icon: Settings },
-    { key: 'appearance', label: t('settings.tabs.appearance'), icon: Palette },
-    { key: 'account', label: t('settings.tabs.account'), icon: User },
-    { key: 'about', label: t('settings.tabs.about'), icon: Info },
-  ]
+  const SectionIcon = SETTINGS_ICONS[activeTab]
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, currentTab: Tab) => {
-    const currentIndex = tabs.findIndex((tab) => tab.key === currentTab)
+    const currentIndex = SETTINGS_TABS.indexOf(currentTab)
     const nextIndex = event.key === (isMobile ? 'ArrowRight' : 'ArrowDown')
-      ? (currentIndex + 1) % tabs.length
+      ? (currentIndex + 1) % SETTINGS_TABS.length
       : event.key === (isMobile ? 'ArrowLeft' : 'ArrowUp')
-        ? (currentIndex - 1 + tabs.length) % tabs.length
+        ? (currentIndex - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length
         : event.key === 'Home'
           ? 0
           : event.key === 'End'
-            ? tabs.length - 1
+            ? SETTINGS_TABS.length - 1
             : -1
     if (nextIndex === -1) return
 
     event.preventDefault()
-    const nextTab = tabs[nextIndex].key
-    setActiveTab(nextTab)
+    const nextTab = SETTINGS_TABS[nextIndex]
+    changeTab(nextTab)
     document.getElementById(`settings-tab-${nextTab}`)?.focus()
   }
 
@@ -132,13 +142,16 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="w-[940px] max-w-[calc(100vw-3rem)] h-[740px] max-h-[calc(100dvh-6rem)] bg-dark-surfaceDim text-dark-onSurface rounded-md3-xl border border-dark-onSurfaceVariant/10 flex flex-col shadow-elevation-3 md-focus outline-none overflow-hidden
+        className="w-[1080px] max-w-[calc(100vw-2.5rem)] h-[790px] max-h-[calc(100dvh-6rem)] bg-dark-surface text-dark-onSurface rounded-md3-xl border border-dark-onSurfaceVariant/15 flex flex-col shadow-elevation-3 md-focus outline-none overflow-hidden
           max-md:w-screen max-md:h-full max-md:max-w-none max-md:max-h-none max-md:rounded-none max-md:border-0"
       >
-        <div className="flex shrink-0 items-center justify-between gap-4 px-6 py-4 border-b border-dark-onSurfaceVariant/10">
+        <div className="relative z-10 flex shrink-0 items-center justify-between gap-3 px-6 py-3 border-b border-dark-onSurfaceVariant/10 max-md:px-3">
           <div className="flex min-w-0 items-center gap-3">
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md3-md border border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer" aria-hidden><Settings size={18} /></span>
+            <Settings size={17} className="shrink-0 text-dark-onSurfaceVariant max-md:hidden" aria-hidden />
             <h2 id={titleId} className="text-ui-lg font-semibold">{t('settings.title')}</h2>
+          </div>
+          <div className="ml-auto min-w-0 w-80">
+            <SettingsSearch ref={searchRef} electron={!isWebUIMode} signedIn={Boolean(account.loggedIn && account.user)} onSelect={goToSearchResult} />
           </div>
           <button
             ref={closeButtonRef}
@@ -153,28 +166,36 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="flex flex-1 min-h-0 max-md:flex-col">
-          <div role="tablist" aria-label={t('settings.title')} aria-orientation={isMobile ? 'horizontal' : 'vertical'} className="w-48 shrink-0 flex flex-col gap-1 p-3 border-r border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer/40
-            max-md:w-full max-md:flex-row max-md:items-center max-md:overflow-x-auto max-md:overscroll-contain max-md:gap-1 max-md:p-2 max-md:border-r-0 max-md:border-b">
-            {tabs.map((tab) => (
+          <div role="tablist" aria-label={t('settings.title')} aria-orientation={isMobile ? 'horizontal' : 'vertical'} className="w-56 lg:w-60 shrink-0 space-y-5 overflow-y-auto overscroll-contain border-r border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer/45 px-3 py-5
+            max-md:w-full max-md:flex max-md:items-center max-md:gap-3 max-md:space-y-0 max-md:overflow-x-auto max-md:overflow-y-hidden max-md:p-2 max-md:border-r-0 max-md:border-b">
+            {SETTINGS_GROUPS.map((group) => (
+              <div key={group.key} role="group" aria-label={t(`settings.navigationGroups.${group.key}`)} className="space-y-0.5 max-md:flex max-md:gap-1 max-md:space-y-0">
+                <div aria-hidden="true" className="px-3 pb-1 text-ui-xs font-medium text-dark-onSurfaceVariant max-md:hidden">{t(`settings.navigationGroups.${group.key}`)}</div>
+                {group.tabs.map((tab) => {
+                  const Icon = SETTINGS_ICONS[tab]
+                  return (
               <button
-                key={tab.key}
+                key={tab}
                 type="button"
-                id={`settings-tab-${tab.key}`}
+                id={`settings-tab-${tab}`}
                 role="tab"
-                aria-selected={activeTab === tab.key}
-                tabIndex={activeTab === tab.key ? 0 : -1}
+                aria-selected={activeTab === tab}
+                tabIndex={activeTab === tab ? 0 : -1}
                 aria-controls="settings-tabpanel"
-                onClick={() => setActiveTab(tab.key)}
-                onKeyDown={(event) => handleTabKeyDown(event, tab.key)}
-                className={`md-focus flex items-center gap-3 px-3 py-3 max-md:px-4 max-md:flex-shrink-0 rounded-md3-sm text-ui-sm transition-colors text-left border ${
-                  activeTab === tab.key
-                    ? 'bg-dark-surface border-dark-onSurfaceVariant/10 text-dark-onSurface font-medium'
-                    : 'border-transparent text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
+                onClick={() => changeTab(tab)}
+                onKeyDown={(event) => handleTabKeyDown(event, tab)}
+                className={`md-focus flex min-h-10 w-full items-center gap-3 px-3 py-2 max-md:min-h-11 max-md:w-auto max-md:shrink-0 max-md:whitespace-nowrap rounded-md3-sm text-ui-sm transition-colors text-left ${
+                  activeTab === tab
+                    ? 'bg-md-primary/12 text-md-primary font-semibold'
+                    : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh hover:text-dark-onSurface'
                 }`}
               >
-                <tab.icon size={16} className="shrink-0" aria-hidden />
-                <span>{tab.label}</span>
+                <Icon size={17} className="shrink-0" aria-hidden />
+                <span>{t(`settings.tabs.${tab}`)}</span>
               </button>
+                  )
+                })}
+              </div>
             ))}
           </div>
 
@@ -183,16 +204,20 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
             id="settings-tabpanel"
             role="tabpanel"
             aria-labelledby={`settings-tab-${activeTab}`}
-            className="min-w-0 flex-1 overflow-y-auto overscroll-contain p-7 max-md:p-4 bg-dark-surface/60"
+            className={`min-w-0 flex-1 overflow-y-auto overscroll-contain ${SETTINGS_SEARCH_HIGHLIGHT_CLASS}`}
           >
-            <div className="mb-6 border-b border-dark-onSurfaceVariant/10 pb-5">
-              <h3 className="text-ui-xl font-semibold text-dark-onSurface">{t(`settings.tabs.${activeTab}`)}</h3>
-              <p className="mt-1.5 text-ui-sm leading-relaxed text-dark-onSurfaceVariant">{t(`settings.sectionDescriptions.${activeTab}`)}</p>
+            <div className="mx-auto w-full max-w-3xl px-7 py-6 max-md:px-4">
+            <div data-settings-search-target="section" tabIndex={-1} className="mb-6 flex items-start gap-3 border-b border-dark-onSurfaceVariant/10 pb-5">
+              <SectionIcon size={20} className="mt-1 shrink-0 text-md-primary" aria-hidden />
+              <div className="min-w-0">
+                <h3 className="text-ui-xl font-semibold text-dark-onSurface">{t(`settings.tabs.${activeTab}`)}</h3>
+                <p className="mt-1 text-ui-sm leading-relaxed text-dark-onSurfaceVariant">{t(`settings.sectionDescriptions.${activeTab}`)}</p>
+              </div>
             </div>
             {activeTab === 'api' && (
               <div className="space-y-5">
                 {/* 当前生效 */}
-                <div className="flex flex-wrap items-center gap-3 px-4 py-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                <div data-settings-search-target="api-connection" tabIndex={-1} className="flex flex-wrap items-center gap-3 px-4 py-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                   <Cpu size={16} className="text-md-primary flex-shrink-0" />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
@@ -225,7 +250,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   <span role="alert" className="flex items-start gap-2 rounded-md3-sm border border-md-error/20 bg-md-error/10 px-3 py-2 text-ui-sm text-md-error break-words"><AlertCircle size={14} className="mt-0.5 shrink-0" /> {testError}</span>
                 )}
 
-                <ProvidersSection />
+                <div data-settings-search-target="providers" tabIndex={-1}><ProvidersSection /></div>
               </div>
             )}
 
@@ -233,10 +258,17 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               <McpSection />
             )}
 
+            {activeTab === 'plugins' && (
+              <div className="space-y-6">
+                <PluginBundlesSection />
+                <SessionHooksSection />
+              </div>
+            )}
+
             {activeTab === 'general' && (
               <div className="space-y-5">
                 {/* 语言 */}
-                <div>
+                <div data-settings-search-target="language">
                   <label className="flex items-center gap-2 text-ui-sm font-medium mb-2">
                     <Languages size={14} />
                     {t('settings.general.languageTitle')}
@@ -261,90 +293,9 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                {/* 项目指令 AGENTS.md */}
-                <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
-                  <div className="flex items-center gap-2">
-                    <FileText size={14} className="text-md-primary flex-shrink-0" />
-                    <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.agentsMdTitle')}</span>
-                  </div>
-                  <p className="text-ui-xs text-dark-onSurfaceVariant/70 leading-relaxed">
-                    {t('settings.general.agentsMdDesc')}
-                  </p>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.agentsMdEnabled}
-                      onChange={(e) => settings.updateSettings({ agentsMdEnabled: e.target.checked })}
-                      className="accent-md-primary"
-                    />
-                    <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.agentsMdToggle')}</span>
-                  </label>
-                  {settings.agentsMdEnabled && (
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={settings.claudeMdCompat}
-                        onChange={(e) => settings.updateSettings({ claudeMdCompat: e.target.checked })}
-                        className="accent-md-primary"
-                      />
-                      <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.claudeMdCompat')}</span>
-                    </label>
-                  )}
-                </div>
-
-                {/* Agent 动作能力：浏览器控制 + 电脑操控。
-                    两张卡都默认关闭，且各自独立 —— 浏览器是「访问外部网页」，
-                    桌面是「动你的鼠标键盘」，风险量级不同，不该被一个开关绑在一起。 */}
-                {!isWebUIMode && (
-                  <>
-                    <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
-                      <div className="flex items-center gap-2">
-                        <Globe size={14} className="text-md-primary flex-shrink-0" />
-                        <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.browserUseTitle')}</span>
-                      </div>
-                      <p className="text-ui-xs text-dark-onSurfaceVariant/70 leading-relaxed">
-                        {t('settings.general.browserUseDesc')}
-                      </p>
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={settings.browserUseEnabled}
-                          onChange={(e) => settings.updateSettings({ browserUseEnabled: e.target.checked })}
-                          className="accent-md-primary"
-                        />
-                        <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.browserUseToggle')}</span>
-                      </label>
-                    </div>
-
-                    <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
-                      <div className="flex items-center gap-2">
-                        <MonitorSmartphone size={14} className="text-md-primary flex-shrink-0" />
-                        <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.computerUseTitle')}</span>
-                      </div>
-                      <p className="text-ui-xs text-dark-onSurfaceVariant/70 leading-relaxed">
-                        {t('settings.general.computerUseDesc')}
-                      </p>
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={settings.computerUseEnabled}
-                          onChange={(e) => settings.updateSettings({ computerUseEnabled: e.target.checked })}
-                          className="accent-md-primary"
-                        />
-                        <span className="text-ui-xs text-dark-onSurfaceVariant">{t('settings.general.computerUseToggle')}</span>
-                      </label>
-                      {settings.computerUseEnabled && (
-                        <p className="text-ui-xs text-dark-onSurfaceVariant/60 leading-relaxed">
-                          {t('settings.general.computerUseNotice')}
-                        </p>
-                      )}
-                    </div>
-                  </>
-                )}
-
                 {/* 窗口与托盘（桌面端专属；WebUI 浏览器模式无托盘概念） */}
                 {!isWebUIMode && (
-                  <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                  <div data-settings-search-target="tray" tabIndex={-1} className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                     <div className="flex items-center gap-2">
                       <Monitor size={14} className="text-md-primary flex-shrink-0" />
                       <span className="text-ui-sm font-medium text-dark-onSurface">{t('settings.general.trayTitle')}</span>
@@ -407,14 +358,20 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 )}
 
-                {/* Token 用量统计 */}
-                <TokenUsageStats />
               </div>
+            )}
+
+            {activeTab === 'agent' && <AgentSettingsSection desktop={!isWebUIMode} />}
+            {activeTab === 'documentTools' && <DocumentToolsSection />}
+            {activeTab === 'workspaceTargets' && <WorkspaceTargetsSection />}
+            {activeTab === 'shortcuts' && <ShortcutsSection />}
+            {activeTab === 'usage' && (
+              <div data-settings-search-target="token-usage" tabIndex={-1}><TokenUsageStats /></div>
             )}
 
             {activeTab === 'appearance' && (
               <div className="space-y-6">
-                <div>
+                <div data-settings-search-target="theme">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.themeMode')}</label>
                   <div className="flex gap-2">
                     {(['light', 'dark', 'system'] as const).map((theme) => (
@@ -434,7 +391,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="font">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.fontTitle')}</label>
                   <div className="flex gap-2">
                     {(['default', 'serif'] as const).map((font) => (
@@ -454,7 +411,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="ui-scale">
                   <label className="text-ui-sm font-medium mb-2 block">{t('settings.appearance.uiScaleTitle')}</label>
                   <p className="text-ui-xs text-dark-onSurfaceVariant/60 mt-0.5 mb-2">
                     {t('settings.appearance.uiScaleDesc')}
@@ -478,7 +435,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
-                <div>
+                <div data-settings-search-target="colors">
                   <label className="text-ui-sm font-medium block">{t('settings.appearance.macaronTitle')}</label>
                   <p className="text-ui-xs text-dark-onSurfaceVariant/60 mt-0.5 mb-3">
                     {t('settings.appearance.macaronDesc')}
@@ -589,7 +546,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     )}
 
                     {/* Joule 账号（与热土账号独立） */}
-                    <JouleAccountCard />
+                    <div data-settings-search-target="joule" tabIndex={-1}><JouleAccountCard /></div>
                   </>
                 ) : (
                   <>
@@ -630,10 +587,10 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     </div>
 
                     {/* Joule 账号（与热土账号独立，位于热土卡与同步卡之间） */}
-                    <JouleAccountCard />
+                    <div data-settings-search-target="joule" tabIndex={-1}><JouleAccountCard /></div>
 
                     {/* 同步设置卡 */}
-                    <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                    <div data-settings-search-target="account-sync" className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                       <div className="flex items-center gap-2">
                         <RefreshCw size={14} className="text-md-primary flex-shrink-0" />
                         <span className="text-ui-sm font-medium text-dark-onSurface">
@@ -682,7 +639,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     </div>
 
                     {/* 同步加密卡：models/mcp 段端到端加密 */}
-                    <div className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
+                    <div data-settings-search-target="account-encryption" className="space-y-3 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10">
                       <div className="flex items-center gap-2">
                         <KeyRound size={14} className="text-md-primary flex-shrink-0" />
                         <span className="text-ui-sm font-medium text-dark-onSurface">
@@ -872,6 +829,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                   {t('settings.about.copyright')}
                 </p>
                 <button
+                  data-settings-search-target="onboarding"
                   type="button"
                   onClick={() => settings.updateSettings({ hasCompletedOnboarding: false, showSettings: false })}
                   className="mt-4 flex items-center gap-1.5 text-ui-xs text-md-primary/80 hover:text-md-primary transition-colors"
@@ -881,6 +839,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                 </button>
                 {!isWebUIMode && (
                   <button
+                    data-settings-search-target="diagnostics"
                     type="button"
                     disabled={diagExportState === 'busy'}
                     onClick={() => {
@@ -905,8 +864,9 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               </div>
             )}
 
-            <div className="mt-8 pt-4 border-t border-dark-onSurfaceVariant/10">
+            {activeTab === 'about' && <div className="mt-8 pt-4 border-t border-dark-onSurfaceVariant/10">
               <button
+                data-settings-search-target="reset"
                 type="button"
                   onClick={() => setShowResetConfirmation(true)}
                 className="flex items-center gap-2 text-ui-sm text-dark-onSurfaceVariant hover:text-md-error transition-colors"
@@ -914,6 +874,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                 <RotateCcw size={14} />
                 {t('settings.resetSettings')}
               </button>
+            </div>}
             </div>
           </div>
         </div>

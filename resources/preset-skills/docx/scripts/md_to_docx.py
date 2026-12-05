@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 
+from office.soffice import clerkbox_tool
+
 
 def main():
     ap = argparse.ArgumentParser(description="Markdown -> docx via pandoc")
@@ -24,7 +26,13 @@ def main():
     ap.add_argument("--toc-depth", type=int, default=3, help="TOC heading depth (default 3)")
     args = ap.parse_args()
 
-    if not shutil.which("pandoc"):
+    # ClerkBox 官方管理版本优先，其次系统 PATH；被用户禁用的工具直接拒绝使用。
+    pandoc, pandoc_origin = clerkbox_tool("pandoc", ("pandoc",))
+    if pandoc_origin == "disabled":
+        print("ERROR: pandoc is disabled in ClerkBox settings.", file=sys.stderr)
+        return 2
+
+    if not pandoc:
         print("ERROR: pandoc not found.", file=sys.stderr)
         print("Use the Node fallback instead:", file=sys.stderr)
         print(f"  node scripts/md_to_docx.mjs {args.input} {args.output} --cjk", file=sys.stderr)
@@ -38,7 +46,7 @@ def main():
     md_dir = os.path.dirname(os.path.abspath(args.input)) or "."
 
     cmd = [
-        "pandoc", args.input,
+        pandoc, args.input,
         "-f", "markdown+pipe_tables+yaml_metadata_block",
         "-o", args.output,
         "--resource-path", md_dir,

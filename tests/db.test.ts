@@ -309,3 +309,230 @@ describe('SQLite 引擎语义（与旧 JSON 引擎对齐）', () => {
   })
 })
 
+
+describe('会话分叉（两种引擎都必须原子成立）', () => {
+  const seed = async (kind: 'sqlite' | 'json') => {
+    const store = await createChatStore({
+      userDataDir: workDir,
+      ...(kind === 'sqlite' ? { wasmBinary: loadWasm() } : {}),
+    })
+    expect(store.kind).toBe(kind)
+    await store.createSession({
+      id: 'src',
+      title: '源会话',
+      created_at: 1,
+      updated_at: 1,
+      working_dir: 'D:\proj',
+      harness_mode: 'codex',
+    })
+    await store.addMessage({ id: 'm1', session_id: 'src', role: 'user', content: '第一问', timestamp: 10 })
+    await store.addMessage({
+      id: 'm2',
+      session_id: 'src',
+      role: 'assistant',
+      content: '第一答',
+      timestamp: 11,
+      tool_calls: '[{"id":"c1","name":"read_file","arguments":{}}]',
+      tool_results: '[{"toolCallId":"c1","content":"ok"}]',
+    })
+    await store.addMessage({ id: 'm3', session_id: 'src', role: 'user', content: '第二问', timestamp: 12 })
+    return store
+  }
+
+  it.each(['sqlite', 'json'] as const)('%s：从锚点复制有序前缀，源会话不受影响', async (kind) => {
+    const store = await seed(kind)
+    const result = await store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm2', newSessionId: 'fork-1' })
+    expect(result).toMatchObject({ sessionId: 'fork-1', anchorMessageId: 'm2', messageCount: 2 })
+
+    const forked = await store.getMessages('fork-1')
+    expect(forked.map((m) => m.content)).toEqual(['第一问', '第一答'])
+    // 换新 id + 归属新会话；工具调用与结果的配对原样保留
+    expect(forked.every((m) => m.session_id === 'fork-1')).toBe(true)
+    expect(forked.some((m) => m.id === 'm1' || m.id === 'm2')).toBe(false)
+    expect(forked[1]).toMatchObject({
+      tool_calls: '[{"id":"c1","name":"read_file","arguments":{}}]',
+      tool_results: '[{"toolCallId":"c1","content":"ok"}]',
+    })
+
+    // 源会话一行不改
+    expect((await store.getMessages('src')).map((m) => m.id)).toEqual(['m1', 'm2', 'm3'])
+    // 会话行继承工作目录与 harness
+    const sessions = await store.getAllSessions()
+    expect(sessions.find((s) => s.id === 'fork-1')).toMatchObject({ working_dir: 'D:\proj', harness_mode: 'codex' })
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：同一锚点两次分叉互相独立', async (kind) => {
+    const store = await seed(kind)
+    await store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm1', newSessionId: 'fork-a' })
+    await store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm1', newSessionId: 'fork-b' })
+    const a = await store.getMessages('fork-a')
+    const b = await store.getMessages('fork-b')
+    expect(a).toHaveLength(1)
+    expect(b).toHaveLength(1)
+    expect(a[0]!.id).not.toBe(b[0]!.id)
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：源会话截断或删除后分叉不变', async (kind) => {
+    const store = await seed(kind)
+    await store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm2', newSessionId: 'fork-1' })
+    const before = (await store.getMessages('fork-1')).map((m) => m.content)
+    await store.deleteMessagesFrom('src', 'm1')
+    await store.deleteSession('src')
+    expect((await store.getMessages('fork-1')).map((m) => m.content)).toEqual(before)
+    expect((await store.getAllSessions()).map((s) => s.id)).toEqual(['fork-1'])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：锚点不存在 / 工具序列未闭合 / 历史已变化时整体拒绝', async (kind) => {
+    const store = await seed(kind)
+    await store.addMessage({
+      id: 'm4',
+      session_id: 'src',
+      role: 'assistant',
+      content: '半截',
+      timestamp: 13,
+      tool_calls: '[{"id":"c2","name":"write_file","arguments":{}}]',
+    })
+    await expect(
+      store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'nope', newSessionId: 'f1' }),
+    ).rejects.toThrow('fork-anchor-not-found')
+    await expect(
+      store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm4', newSessionId: 'f2' }),
+    ).rejects.toThrow('fork-anchor-not-closed')
+    await expect(
+      store.forkSession({ sourceSessionId: 'src', anchorMessageId: 'm1', newSessionId: 'f3', expectedHistoryVersion: 'stale' }),
+    ).rejects.toThrow('fork-history-changed')
+    await expect(
+      store.forkSession({ sourceSessionId: 'missing', anchorMessageId: 'm1', newSessionId: 'f4' }),
+    ).rejects.toThrow('fork-source-not-found')
+
+    // 失败的尝试不留半条会话
+    expect((await store.getAllSessions()).map((s) => s.id)).toEqual(['src'])
+    expect(await store.getMessages('f1')).toEqual([])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：并发校验用当前持久化行算的版本', async (kind) => {
+    const store = await seed(kind)
+    const { forkHistoryVersion } = await import('../src/lib/session-fork')
+    const rows = (await store.getMessages('src')) as never
+    const result = await store.forkSession({
+      sourceSessionId: 'src',
+      anchorMessageId: 'm2',
+      newSessionId: 'fork-ok',
+      expectedHistoryVersion: forkHistoryVersion(rows),
+    })
+    expect(result.messageCount).toBe(2)
+  })
+})
+
+describe('会话归档 / 恢复（两种引擎同语义）', () => {
+  const seed = async (kind: 'sqlite' | 'json') => {
+    const store = await createChatStore({
+      userDataDir: workDir,
+      ...(kind === 'sqlite' ? { wasmBinary: loadWasm() } : {}),
+    })
+    expect(store.kind).toBe(kind)
+    await store.createSession({ id: 's1', title: '会话一', created_at: 1, updated_at: 10, working_dir: 'D:\proj' })
+    await store.createSession({ id: 's2', title: '会话二', created_at: 2, updated_at: 20 })
+    await store.addMessage({ id: 'm1', session_id: 's1', role: 'user', content: '你好', timestamp: 11 })
+    return store
+  }
+
+  it.each(['sqlite', 'json'] as const)('%s：归档只打标记，消息与目录原样保留', async (kind) => {
+    const store = await seed(kind)
+    await store.setSessionArchived('s1', 1234)
+    const row = (await store.getAllSessions()).find((s) => s.id === 's1')!
+    expect(row.archived_at).toBe(1234)
+    expect(row).toMatchObject({ title: '会话一', working_dir: 'D:\proj' })
+    expect((await store.getMessages('s1')).map((m) => m.id)).toEqual(['m1'])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：恢复清掉标记并刷新排序时间', async (kind) => {
+    const store = await seed(kind)
+    await store.setSessionArchived('s1', 1234)
+    await store.setSessionArchived('s1', null)
+    const row = (await store.getAllSessions()).find((s) => s.id === 's1')!
+    expect(row.archived_at).toBeUndefined()
+    expect(row.updated_at).toBeGreaterThan(20)
+    expect((await store.getMessages('s1')).map((m) => m.id)).toEqual(['m1'])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：重复归档 / 归档不存在的会话都不报错', async (kind) => {
+    const store = await seed(kind)
+    await store.setSessionArchived('s1', 1)
+    await store.setSessionArchived('s1', 2)
+    await store.setSessionArchived('nope', 3)
+    expect((await store.getAllSessions()).find((s) => s.id === 's1')!.archived_at).toBe(2)
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：老数据（无 archived_at）视为活动会话，托盘列表不含归档', async (kind) => {
+    const store = await seed(kind)
+    expect((await store.getAllSessions()).every((s) => s.archived_at === undefined)).toBe(true)
+    await store.setSessionArchived('s2', 5)
+    const recents = await store.getRecentSessions()
+    expect(recents.map((s) => s.id)).toEqual(['s1'])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：归档状态跨重启保留', async (kind) => {
+    const store = await seed(kind)
+    await store.setSessionArchived('s1', 999)
+    store.flush()
+    const reopened = await createChatStore({
+      userDataDir: workDir,
+      ...(kind === 'sqlite' ? { wasmBinary: loadWasm() } : {}),
+    })
+    expect((await reopened.getAllSessions()).find((s) => s.id === 's1')!.archived_at).toBe(999)
+  })
+})
+
+describe('对话正文搜索（两种引擎同口径）', () => {
+  const seed = async (kind: 'sqlite' | 'json') => {
+    const store = await createChatStore({
+      userDataDir: workDir,
+      ...(kind === 'sqlite' ? { wasmBinary: loadWasm() } : {}),
+    })
+    expect(store.kind).toBe(kind)
+    await store.createSession({ id: 's1', title: '会话一', created_at: 1, updated_at: 10 })
+    await store.createSession({ id: 's2', title: '归档会话', created_at: 2, updated_at: 20 })
+    await store.setSessionArchived('s2', 5)
+    await store.addMessage({ id: 'm1', session_id: 's1', role: 'user', content: '今天看看纸箱的状态', timestamp: 11 })
+    await store.addMessage({ id: 'm2', session_id: 's1', role: 'assistant', content: 'PaperBox is fine', timestamp: 12 })
+    await store.addMessage({ id: 'm3', session_id: 's2', role: 'user', content: '纸箱在归档里', timestamp: 13 })
+    return store
+  }
+
+  it.each(['sqlite', 'json'] as const)('%s：中文子串命中，带摘录与高亮起点', async (kind) => {
+    const store = await seed(kind)
+    const hits = await store.searchMessages('纸箱')
+    expect(hits.map((h) => h.messageId)).toEqual(['m1'])
+    expect(hits[0]!.sessionId).toBe('s1')
+    expect(hits[0]!.excerpt).toContain('纸箱')
+    expect(hits[0]!.excerpt.slice(hits[0]!.matchIndex, hits[0]!.matchIndex + 2)).toBe('纸箱')
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：大小写不敏感，归档会话不参与搜索', async (kind) => {
+    const store = await seed(kind)
+    const hits = await store.searchMessages('paperbox')
+    expect(hits.map((h) => h.messageId)).toEqual(['m2'])
+    expect(await store.searchMessages('归档')).toEqual([])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：空查询不扫库，limit 生效', async (kind) => {
+    const store = await seed(kind)
+    expect(await store.searchMessages('   ')).toEqual([])
+    expect(await store.searchMessages('纸箱', 1)).toHaveLength(1)
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：含引号/反斜杠的查询也能命中（LIKE 漏候选时退回扫描）', async (kind) => {
+    const store = await seed(kind)
+    await store.addMessage({ id: 'm4', session_id: 's1', role: 'user', content: '路径是 "D:\proj" 吗', timestamp: 14 })
+    const hits = await store.searchMessages('"D:\proj"')
+    expect(hits.map((h) => h.messageId)).toEqual(['m4'])
+  })
+
+  it.each(['sqlite', 'json'] as const)('%s：通配符不会被当成 LIKE 语法', async (kind) => {
+    const store = await seed(kind)
+    await store.addMessage({ id: 'm5', session_id: 's1', role: 'user', content: '100% 完成', timestamp: 15 })
+    expect((await store.searchMessages('%')).length).toBeGreaterThanOrEqual(1)
+    expect(await store.searchMessages('%%')).toEqual([])
+  })
+})

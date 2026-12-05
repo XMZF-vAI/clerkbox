@@ -8,12 +8,12 @@ import { agentClient } from './agent-client'
 import { abortSubagentLocal, steerSubagentLocal } from '../agent-core/session-context'
 
 /** 单子代理取消：只中止该 run 的循环，父轮与其它子代理不受影响。 */
-export async function stopSubAgentRun(sessionId: string, runId: string): Promise<void> {
+export async function stopSubAgentRun(sessionId: string, runId: string): Promise<boolean> {
   if ((await agentClient.ensureMode()) === 'main') {
-    await agentClient.send({ type: 'subagent.stop', sessionId, runId })
-    return
+    const result = await agentClient.send({ type: 'subagent.stop', sessionId, runId })
+    return result.ok
   }
-  abortSubagentLocal(sessionId, runId)
+  return abortSubagentLocal(sessionId, runId)
 }
 
 /**

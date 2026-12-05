@@ -17,6 +17,10 @@ import { ipcMain } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
 import { NEW_SESSION_TITLE, deriveSessionTitle as truncateSessionTitle } from '../src/lib/chat-row'
+import { forkHistoryVersion, forkMessageRows, makeForkMessageId, planSessionFork } from '../src/lib/session-fork'
+import { buildExcerpt, normalizeQuery, type MessageSearchHit } from '../src/lib/chat-search'
+import { isSideSessionRow } from '../src/lib/selection-quote'
+import type { MessageRow } from '../src/types/ipc'
 
 type Row = Record<string, unknown>
 
@@ -61,6 +65,11 @@ export interface ChatStore {
   readonly kind: 'sqlite' | 'json'
   createSession(row: Row): Promise<void>
   updateSessionTitle(id: string, title: string, updatedAt: number): Promise<void>
+  /**
+   * 归档 / 恢复：只改会话行上的 archived_at，绝不走删除流程（消息、标题、工作目录原样保留）。
+   * archivedAt = null 表示恢复（同时刷新 updated_at，让它回到活动列表顶部）。
+   */
+  setSessionArchived(id: string, archivedAt: number | null): Promise<void>
   deleteSession(id: string): Promise<void>
   getAllSessions(): Promise<Row[]>
   getRecents(): Promise<string[]>
@@ -83,9 +92,35 @@ export interface ChatStore {
   patchMessage(id: string, patch: Row): Promise<void>
   clearMessages(sessionId: string): Promise<void>
   compactMessages(sessionId: string, rows: Row[]): Promise<void>
+  /**
+   * 会话分叉：按锚点复制有序前缀到一个新会话（原子批处理）。
+   * 只复制持久化历史；运行控制器、排队、审批授权与后台任务都属于源会话，不在这里复制。
+   */
+  forkSession(input: ForkSessionInput): Promise<ForkSessionResult>
+  /**
+   * 对话正文搜索：按会话最近活跃度遍历有效（未归档）会话，命中即返回摘录。
+   * 口径统一在 src/lib/chat-search.ts（大小写折叠 + 子串匹配），两个引擎不得各写一套。
+   */
+  searchMessages(query: string, limit?: number): Promise<MessageSearchHit[]>
   getRecentSessions(): Promise<TraySessionItem[]>
   /** 退出前强制落盘（同步）；JSON 引擎为 no-op */
   flush(): void
+}
+
+export interface ForkSessionInput {
+  sourceSessionId: string
+  anchorMessageId: string
+  newSessionId: string
+  /** 乐观并发：与 forkHistoryVersion(当前持久化行) 不一致则整体拒绝 */
+  expectedHistoryVersion?: string
+}
+
+export interface ForkSessionResult {
+  sessionId: string
+  anchorMessageId: string
+  messageCount: number
+  /** 前缀里引用到的快照正文名：调用方据此把正文复制进新会话目录 */
+  snapshotRefs: string[]
 }
 
 const LEGACY_JSON_NAME = 'clerkbox-db.json'
@@ -127,6 +162,27 @@ function isRecord(value: unknown): value is Row {
 function deriveSessionTitle(content: unknown): string {
   const text = typeof content === 'string' ? content.trim().replace(/\s+/g, ' ') : ''
   return text ? truncateSessionTitle(text) : NEW_SESSION_TITLE
+}
+
+/** 会话行的 data 列里是否带归档时间戳（老数据没有这个键 = 活动会话） */
+function isArchivedRow(data: unknown): boolean {
+  if (typeof data !== 'string' || !data) return false
+  try {
+    const parsed: unknown = JSON.parse(data)
+    return typeof (parsed as { archived_at?: unknown })?.archived_at === 'number'
+  } catch {
+    return false
+  }
+}
+
+/** 会话行整行 JSON 里是不是划词侧聊（托盘「对话记录」不该列它） */
+function isSideSessionData(data: unknown): boolean {
+  if (typeof data !== 'string' || !data) return false
+  try {
+    return isSideSessionRow(JSON.parse(data) as Row)
+  } catch {
+    return false
+  }
 }
 
 /** 原子写文件：tmp + fsync + rename，rename 失败降级 copy（与 rt-account 同模式） */
@@ -499,6 +555,7 @@ class SqliteChatStore implements ChatStore {
     private readonly filePath: string,
     private revision: number,
     private recents: string[],
+    private readonly onSessionDeleted?: (id: string) => void,
   ) {}
 
   /** 每次写操作后调用：全局修订号 +1（供另一端 dbGetRevision 廉价检测）并调度落盘 */
@@ -610,13 +667,17 @@ class SqliteChatStore implements ChatStore {
   }
 
   async getRecentSessions(): Promise<TraySessionItem[]> {
-    return this.queryRows('SELECT id, title, updated_at FROM sessions ORDER BY updated_at DESC', []).map(
-      (row) => ({
+    // 归档会话不进托盘「对话记录」：归档的语义就是从日常入口隐退
+    return this.queryRows('SELECT id, title, updated_at, data FROM sessions ORDER BY updated_at DESC', [])
+      .map((row) => ({
         id: asString(row.id),
         title: asString(row.title),
         updatedAt: asNumber(row.updated_at),
-      }),
-    )
+        archived: isArchivedRow(row.data),
+        side: isSideSessionData(row.data),
+      }))
+      .filter((row) => !row.archived && !row.side)
+      .map(({ id, title, updatedAt }) => ({ id, title, updatedAt }))
   }
 
   // ── 写操作（语义与旧 JSON 引擎逐一对齐）──
@@ -656,6 +717,29 @@ class SqliteChatStore implements ChatStore {
   async deleteSession(id: string): Promise<void> {
     this.db.run('DELETE FROM sessions WHERE id = ?', [id])
     this.db.run('DELETE FROM messages WHERE session_id = ?', [id])
+    this.afterMutation()
+    this.onSessionDeleted?.(id)
+  }
+
+  /**
+   * 归档 / 恢复：只改会话行（archived_at 存在整行 JSON 里，不新增列 —— 老库无需迁移，
+   * 缺字段一律按活动会话读）。归档不碰 updated_at；恢复时刷新它，让会话回到活动列表顶部。
+   */
+  async setSessionArchived(id: string, archivedAt: number | null): Promise<void> {
+    const rows = this.queryDataRows('SELECT data FROM sessions WHERE id = ?', [id])
+    if (rows.length === 0 || !rows[0]) return
+    const session = rows[0]
+    if (archivedAt === null) {
+      delete session.archived_at
+      session.updated_at = Date.now()
+    } else {
+      session.archived_at = archivedAt
+    }
+    this.db.run('UPDATE sessions SET updated_at = ?, data = ? WHERE id = ?', [
+      asNumber(session.updated_at),
+      JSON.stringify(session),
+      id,
+    ])
     this.afterMutation()
   }
 
@@ -830,8 +914,99 @@ class SqliteChatStore implements ChatStore {
     }
     this.afterMutation()
   }
-}
 
+  /**
+   * 会话分叉：单事务内「读源行 → 选前缀 → 写新会话行与全部消息行」。
+   * 任何一步失败都整体回滚 —— 不会出现「会话行建了、消息只复制了一半」的半条会话。
+   */
+  async forkSession(input: ForkSessionInput): Promise<ForkSessionResult> {
+    const { sourceSessionId, anchorMessageId, newSessionId, expectedHistoryVersion } = input
+    if (typeof sourceSessionId !== 'string' || !sourceSessionId) throw new Error('fork-invalid-source')
+    if (typeof anchorMessageId !== 'string' || !anchorMessageId) throw new Error('fork-invalid-anchor')
+    if (typeof newSessionId !== 'string' || !newSessionId) throw new Error('fork-invalid-target')
+
+    let result: ForkSessionResult | null = null
+    this.db.run('BEGIN')
+    try {
+      const sourceRows = this.queryDataRows('SELECT data FROM sessions WHERE id = ?', [sourceSessionId])
+      if (sourceRows.length === 0 || !sourceRows[0]) throw new Error('fork-source-not-found')
+      const rows = this.queryDataRows(
+        'SELECT data FROM messages WHERE session_id = ? ORDER BY rowid',
+        [sourceSessionId],
+      ) as unknown as MessageRow[]
+      const decision = planSessionFork(rows, anchorMessageId, expectedHistoryVersion)
+      if (!decision.ok) throw new Error(`fork-${decision.error}`)
+
+      const now = Date.now()
+      // 继承工作目录、harness 与其余会话字段；只换身份与时间戳
+      const session: Row = { ...sourceRows[0], id: newSessionId, created_at: now, updated_at: now }
+      this.db.run('INSERT INTO sessions (id, title, updated_at, data) VALUES (?, ?, ?, ?)', [
+        newSessionId,
+        asString(session.title),
+        now,
+        JSON.stringify(session),
+      ])
+      const copies = forkMessageRows(decision.plan.prefix, newSessionId, makeForkMessageId)
+      for (const row of copies) {
+        this.db.run('INSERT INTO messages (id, session_id, timestamp, data) VALUES (?, ?, ?, ?)', [
+          asString(row.id),
+          newSessionId,
+          asNumber(row.timestamp, now),
+          JSON.stringify(row),
+        ])
+      }
+      this.db.run('COMMIT')
+      result = {
+        sessionId: newSessionId,
+        anchorMessageId,
+        messageCount: copies.length,
+        snapshotRefs: decision.plan.snapshotRefs,
+      }
+    } catch (error) {
+      this.db.run('ROLLBACK')
+      throw error
+    }
+    this.afterMutation()
+    return result
+  }
+  /**
+   * 对话正文搜索（SQLite）：LIKE 只做候选粗筛，真正的命中判定与摘录走 chat-search 的统一口径。
+   * 查询里带 JSON 会转义的字符（引号、反斜杠、控制符）时 LIKE 必然漏候选，此时退回整会话扫描。
+   */
+  async searchMessages(query: string, limit = 40): Promise<MessageSearchHit[]> {
+    const normalized = normalizeQuery(query)
+    if (!normalized) return []
+    const cap = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200)
+    const needsFullScan = normalized.includes('"') || normalized.includes(String.fromCharCode(92)) || normalized.split('').some((ch) => ch.charCodeAt(0) < 32)
+    const likePattern = '%' + normalized.split('').map((ch) => (ch === '%' || ch === '_' ? String.fromCharCode(92) + ch : ch)).join('') + '%'
+    const sessions = this.queryDataRows('SELECT data FROM sessions ORDER BY updated_at DESC', [])
+    const hits: MessageSearchHit[] = []
+    for (const session of sessions) {
+      if (hits.length >= cap) break
+      const sessionId = asString(session.id)
+      // 划词侧聊不是主对话：正文搜索不该把它当成可跳转的历史
+      if (!sessionId || typeof session.archived_at === 'number' || isSideSessionRow(session)) continue
+      const rows = needsFullScan
+        ? this.queryDataRows('SELECT data FROM messages WHERE session_id = ? ORDER BY rowid', [sessionId])
+        : this.queryDataRows('SELECT data FROM messages WHERE session_id = ? AND data LIKE ? ESCAPE ? ORDER BY rowid', [sessionId, likePattern, String.fromCharCode(92)])
+      for (const row of rows) {
+        const content = typeof row.content === 'string' ? row.content : ''
+        const match = buildExcerpt(content, normalized)
+        if (!match) continue
+        hits.push({
+          sessionId,
+          messageId: asString(row.id),
+          excerpt: match.excerpt,
+          matchIndex: match.matchIndex,
+          timestamp: asNumber(row.timestamp),
+        })
+        if (hits.length >= cap) break
+      }
+    }
+    return hits
+  }
+
+}
 
 // ── JSON 引擎（旧实现原样保留为降级路径：SQLite 不可用时行为与旧版完全一致）──
 
@@ -839,7 +1014,11 @@ class JsonChatStore implements ChatStore {
   readonly kind = 'json' as const
   private writeQueue: Promise<void> = Promise.resolve()
 
-  constructor(private readonly filePath: string, private readonly degradedMeta?: DegradedMeta) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly degradedMeta?: DegradedMeta,
+    private readonly onSessionDeleted?: (id: string) => void,
+  ) {}
 
   private enqueue(fn: () => void): Promise<void> {
     const write = this.writeQueue.then(fn)
@@ -930,6 +1109,23 @@ class JsonChatStore implements ChatStore {
       db.sessions = db.sessions.filter((s) => s.id !== id)
       delete db.messages[id]
       this.writeDb(db)
+      this.onSessionDeleted?.(id)
+    })
+  }
+
+  /** 归档 / 恢复：与 SQLite 引擎同语义（只改会话行；恢复时刷新 updated_at） */
+  async setSessionArchived(id: string, archivedAt: number | null): Promise<void> {
+    await this.enqueue(() => {
+      const db = this.readDb()
+      const session = db.sessions.find((s) => s.id === id)
+      if (!session) return
+      if (archivedAt === null) {
+        delete session.archived_at
+        session.updated_at = Date.now()
+      } else {
+        session.archived_at = archivedAt
+      }
+      this.writeDb(db)
     })
   }
 
@@ -955,8 +1151,11 @@ class JsonChatStore implements ChatStore {
         id: asString(row.id),
         title: asString(row.title),
         updatedAt: asNumber(row.updated_at),
+        archived: typeof row.archived_at === 'number',
+        side: isSideSessionRow(row),
       }))
-      .filter((row) => row.id !== '')
+      .filter((row) => row.id !== '' && !row.archived && !row.side)
+      .map(({ id, title, updatedAt }) => ({ id, title, updatedAt }))
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
@@ -1105,6 +1304,73 @@ class JsonChatStore implements ChatStore {
       this.writeDb(db)
     })
   }
+
+  /**
+   * 会话分叉（JSON 引擎）：整份读写在一次 enqueue 内完成，写盘走原子替换，
+   * 因此与 SQLite 的单事务等价 —— 失败时磁盘上不会留下半条会话。
+   */
+  async forkSession(input: ForkSessionInput): Promise<ForkSessionResult> {
+    const { sourceSessionId, anchorMessageId, newSessionId, expectedHistoryVersion } = input
+    if (typeof sourceSessionId !== 'string' || !sourceSessionId) throw new Error('fork-invalid-source')
+    if (typeof anchorMessageId !== 'string' || !anchorMessageId) throw new Error('fork-invalid-anchor')
+    if (typeof newSessionId !== 'string' || !newSessionId) throw new Error('fork-invalid-target')
+
+    let result: ForkSessionResult | null = null
+    await this.enqueue(() => {
+      const db = this.readDb()
+      const source = db.sessions.find((s) => s.id === sourceSessionId)
+      if (!source) throw new Error('fork-source-not-found')
+      if (db.sessions.some((s) => s.id === newSessionId)) throw new Error('fork-target-exists')
+      const rows = (db.messages[sourceSessionId] ?? []) as unknown as MessageRow[]
+      const decision = planSessionFork(rows, anchorMessageId, expectedHistoryVersion)
+      if (!decision.ok) throw new Error(`fork-${decision.error}`)
+
+      const now = Date.now()
+      db.sessions.push({ ...source, id: newSessionId, created_at: now, updated_at: now })
+      const copies = forkMessageRows(decision.plan.prefix, newSessionId, makeForkMessageId)
+      db.messages[newSessionId] = copies as unknown as Row[]
+      this.writeDb(db)
+      result = {
+        sessionId: newSessionId,
+        anchorMessageId,
+        messageCount: copies.length,
+        snapshotRefs: decision.plan.snapshotRefs,
+      }
+    })
+    if (!result) throw new Error('fork-failed')
+    return result
+  }
+  /** 对话正文搜索（JSON 引擎）：有界扫描 —— 命中数到上限即停，不把整库读进内存反复解析 */
+  async searchMessages(query: string, limit = 40): Promise<MessageSearchHit[]> {
+    await this.settled()
+    const normalized = normalizeQuery(query)
+    if (!normalized) return []
+    const cap = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200)
+    const db = this.readDb()
+    const sessions = [...db.sessions].sort((a, b) => asNumber(b.updated_at) - asNumber(a.updated_at))
+    const hits: MessageSearchHit[] = []
+    for (const session of sessions) {
+      if (hits.length >= cap) break
+      const sessionId = asString(session.id)
+      // 划词侧聊不是主对话：正文搜索不该把它当成可跳转的历史
+      if (!sessionId || typeof session.archived_at === 'number' || isSideSessionRow(session)) continue
+      for (const row of db.messages[sessionId] ?? []) {
+        const content = typeof row.content === 'string' ? row.content : ''
+        const match = buildExcerpt(content, normalized)
+        if (!match) continue
+        hits.push({
+          sessionId,
+          messageId: asString(row.id),
+          excerpt: match.excerpt,
+          matchIndex: match.matchIndex,
+          timestamp: asNumber(row.timestamp),
+        })
+        if (hits.length >= cap) break
+      }
+    }
+    return hits
+  }
+
 }
 
 
@@ -1114,6 +1380,7 @@ export interface CreateChatStoreOptions {
   userDataDir: string
   /** sql-wasm.wasm 的字节；缺失（打包异常等）直接降级 JSON 引擎 */
   wasmBinary?: Buffer
+  onSessionDeleted?: (id: string) => void
 }
 
 export async function createChatStore(options: CreateChatStoreOptions): Promise<ChatStore> {
@@ -1232,6 +1499,7 @@ export async function createChatStore(options: CreateChatStoreOptions): Promise<
       sqlitePath,
       Number(revisionRow[0]?.values[0]?.[0] ?? 0) || 0,
       parseRecentsValue(recentsRow[0]?.values[0]?.[0]),
+      options.onSessionDeleted,
     )
     store.flush() // 迁移/建库后立即落盘，确保崩溃不丢迁移成果
     return store
@@ -1245,7 +1513,7 @@ export async function createChatStore(options: CreateChatStoreOptions): Promise<
     // 降级标记：这一次降级期间写入的内容，恢复时要并回 SQLite（BE-02）。
     // 不带标记的话，恢复时这份 JSON 只会被当成历史迁移残留，新增消息直接看不见。
     const degradedMeta = makeDegradedMeta(legacyPath, sqlitePath)
-    return new JsonChatStore(legacyPath, degradedMeta)
+    return new JsonChatStore(legacyPath, degradedMeta, options.onSessionDeleted)
   }
 }
 
@@ -1257,6 +1525,14 @@ export function registerDbIpcHandlers(store: ChatStore): void {
     store.updateSessionTitle(id, title, updatedAt),
   )
   ipcMain.handle('dbDeleteSession', (_e, id: string) => store.deleteSession(id))
+  // 归档只接受「有限数字」或 null（恢复）；其它输入一律拒绝，避免把脏值写进会话行
+  ipcMain.handle('dbSetSessionArchived', (_e, id: unknown, archivedAt: unknown) => {
+    if (typeof id !== 'string' || !id) throw new Error('Invalid session id')
+    if (archivedAt !== null && (typeof archivedAt !== 'number' || !Number.isFinite(archivedAt))) {
+      throw new Error('Invalid archivedAt')
+    }
+    return store.setSessionArchived(id, archivedAt)
+  })
   ipcMain.handle('dbGetAllSessions', () => store.getAllSessions())
   ipcMain.handle('dbGetRecents', () => store.getRecents())
   ipcMain.handle('dbGetRevision', () => store.getRevision())
@@ -1275,6 +1551,10 @@ export function registerDbIpcHandlers(store: ChatStore): void {
     ) => store.updateMessage(id, content, toolCalls, toolResults, thinkingContent, finishReason),
   )
   ipcMain.handle('dbGetMessages', (_e, sessionId: string) => store.getMessages(sessionId))
+  // 对话正文搜索：只读，但会扫描全库内容，远程一律 403（见 webui-server.ts 黑名单）
+  ipcMain.handle('dbSearchMessages', (_e, query: unknown, limit: unknown) =>
+    store.searchMessages(typeof query === 'string' ? query : '', typeof limit === 'number' ? limit : 40),
+  )
   ipcMain.handle('dbDeleteMessagesBefore', (_e, sessionId: string, beforeId: string) =>
     store.deleteMessagesBefore(sessionId, beforeId),
   )

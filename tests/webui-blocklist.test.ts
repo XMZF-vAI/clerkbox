@@ -71,6 +71,21 @@ describe('WebUI 远程调用黑名单', () => {
     }
   })
 
+  it('语音识别与凭据通道仅限桌面本地调用', () => {
+    for (const channel of [
+      'voiceRecognitionStatus',
+      'recognizeVoice',
+    ]) {
+      expect(REMOTE_INVOKE_BLOCKLIST).toContain(channel)
+    }
+  })
+
+  it('传统 WebUI 拒绝命令任务的启动、等待、日志读取和进程停止', () => {
+    for (const channel of ['startCommandTask', 'waitForCommandTask', 'listCommandTasks', 'stopCommandTask', 'cancelCommandTaskCall']) {
+      expect(REMOTE_INVOKE_BLOCKLIST).toContain(channel)
+    }
+  })
+
   /**
    * Agent 动作通道：风险高于 executeCommand。
    * agentBrowser:command 能让远程调用方驱动本机 Agent 浏览器（导航任意 http(s)、点页面、填表单）；

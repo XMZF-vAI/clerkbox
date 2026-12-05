@@ -32,7 +32,8 @@ import {
   scheduleForModel,
 } from '../src/lib/scheduled-task-proposal'
 import { SCHEDULE_TOOLS, SCHEDULE_TOOL_NAME, executeScheduledTaskTool } from '../src/lib/scheduled-task-tool'
-import type { ScheduledTask } from '../src/types/scheduled-task'
+import { MAX_INTERVAL_MS, MIN_INTERVAL_MS } from '../src/lib/scheduled-task'
+import type { IntervalSchedule, OnceSchedule, ScheduledTask } from '../src/types/scheduled-task'
 
 const CTX = { sessionId: 's-current', workingDir: 'C:\\work\\proj' }
 
@@ -94,11 +95,27 @@ describe('工具注册与模式可见性', () => {
   })
 })
 
-describe('计划校验：只认周期 + 本地时刻', () => {
+describe('计划校验：日历 / 一次性 / 固定间隔', () => {
   /** 取解析失败的消息（成功时直接让断言炸掉，避免测试里到处写三元） */
   const errorOf = (result: ReturnType<typeof parseTaskSchedule>): string => {
     if (result.ok) throw new Error('expected a parse failure')
     return result.error
+  }
+
+  const onceOf = (raw: unknown): OnceSchedule => {
+    const result = parseTaskSchedule(raw)
+    if (!result.ok || result.value.kind !== 'once') {
+      throw new Error(`expected a once schedule, got ${result.ok ? result.value.kind : result.error}`)
+    }
+    return result.value
+  }
+
+  const intervalOf = (raw: unknown): IntervalSchedule => {
+    const result = parseTaskSchedule(raw)
+    if (!result.ok || result.value.kind !== 'interval') {
+      throw new Error(`expected an interval schedule, got ${result.ok ? result.value.kind : result.error}`)
+    }
+    return result.value
   }
 
   it('四种周期都能解析，weekly/monthly 补齐约束字段', () => {
@@ -106,21 +123,69 @@ describe('计划校验：只认周期 + 本地时刻', () => {
     expect(weekly.ok && weekly.value).toEqual({ kind: 'weekly', hour: 10, minute: 0, weekday: 2 })
     const monthly = parseTaskSchedule({ kind: 'monthly', month_day: 28, hour: 9, minute: 5 })
     expect(monthly.ok).toBe(true)
-    if (!monthly.ok) return
+    if (!monthly.ok || monthly.value.kind !== 'monthly') return
     expect(monthly.value.monthDay).toBe(28)
     expect(scheduleForModel(monthly.value)).toBe('monthly on day 28 09:05')
   })
 
-  it('一次性计划给出可转述的拒绝理由，而不是含糊报错', () => {
-    for (const kind of ['once', 'interval', 'tomorrow', 'in_20_minutes']) {
+  it('once 接受 epoch 毫秒、纯数字串与 ISO 字符串', () => {
+    const at = Date.parse('2026-12-05T09:00:00.000Z')
+    expect(onceOf({ kind: 'once', at: '2026-12-05T09:00:00.000Z' })).toEqual({ kind: 'once', at })
+    expect(onceOf({ kind: 'once', at })).toEqual({ kind: 'once', at })
+    expect(onceOf({ kind: 'once', at: String(at) })).toEqual({ kind: 'once', at })
+    expect(scheduleForModel(onceOf({ kind: 'once', at }))).toBe('once at 2026-12-05T09:00:00.000Z')
+  })
+
+  it('interval 接受 every_minutes / everyMs，并把间隔收紧到上下限', () => {
+    expect(intervalOf({ kind: 'interval', every_minutes: 90 }).everyMs).toBe(90 * 60_000)
+    expect(intervalOf({ kind: 'interval', everyMs: 120_000 }).everyMs).toBe(120_000)
+    expect(intervalOf({ kind: 'interval', every_minutes: 0.1 }).everyMs).toBe(MIN_INTERVAL_MS)
+    expect(intervalOf({ kind: 'interval', every_minutes: 999_999 }).everyMs).toBe(MAX_INTERVAL_MS)
+    const anchored = intervalOf({ kind: 'interval', every_minutes: 120, anchor_at: '2026-12-05T09:00:00.000Z' })
+    expect(anchored).toEqual({
+      kind: 'interval',
+      everyMs: 120 * 60_000,
+      anchorAt: Date.parse('2026-12-05T09:00:00.000Z'),
+    })
+    // 不给锚点 → 落回当前时刻
+    expect(Math.abs(intervalOf({ kind: 'interval', every_minutes: 5 }).anchorAt - Date.now())).toBeLessThan(5_000)
+    expect(scheduleForModel(intervalOf({ kind: 'interval', every_minutes: 90, anchor_at: '2026-12-05T09:00:00.000Z' })))
+      .toBe('every 1h 30m from 2026-12-05T09:00:00.000Z')
+  })
+
+  it('once / interval 缺字段或给脏值一律显式报错，绝不静默纠正', () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ kind: 'once' }, 'schedule.at is required'],
+      [{ kind: 'once', at: 'not-a-date' }, 'schedule.at is not a valid timestamp'],
+      [{ kind: 'once', at: null }, 'schedule.at is required'],
+      [{ kind: 'once', at: Number.POSITIVE_INFINITY }, 'finite epoch-millisecond timestamp'],
+      [{ kind: 'interval' }, 'schedule.every_minutes'],
+      [{ kind: 'interval', every_minutes: 0 }, 'positive number of minutes'],
+      [{ kind: 'interval', every_minutes: -5 }, 'positive number of minutes'],
+      [{ kind: 'interval', every_minutes: 'soon' }, 'positive number of minutes'],
+      [{ kind: 'interval', every_minutes: 30, anchor_at: 'whenever' }, 'schedule.anchor_at is not a valid timestamp'],
+    ]
+    for (const [input, expected] of cases) {
+      const error = errorOf(parseTaskSchedule(input))
+      expect(error.startsWith('Error'), JSON.stringify(input)).toBe(true)
+      expect(error, JSON.stringify(input)).toContain(expected)
+    }
+  })
+
+  it('未知 kind 与日历模式上的时刻字段仍然拒绝，并给出可转述的引导', () => {
+    for (const kind of ['tomorrow', 'in_20_minutes', 'one_time']) {
       const error = errorOf(parseTaskSchedule({ kind, hour: 9, minute: 0 }))
       expect(error.startsWith('Error'), kind).toBe(true)
-      expect(error, kind).toMatch(/one-shot schedule .* is not supported/)
-      expect(error, kind).toMatch(/recurring only/)
+      expect(error, kind).toMatch(/not a supported plan/)
+      expect(error, kind).toMatch(/kind="once"/)
     }
-    // 字段级的一次性写法同样拒绝
+    expect(errorOf(parseTaskSchedule({ kind: 'hourly', hour: 9, minute: 0 })))
+      .toMatch(/invalid; expected daily \| weekdays \| weekly \| monthly \| once \| interval/)
+    // 日历模式不接受绝对时刻：一次性写法必须显式换成 kind=once
     expect(errorOf(parseTaskSchedule({ kind: 'daily', at: '2026-09-28T09:00:00', hour: 9, minute: 0 })))
-      .toMatch(/schedule.at is not supported/)
+      .toMatch(/schedule.at is not supported on a recurring plan/)
+    expect(errorOf(parseTaskSchedule({ kind: 'daily', every_minutes: 30, hour: 9, minute: 0 })))
+      .toMatch(/schedule.every_minutes is not supported on a recurring plan/)
   })
 
   it('越界与缺字段逐个报错，绝不静默纠正', () => {

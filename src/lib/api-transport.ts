@@ -235,11 +235,15 @@ async function openDirectStream(
 /**
  * 非流式请求（compact 用）。同样两条路，返回已解析的 JSON。
  */
-export async function postJson(cfg: TransportConfig, body: unknown): Promise<unknown> {
+export async function postJson(cfg: TransportConfig, body: unknown, signal?: AbortSignal): Promise<unknown> {
   if (!cfg.directFetch) {
     // 主进程代理没有独立的非流式通道 —— 复用流式通道把分片拼回完整响应体。
     // 非流式响应体本身很小（一段摘要），拼接开销可忽略。
     const ac = new AbortController()
+    if (signal) {
+      if (signal.aborted) ac.abort()
+      else signal.addEventListener('abort', () => ac.abort(), { once: true })
+    }
     const stream = await openChatStream(cfg, body, ac.signal)
     let text = ''
     for await (const chunk of stream) text += chunk
@@ -255,6 +259,7 @@ export async function postJson(cfg: TransportConfig, body: unknown): Promise<unk
     method: 'POST',
     headers: headersFor(cfg.apiCompat, cfg.apiKey, { direct: true }),
     body: serializeRequestBody(body),
+    signal,
   })
   if (!response.ok) {
     const errText = redactApiKey(await readBoundedText(response, DIRECT_ERROR_LIMIT).catch(() => ''), cfg.apiKey)

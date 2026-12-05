@@ -14,13 +14,15 @@
  */
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ChevronDown, CircleCheck, CircleX, CircleDashed, Loader2, Square } from 'lucide-react'
+import { ChevronDown, CircleCheck, CircleX, CircleDashed, Loader2, PanelRightOpen, Square } from 'lucide-react'
 import { MonoBlock, ToolDetailPanel, ToolSkeleton, ToolStatusLine, useToolDuration } from './ToolShell'
 import type { ToolRendererProps } from './resolveRenderer'
 import { parseWorkflowRunTail, type WorkflowRunTail, type WorkflowStepStatus } from '../../../lib/workflow-runtime'
 import { analyzeWorkflowScript, buildWorkflowGraphView, buildWorkflowGraphViewFromTail } from '../../../lib/workflow-graph'
 import { useWorkflowRunsStore } from '../../../stores/workflow-runs-store'
+import { useWorkbenchStore } from '../../../stores/workbench-store'
 import { stopWorkflowRunControlled } from '../../../lib/workflow-control'
+import { isWebUIMode } from '../../../lib/ipc-client'
 import { MarkdownContent } from '../MarkdownContent'
 import { WorkflowGraph } from './WorkflowGraph'
 
@@ -90,6 +92,8 @@ export default function WorkflowRenderer({ call, result, isError, args, vibe = f
   if (running && !progress) return <ToolSkeleton vibe={vibe} lines={3} />
 
   const working = progress?.steps.filter((step) => step.status === 'running').length ?? 0
+  const runId = run?.runId ?? progress?.runId
+  const pendingInputs = progress?.pendingInputs?.length ?? 0
 
   const handleStop = async () => {
     if (!run?.runId || stopping) return
@@ -103,7 +107,7 @@ export default function WorkflowRenderer({ call, result, isError, args, vibe = f
 
   return (
     <ToolDetailPanel vibe={vibe}>
-      <div className="flex min-w-0 items-baseline gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className={`shrink-0 text-ui-xs font-medium ${vibe ? 'text-white/85' : 'text-dark-onSurface/85'}`}>
           {running || backgroundRunning ? t('toolRenderer.workflowRunning') : t('toolRenderer.workflowTitle')}
         </span>
@@ -117,6 +121,18 @@ export default function WorkflowRenderer({ call, result, isError, args, vibe = f
           {t('toolRenderer.workflowPhaseCount', { count: view.phases.length })}
           {(running || backgroundRunning) && working > 0 && ` · ${t('toolRenderer.workflowAgentsWorking', { count: working })}`}
         </span>
+        {!isWebUIMode && sessionId && runId && (
+          <button
+            type="button"
+            onClick={() => useWorkbenchStore.getState().openWorkflow(sessionId, runId)}
+            title={t(pendingInputs ? 'workflow.pendingInputs' : 'workflow.manageRun')}
+            aria-label={t(pendingInputs ? 'workflow.pendingInputs' : 'workflow.manageRun')}
+            className={`md-focus flex min-h-7 shrink-0 items-center justify-center gap-1.5 rounded-md3-xs px-1.5 text-ui-xs transition-colors ${vibe ? 'text-white/70 hover:bg-white/10 hover:text-white' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh hover:text-dark-onSurface'}`}
+          >
+            <PanelRightOpen size={14} className="shrink-0" aria-hidden />
+            {pendingInputs > 0 && <span className="text-md-warning">{t('workflow.pendingInputs')}</span>}
+          </button>
+        )}
         {backgroundRunning && (
           <button
             type="button"
