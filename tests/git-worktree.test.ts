@@ -347,7 +347,8 @@ describeGit('真实仓库：创建 / 校验 / 清理 / 移除', () => {
         console.error('[git-worktree] create issues:', JSON.stringify(result.issues))
         console.error('[git-worktree] input:', JSON.stringify(input))
         try {
-          console.error('[git-worktree] target realpath:', fs.realpathSync(input.targetPath))
+          const targetPath = input.targetPath
+          if (targetPath) console.error('[git-worktree] target realpath:', fs.realpathSync(targetPath))
         } catch (error) {
           console.error('[git-worktree] target realpath failed:', String(error))
         }
