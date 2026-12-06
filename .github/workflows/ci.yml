@@ -20,6 +20,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Generate development voice configuration
+        run: npm run build:voice-credentials
+
       - name: Typecheck (renderer + electron + tests)
         run: npx tsc -p tsconfig.json --noEmit
 
