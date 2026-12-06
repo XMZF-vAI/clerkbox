@@ -15,12 +15,14 @@ import {
   type PluginGrantEntry,
   type PluginGrantKey,
   type PluginGrants,
+  type PluginHookComponent,
   type PluginManifest,
   type PluginMcpComponent,
   type PluginSkillComponent,
   type PluginSource,
   type PluginSourceType,
 } from '../types/plugin'
+import { parseSessionHookDefinition, SessionHookError } from './session-hooks'
 
 export type PluginManifestErrorCode =
   | 'invalid-manifest'
@@ -44,7 +46,7 @@ export class PluginManifestError extends Error {
   }
 }
 
-export const PLUGIN_COMPONENT_KINDS: readonly PluginComponentKind[] = ['skill', 'mcp', 'command', 'agent']
+export const PLUGIN_COMPONENT_KINDS: readonly PluginComponentKind[] = ['skill', 'mcp', 'command', 'agent', 'hook']
 export const PLUGIN_GRANT_KEYS: readonly PluginGrantKey[] = ['filesystem', 'network', 'tools', 'commands']
 export const PLUGIN_SOURCE_TYPES: readonly PluginSourceType[] = ['local', 'url', 'builtin']
 
@@ -55,6 +57,7 @@ const SKILL_FIELDS = [...COMPONENT_BASE_FIELDS, 'path'] as const
 const AGENT_FIELDS = [...COMPONENT_BASE_FIELDS, 'path'] as const
 const MCP_FIELDS = [...COMPONENT_BASE_FIELDS, 'transport', 'command', 'args', 'env', 'url', 'headers'] as const
 const COMMAND_FIELDS = [...COMPONENT_BASE_FIELDS, 'prompt'] as const
+const HOOK_FIELDS = [...COMPONENT_BASE_FIELDS, 'event', 'execution', 'command', 'args', 'variables', 'toolNames', 'matcher', 'timeoutMs'] as const
 
 /** 包 ID：大小写无关的短标识，不含 `:`（命名空间分隔符）与路径分隔符 */
 export const PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
@@ -210,6 +213,37 @@ function parseComponent(value: unknown, field: string): PluginComponent {
     return component
   }
 
+  if (kind === 'hook') {
+    rejectUnknownFields(value, HOOK_FIELDS, field)
+    if (base.grants.commands !== true) {
+      fail('invalid-field', `${field}.grants.commands`, 'hook components require an explicit commands grant')
+    }
+    try {
+      const hook = parseSessionHookDefinition({
+        id: name,
+        event: value.event,
+        execution: value.execution,
+        command: value.command,
+        args: value.args,
+        variables: value.variables,
+        toolNames: value.toolNames,
+        matcher: value.matcher,
+        timeoutMs: value.timeoutMs,
+      })
+      const component: PluginHookComponent = {
+        ...base, kind, event: hook.event, command: hook.command, args: hook.args, variables: hook.variables,
+        ...(hook.execution ? { execution: hook.execution } : {}),
+        ...(hook.toolNames ? { toolNames: hook.toolNames } : {}),
+        ...(hook.matcher ? { matcher: hook.matcher } : {}),
+        timeoutMs: hook.timeoutMs,
+      }
+      return component
+    } catch (error) {
+      if (!(error instanceof SessionHookError)) throw error
+      fail('invalid-field', `${field}.${error.field}`, error.message)
+    }
+  }
+
   rejectUnknownFields(value, COMMAND_FIELDS, field)
   const prompt = requireString(value.prompt, `${field}.prompt`)
   const component: PluginCommandComponent = { ...base, kind: 'command', prompt }
@@ -301,6 +335,14 @@ export function namespaceComponentSlug(pluginId: string, componentName: string):
   return `${pluginId}--${componentName}`
 }
 
+/** 钩子的持久 ID 受 64 字符限制，完整包 ID 和组件名参与哈希。 */
+export async function pluginHookId(pluginId: string, componentName: string): Promise<string> {
+  const data = new TextEncoder().encode(namespaceComponentId(pluginId, componentName))
+  const digest = await crypto.subtle.digest('SHA-256', data)
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+  return `plugin-${hex.slice(0, 57)}`
+}
+
 /** 把 manifest 的全部授权摊平成可比对的字符串条目 */
 export function listGrantEntries(manifest: PluginManifest): PluginGrantEntry[] {
   const entries: PluginGrantEntry[] = []
@@ -345,11 +387,13 @@ export function summarizePluginComponents(manifest: PluginManifest): {
   mcpServers: PluginMcpComponent[]
   commands: PluginCommandComponent[]
   agents: PluginAgentComponent[]
+  hooks: PluginHookComponent[]
 } {
   return {
     skills: manifest.components.filter((c): c is PluginSkillComponent => c.kind === 'skill'),
     mcpServers: manifest.components.filter((c): c is PluginMcpComponent => c.kind === 'mcp'),
     commands: manifest.components.filter((c): c is PluginCommandComponent => c.kind === 'command'),
     agents: manifest.components.filter((c): c is PluginAgentComponent => c.kind === 'agent'),
+    hooks: manifest.components.filter((c): c is PluginHookComponent => c.kind === 'hook'),
   }
 }

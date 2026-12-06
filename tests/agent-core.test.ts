@@ -575,6 +575,28 @@ describe('runReactLoop · 黄金序列', () => {
     expect(msgs2.some((m) => m.role === 'tool' && m.content === 'FILE-CONTENT')).toBe(true)
   })
 
+  it('实际工具失败时发出失败钩子，不向钩子传工具输出，并保留 tool.after', async () => {
+    const { ports } = makePorts({
+      execute: async () => 'Error: private tool output',
+      turns: [toolTurn('read_file', { path: 'secret.txt' }), textTurn('done')],
+    })
+    const hooks = vi.fn(async (..._args: Parameters<NonNullable<AgentPorts['sessionHooks']>>) => [])
+    ports.sessionHooks = hooks
+
+    await runLoop(ports)
+
+    expect(hooks).toHaveBeenCalledWith('tool.before', expect.objectContaining({
+      sessionId: 's1', toolName: 'read_file', workingDir: expect.any(String), messageId: expect.any(String),
+    }), expect.any(AbortSignal))
+    expect(hooks).toHaveBeenCalledWith('tool.after', expect.objectContaining({
+      sessionId: 's1', toolName: 'read_file', workingDir: expect.any(String), messageId: expect.any(String),
+    }), expect.any(AbortSignal))
+    expect(hooks).toHaveBeenCalledWith('tool.failed', expect.objectContaining({
+      sessionId: 's1', toolName: 'read_file', workingDir: expect.any(String), messageId: expect.any(String),
+    }), expect.any(AbortSignal))
+    expect(JSON.stringify(hooks.mock.calls)).not.toContain('private tool output')
+  })
+
   it('工具调用参数分片累加后正确 JSON 解析', async () => {
     const { ports, tools, workingDir } = makePorts({
       turns: [[
@@ -707,6 +729,67 @@ describe('runReactLoop · 权限与运行时防护', () => {
     await runLoop(ports)
     expect(permission.confirm).toHaveBeenCalledTimes(1)
     expect(tools.execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('人工审批触发审批钩子后仍完全沿用原审批决议', async () => {
+    const { ports, tools, permission } = makePorts({
+      settings: { approvalMode: 'manual' },
+      turns: [toolTurn('execute_command', { command: 'rm -rf /tmp/x' }), textTurn('done')],
+    })
+    const hooks = vi.fn(async (..._args: Parameters<NonNullable<AgentPorts['sessionHooks']>>) => [])
+    const gate = vi.fn(async () => ({ blocked: false, cancelled: false, records: [] }))
+    ports.sessionHooks = hooks
+    ports.sessionHookBeforeTool = gate
+
+    await runLoop(ports)
+
+    expect(permission.confirm).toHaveBeenCalledOnce()
+    expect(tools.execute).toHaveBeenCalledOnce()
+    expect(hooks).toHaveBeenCalledWith('tool.permission.requested', expect.objectContaining({
+      sessionId: 's1', toolName: 'execute_command', workingDir: expect.any(String), messageId: expect.any(String),
+    }), expect.any(AbortSignal))
+    expect(hooks).toHaveBeenCalledWith('tool.before', expect.objectContaining({ toolName: 'execute_command' }), expect.any(AbortSignal))
+    const permissionHookCall = hooks.mock.calls.findIndex(([event]) => event === 'tool.permission.requested')
+    const beforeHookCall = hooks.mock.calls.findIndex(([event]) => event === 'tool.before')
+    expect(permissionHookCall).toBeGreaterThanOrEqual(0)
+    expect(beforeHookCall).toBeGreaterThan(permissionHookCall)
+    expect(gate.mock.invocationCallOrder[0]).toBeLessThan(permission.confirm.mock.invocationCallOrder[0]!)
+    expect(hooks.mock.invocationCallOrder[beforeHookCall]).toBeGreaterThan(permission.confirm.mock.invocationCallOrder[0]!)
+  })
+
+  it('gate 端口异常后继续人工审批，用户拒绝时不发出执行前通知', async () => {
+    const { ports, tools, permission } = makePorts({
+      settings: { approvalMode: 'manual' },
+      turns: [toolTurn('execute_command', { command: 'rm -rf /tmp/x' }), textTurn('done')],
+    })
+    const hooks = vi.fn(async (..._args: Parameters<NonNullable<AgentPorts['sessionHooks']>>) => [])
+    ports.sessionHooks = hooks
+    ports.sessionHookBeforeTool = vi.fn(async () => { throw new Error('hook host unavailable') })
+    permission.confirm.mockResolvedValueOnce({ approved: false, scope: 'once' })
+
+    await runLoop(ports)
+
+    expect(permission.confirm).toHaveBeenCalledOnce()
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(hooks.mock.calls.map(([event]) => event)).toContain('tool.permission.requested')
+    expect(hooks.mock.calls.map(([event]) => event)).not.toContain('tool.before')
+  })
+
+  it('等待明确启用的 before-tool gate；拦截时不请求权限也不运行工具', async () => {
+    const { ports, tools, permission, session } = makePorts({
+      settings: { approvalMode: 'full' },
+      turns: [toolTurn('execute_command', { command: 'echo hello' }), textTurn('done')],
+    })
+    ports.sessionHookBeforeTool = vi.fn(async () => ({ blocked: true, cancelled: false, reason: 'private hook output', records: [] }))
+
+    await runLoop(ports)
+
+    expect(ports.sessionHookBeforeTool).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 's1', toolName: 'execute_command', workingDir: expect.any(String), messageId: expect.any(String),
+    }), expect.any(AbortSignal))
+    expect(permission.confirm).not.toHaveBeenCalled()
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(session.messages.find((message) => message.role === 'tool')?.content).not.toContain('private hook output')
   })
 
   it('审批请求带结构化入参（宿主与界面靠它画预览、算「本会话允许」的匹配键）', async () => {

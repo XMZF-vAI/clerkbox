@@ -24,6 +24,10 @@ export interface CommandTaskCall {
 export interface CommandTaskRequest extends CommandTaskCall {
   subAgentId?: string
   command: string
+  /** Optional direct executable arguments. When present, the command runs without a shell and only locally. */
+  argv?: string[]
+  /** Optional UTF-8 text written to the child's stdin, then closed. */
+  stdin?: string
   cwd?: string
   /**
    * 工作区目标 id（缺省 = 本机）。任务在哪里运行由它决定，与「谁操控宿主」的设备配对无关。

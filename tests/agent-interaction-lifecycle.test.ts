@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentCommandResult } from '../src/agent-core/protocol'
+import type { AgentCommand, AgentCommandResult } from '../src/agent-core/protocol'
 import type { CompactionResult } from '../src/types/agent'
 import type { StateCreator } from 'zustand'
 
@@ -29,7 +29,8 @@ vi.mock('zustand', async (importOriginal) => {
 const h = vi.hoisted(() => ({
   mode: 'renderer' as 'main' | 'renderer',
   ensureMode: vi.fn<() => Promise<'main' | 'renderer'>>(),
-  command: vi.fn<() => Promise<AgentCommandResult>>(async () => ({ ok: true })),
+  command: vi.fn<(command: AgentCommand) => Promise<AgentCommandResult>>(async () => ({ ok: true })),
+  syncDesktopSessionHooks: vi.fn(async () => undefined),
   resync: vi.fn(async () => undefined),
   compact: vi.fn<() => Promise<CompactionResult>>(),
   loop: vi.fn(async () => new Promise<void>(() => undefined)),
@@ -53,6 +54,7 @@ vi.mock('../src/lib/ipc-client', () => ({
     homeDir: () => '/test',
     kvGet: async () => null,
     kvPatch: async ({ value }: { value: string | null }) => ({ value }),
+    syncDesktopSessionHooks: h.syncDesktopSessionHooks,
   }, { get: (target, key) => Reflect.get(target, key) ?? (async () => undefined) }),
 }))
 vi.mock('../src/lib/compact', async (importOriginal) => ({
@@ -77,6 +79,7 @@ beforeEach(async () => {
   h.mode = 'renderer'
   h.ensureMode.mockReset().mockImplementation(async () => h.mode)
   h.command.mockReset().mockResolvedValue({ ok: true })
+  h.syncDesktopSessionHooks.mockReset().mockResolvedValue(undefined)
   h.compact.mockReset().mockImplementation(() => new Promise(() => undefined))
   h.resync.mockReset().mockResolvedValue(undefined)
   h.loop.mockReset().mockImplementation(async () => new Promise<void>(() => undefined))
@@ -111,6 +114,27 @@ afterEach(() => {
 })
 
 describe('普通发送的受理与执行结果', () => {
+  it('桌面钩子同步失败时照常发送，仅跳过本轮钩子', async () => {
+    h.mode = 'main'
+    h.syncDesktopSessionHooks.mockRejectedValueOnce(new Error('settings unavailable'))
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      await expect(useAgent('a').sendMessage('new prompt')).resolves.toBe(true)
+      expect(h.command).toHaveBeenCalledOnce()
+      expect(h.command).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'run', sessionId: 'a', content: 'new prompt', suppressSessionHooks: true,
+      }))
+      expect(useChatStore.getState().sessionErrors.a).toBeUndefined()
+
+      await expect(useAgent('a').sendMessage('next prompt')).resolves.toBe(true)
+      expect(h.command).toHaveBeenCalledTimes(2)
+      expect(h.command.mock.calls[1]?.[0]).toMatchObject({ type: 'run', sessionId: 'a', content: 'next prompt' })
+      expect(h.command.mock.calls[1]?.[0]).not.toHaveProperty('suppressSessionHooks')
+    } finally {
+      warning.mockRestore()
+    }
+  })
+
   it('宿主明确拒绝时保留原消息和错误，不执行渲染层循环', async () => {
     h.mode = 'main'
     h.command.mockResolvedValue({ ok: false, error: 'run-command-missing-settings' })

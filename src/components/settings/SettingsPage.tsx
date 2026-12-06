@@ -116,20 +116,21 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   const SectionIcon = SETTINGS_ICONS[activeTab]
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, currentTab: Tab) => {
-    const currentIndex = SETTINGS_TABS.indexOf(currentTab)
+    const tabs = SETTINGS_TABS.filter((tab) => tab !== 'hooks' || !isWebUIMode)
+    const currentIndex = tabs.indexOf(currentTab)
     const nextIndex = event.key === (isMobile ? 'ArrowRight' : 'ArrowDown')
-      ? (currentIndex + 1) % SETTINGS_TABS.length
+      ? (currentIndex + 1) % tabs.length
       : event.key === (isMobile ? 'ArrowLeft' : 'ArrowUp')
-        ? (currentIndex - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length
+        ? (currentIndex - 1 + tabs.length) % tabs.length
         : event.key === 'Home'
           ? 0
           : event.key === 'End'
-            ? SETTINGS_TABS.length - 1
+            ? tabs.length - 1
             : -1
     if (nextIndex === -1) return
 
     event.preventDefault()
-    const nextTab = SETTINGS_TABS[nextIndex]
+    const nextTab = tabs[nextIndex]
     changeTab(nextTab)
     document.getElementById(`settings-tab-${nextTab}`)?.focus()
   }
@@ -171,7 +172,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
             {SETTINGS_GROUPS.map((group) => (
               <div key={group.key} role="group" aria-label={t(`settings.navigationGroups.${group.key}`)} className="space-y-0.5 max-md:flex max-md:gap-1 max-md:space-y-0">
                 <div aria-hidden="true" className="px-3 pb-1 text-ui-xs font-medium text-dark-onSurfaceVariant max-md:hidden">{t(`settings.navigationGroups.${group.key}`)}</div>
-                {group.tabs.map((tab) => {
+                {group.tabs.filter((tab) => tab !== 'hooks' || !isWebUIMode).map((tab) => {
                   const Icon = SETTINGS_ICONS[tab]
                   return (
               <button
@@ -258,12 +259,8 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               <McpSection />
             )}
 
-            {activeTab === 'plugins' && (
-              <div className="space-y-6">
-                <PluginBundlesSection />
-                <SessionHooksSection />
-              </div>
-            )}
+            {activeTab === 'plugins' && <PluginBundlesSection />}
+            {activeTab === 'hooks' && !isWebUIMode && <SessionHooksSection />}
 
             {activeTab === 'general' && (
               <div className="space-y-5">

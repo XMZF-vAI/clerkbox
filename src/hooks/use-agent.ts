@@ -12,8 +12,8 @@ import { useChatStore, getSessionAbortController, setSessionAbortController, pre
 import { useTokenUsageStore } from '../stores/token-usage-store'
 import { useSkillsStore } from '../stores/skills-store'
 import { toolRegistry } from '../lib/tool-registry'
-import { emitSessionHook } from '../lib/session-hook-emit'
-import { ipc } from '../lib/ipc-client'
+import { runSessionHook, runSessionHookBeforeTool, startRendererHookSession } from '../lib/session-hook-emit'
+import { ipc, isWebUIMode } from '../lib/ipc-client'
 import { buildMemoryPrompt } from '../lib/memory'
 import { compactConversation, findKeepBoundaryIndex } from '../lib/compact'
 import { computeContextUsage, getApiVisibleMessages, type ContextUsageInfo } from '../lib/context-usage'
@@ -23,6 +23,7 @@ import { findAgent } from '../lib/agent-registry'
 import { useAgentRunsStore } from '../stores/agent-runs-store'
 import { useWorkflowRunsStore } from '../stores/workflow-runs-store'
 import { requestLocalPermission } from '../stores/permission-store'
+import { syncDesktopHooks } from '../stores/session-hooks-store'
 import { agentClient } from '../lib/agent-client'
 import { hostQueue } from '../lib/host-queue'
 import { useShallow } from 'zustand/react/shallow'
@@ -191,17 +192,7 @@ export function useAgent(sessionId: string) {
     },
     tools: {
       definitions: (harnessMode, allowBackgroundCommands) => toolRegistry.getDefinitionsForMode(harnessMode, allowBackgroundCommands),
-      execute: (name, args, ctx) => {
-        const hookContext = {
-          sessionId: ctx?.sessionId ?? sessionId,
-          toolName: name,
-          workingDir: ctx?.workingDir ?? '',
-        }
-        emitSessionHook('tool.before', hookContext)
-        return toolRegistry
-          .execute(name, args, ctx)
-          .finally(() => emitSessionHook('tool.after', hookContext))
-      },
+      execute: (name, args, ctx) => toolRegistry.execute(name, args, ctx),
       findAgent: (agentType, workingDir) => findAgent(agentType, workingDir),
     },
     store: {
@@ -320,7 +311,7 @@ export function useAgent(sessionId: string) {
   /** Main send message function with full ReAct loop.
    *  返回 true 表示运行真正开始（排队消息 flush 据此决定是否放回队首）。 */
   const sendMessage = useCallback(
-    async (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[]): Promise<boolean> => {
+    async (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], suppressSessionHooks = false): Promise<boolean> => {
       if (isCloudRemoteMode() && getRemoteConnection().state !== 'connected') {
         setError(i18n.t('remoteAccess.cloudDisconnected'))
         return false
@@ -367,10 +358,19 @@ export function useAgent(sessionId: string) {
       // ——界面状态一律靠事件回流，本地不再跑循环。
       if (hostMode) {
         const cloudRemote = isCloudRemoteMode()
-        if (cloudRemote) {
-          try { await prepareCloudSession(sessionId) } catch {
-            setError(i18n.t('remoteAccess.cloudSessionUnavailable'))
+        if (cloudRemote || !isWebUIMode) {
+          try { await prepareCloudSession(sessionId, !isWebUIMode) } catch {
+            setError(i18n.t(cloudRemote ? 'remoteAccess.cloudSessionUnavailable' : 'agent.commandUnknown'))
             return false
+          }
+        }
+        let skipSessionHooks = suppressSessionHooks
+        if (!cloudRemote && !isWebUIMode && !skipSessionHooks) {
+          try {
+            await syncDesktopHooks()
+          } catch (error) {
+            console.warn('[session-hooks] skipping hooks for this run after sync failure:', error)
+            skipSessionHooks = true
           }
         }
         if (taskMode === 'goal' && content.trim()) useGoalStore.getState().setGoal(sessionId, content.trim())
@@ -383,6 +383,7 @@ export function useAgent(sessionId: string) {
             attachments,
             taskMode,
             skills,
+            ...(skipSessionHooks ? { suppressSessionHooks: true } : {}),
             settings,
             skillCatalog: catalog,
             skillReminder: buildRelevantSkillReminder(content, catalog) ?? undefined,
@@ -436,11 +437,6 @@ export function useAgent(sessionId: string) {
         ...(skills && skills.length > 0 ? { skills } : {}),
       }
       addMessage(sessionId, userMsg)
-      emitSessionHook('user.message.submitted', {
-        sessionId,
-        messageId: userMsg.id,
-        workingDir: useChatStore.getState().sessions.find((s) => s.id === sessionId)?.workingDir ?? '',
-      })
 
       // Get all messages for context.
       // addMessage 已同步把 userMsg 追加进会话，session.messages 里已包含它；
@@ -456,7 +452,21 @@ export function useAgent(sessionId: string) {
       // 受理后立即返回；生成结果通过会话状态回流，不能让输入框等待整轮执行。
       void (async () => {
         try {
-          await runReactLoop(makePorts(), ctx, contextMessages, controller, taskMode, skillReminder)
+          const ports = makePorts()
+          if (!isWebUIMode && !suppressSessionHooks && !session?.kind) {
+            ports.sessionHooks = runSessionHook
+            ports.sessionHookBeforeTool = runSessionHookBeforeTool
+            const hookContext = { sessionId, workingDir: session?.workingDir || session?.defaultWorkDir || '' }
+            void startRendererHookSession(hookContext, controller.signal)
+              .catch(() => undefined)
+              .then(() => {
+                if (!controller.signal.aborted) {
+                  return runSessionHook('user.message.submitted', { ...hookContext, messageId: userMsg.id }, controller.signal)
+                }
+              })
+              .catch(() => undefined)
+          }
+          if (!controller.signal.aborted) await runReactLoop(ports, ctx, contextMessages, controller, taskMode, skillReminder)
         } catch (err) {
           if (controller.signal.aborted) {
             abortedByUser = true

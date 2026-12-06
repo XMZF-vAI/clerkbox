@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { ipc } from '../lib/ipc-client'
-import { emitSessionHook } from '../lib/session-hook-emit'
+import { endRendererHookSession } from '../lib/session-hook-emit'
 import type { HarnessMode, Message, MessageAttachment, MessageSkillSnapshot, Session, TaskMode, ToolCall, ToolResult } from '../types/agent'
 import { normalizeHarnessMode } from '../lib/harness-modes'
 import { deriveSessionTitle, mapMessageRows, messageRewindPatch, messageToRow, messageUpdateArgs, NEW_SESSION_TITLE } from '../lib/chat-row'
@@ -51,12 +51,13 @@ function readCloudActiveSession(): string | null {
 }
 
 /** Remote runs require a host-owned DB session before the first command is admitted. */
-export async function prepareCloudSession(sessionId: string): Promise<void> {
-  if (!isCloudRemoteMode() || preparedCloudSessions.has(sessionId)) return
+export async function prepareCloudSession(sessionId: string, localHost = false): Promise<void> {
+  if ((!localHost && !isCloudRemoteMode()) || preparedCloudSessions.has(sessionId)) return
   const existing = preparingCloudSessions.get(sessionId)
   if (existing) return existing
   const session = useChatStore.getState().sessions.find((item) => item.id === sessionId)
   if (!session) throw new Error('remoteAccess.cloudSessionUnavailable')
+  if (localHost && session.messages.length > 0) return
   const pending = ipc.dbCreateSession(sessionRow(session, session.updatedAt)).then(() => { preparedCloudSessions.add(sessionId) })
   preparingCloudSessions.set(sessionId, pending)
   try { await pending } finally { preparingCloudSessions.delete(sessionId) }
@@ -648,10 +649,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }),
       }))
     }
-    emitSessionHook('session.start', {
-      sessionId: session.id,
-      workingDir: get().sessions.find((s) => s.id === session.id)?.workingDir ?? '',
-    })
     return session.id
   },
 
@@ -808,18 +805,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setStreaming: (streaming, sessionId) => {
     const sid = sessionId || get().activeSessionId
     if (!sid) return
-    // 只在「本来就在流式」时才算一次回合结束：setStreaming(false) 常被防御性重复调用
-    if (!streaming && get().streamingSessionIds.has(sid)) {
-      const finished = get().sessions.find((s) => s.id === sid)
-      if (finished) {
-        const lastAssistant = [...finished.messages].reverse().find((m) => m.role === 'assistant')
-        emitSessionHook('assistant.turn.finished', {
-          sessionId: sid,
-          messageId: lastAssistant?.id,
-          workingDir: finished.workingDir ?? '',
-        })
-      }
-    }
     set((state) => {
       const next = new Set(state.streamingSessionIds)
       if (streaming) {
@@ -978,12 +963,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   deleteSession: (id) => {
-    const endingSession = get().sessions.find((s) => s.id === id)
-    if (endingSession) emitSessionHook('session.end', { sessionId: id, workingDir: endingSession.workingDir ?? '' })
     // 主会话被删时，它名下那些看不见的侧聊一并回收，否则摘录与对话会永远留在库里
     const orphanSideIds = get().sessions.filter((s) => s.kind === 'side' && s.parentSessionId === id).map((s) => s.id)
     set((state) => {
       if (state.rewindingSessionIds.has(id)) return state
+      endRendererHookSession(id)
       cancelPendingMessageWrites(id)
       const filtered = state.sessions.filter((s) => s.id !== id)
       logPersistenceFailure('delete session', ipc.dbDeleteSession(id))

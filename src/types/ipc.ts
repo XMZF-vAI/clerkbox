@@ -3,6 +3,7 @@ import type { AgentCommand, AgentCommandResult, AgentEvent, AgentSnapshot } from
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../remote/protocol'
 import type { JouleLoginResult, JouleStateSnapshot } from './joule'
 import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from './command-task'
+import type { SessionHookAuditRecord, SessionHookDefinition } from './session-hooks'
 import type { BrowserViewportActionResult } from '../lib/browser-viewport'
 import type {
   CarryConflict,
@@ -678,6 +679,9 @@ export interface ClerkBoxAPI {
   listCommandTasks: (sessionId: string) => Promise<CommandTaskSnapshot[]>
   stopCommandTask: (sessionId: string, taskId: string) => Promise<boolean>
   onCommandTaskChanged: (callback: (task: CommandTaskSnapshot) => void) => () => void
+  syncDesktopSessionHooks: (snapshot: { hooks: SessionHookDefinition[]; trustedDirectories: string[] }) => Promise<void>
+  listDesktopSessionHookAudit: () => Promise<SessionHookAuditRecord[]>
+  onDesktopSessionHookAudit: (callback: (record: SessionHookAuditRecord) => void) => () => void
   /** 系统全局快捷键（scope: 'global'）注册；传空数组 = 全部注销。仅桌面主窗口可调用。 */
   registerGlobalShortcuts: (bindings: Array<{ id: string; accelerator: string }>) => Promise<GlobalShortcutRegistrationResult>
   /** 系统全局快捷键被按下：主进程回调命令 id，由渲染层执行对应命令 */

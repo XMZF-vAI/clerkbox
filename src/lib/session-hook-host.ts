@@ -6,11 +6,46 @@
  * 钩子不新增任何工具能力，也不会经过远控授权面。
  */
 import { ipc } from './ipc-client'
+import { usePluginStore } from '../stores/plugin-store'
 import { useWorkspaceTrustStore } from '../stores/workspace-trust-store'
-import { SessionHookRuntime, type HookExecutor, type HookExecutionRequest } from './session-hooks'
+import type { SessionHookDefinition } from '../types/session-hooks'
+import { HOOK_GATE_MAX_REASON_LENGTH, HOOK_GATE_MAX_STDOUT_BYTES, SessionHookRuntime, type HookExecutor, type HookExecutionRequest } from './session-hooks'
 import type { HookShellType } from './session-hooks'
 
 let executionSequence = 0
+let pluginHooksRestored = false
+const registeredPluginHooks = new Map<string, { pluginId: string; version: string }>()
+
+export function beginPluginHookRestore(): boolean {
+  const wasRestored = pluginHooksRestored
+  pluginHooksRestored = false
+  registeredPluginHooks.clear()
+  return wasRestored
+}
+
+export function registerPluginHookAvailability(id: string, pluginId: string, version: string): void {
+  registeredPluginHooks.set(id, { pluginId, version })
+}
+
+export function unregisterPluginHookAvailability(id: string, pluginId: string): void {
+  if (registeredPluginHooks.get(id)?.pluginId === pluginId) registeredPluginHooks.delete(id)
+}
+
+export function finishPluginHookRestore(restoredPluginIds: ReadonlySet<string>): void {
+  for (const [id, registration] of registeredPluginHooks) {
+    if (!restoredPluginIds.has(registration.pluginId)) registeredPluginHooks.delete(id)
+  }
+  pluginHooksRestored = true
+}
+
+function isHookAvailable(hook: SessionHookDefinition): boolean {
+  if (!hook.pluginId) return true
+  const registration = registeredPluginHooks.get(hook.id)
+  // 已注册的钩子还需等待整个包提交为当前启用版本。
+  return pluginHooksRestored && registration?.pluginId === hook.pluginId &&
+    usePluginStore.getState().installed.some((plugin) =>
+      plugin.id === registration.pluginId && plugin.enabled && plugin.version === registration.version)
+}
 
 function nextExecutionId(hookId: string): string {
   executionSequence += 1
@@ -23,7 +58,7 @@ export function defaultHookShell(): HookShellType {
 }
 
 export const commandTaskHookExecutor: HookExecutor = {
-  async run(request: HookExecutionRequest): Promise<{ exitCode: number }> {
+  async run(request: HookExecutionRequest): Promise<{ exitCode: number; stdout?: string; stderr?: string }> {
     const call = {
       sessionId: `hook-${request.hookId}`.slice(0, 256),
       toolCallId: `hook-${request.hookId}`.slice(0, 256),
@@ -36,6 +71,8 @@ export const commandTaskHookExecutor: HookExecutor = {
       const result = await ipc.startCommandTask({
         ...call,
         command: request.command,
+        argv: request.argv,
+        stdin: request.stdin,
         cwd: request.cwd,
         shellType: defaultHookShell(),
         timeoutMs: request.timeoutMs,
@@ -43,7 +80,11 @@ export const commandTaskHookExecutor: HookExecutor = {
         runInBackground: false,
         allowBackground: false,
       })
-      if (result.kind === 'finished') return { exitCode: result.exitCode }
+      if (result.kind === 'finished') return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.slice(0, HOOK_GATE_MAX_STDOUT_BYTES + 1),
+        stderr: result.stderr.slice(0, HOOK_GATE_MAX_REASON_LENGTH + 1),
+      }
       return { exitCode: -1 }
     } finally {
       request.signal.removeEventListener('abort', onAbort)
@@ -54,4 +95,16 @@ export const commandTaskHookExecutor: HookExecutor = {
 export const sessionHookRuntime = new SessionHookRuntime({
   executor: commandTaskHookExecutor,
   isWorkspaceTrusted: (workingDir) => useWorkspaceTrustStore.getState().isTrusted(workingDir),
+  isHookAvailable,
 })
+
+export async function emitBeforeTool(context: Parameters<SessionHookRuntime['emitBeforeTool']>[0], signal?: AbortSignal) {
+  if (!context.sessionId || !context.workingDir || signal?.aborted) {
+    return { blocked: false, cancelled: signal?.aborted === true, records: [] }
+  }
+  try {
+    return await sessionHookRuntime.emitBeforeTool(context, defaultHookShell(), signal)
+  } catch {
+    return { blocked: false, cancelled: signal?.aborted === true, records: [] }
+  }
+}

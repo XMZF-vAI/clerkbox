@@ -199,7 +199,7 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
               <section key={group.key} className="space-y-1.5">
                 <h3 className="px-2 text-ui-xs font-semibold text-dark-onSurfaceVariant">{t(`settings.navigationGroups.${group.key}`)}</h3>
                 <div className="divide-y divide-dark-onSurfaceVariant/10 rounded-md3-sm border border-dark-onSurfaceVariant/15">
-                {group.tabs.map((tab) => {
+                {group.tabs.filter((tab) => tab !== 'hooks' || isElectronMode).map((tab) => {
                   const Icon = SETTINGS_ICONS[tab]
                   return (
                   <button
@@ -274,12 +274,8 @@ export default function MSettingsPage({ onClose }: { onClose: () => void }) {
             )}
 
             {activeTab === 'mcp' && <McpSection />}
-            {activeTab === 'plugins' && (
-              <div className="space-y-6">
-                <PluginBundlesSection />
-                <SessionHooksSection />
-              </div>
-            )}
+            {activeTab === 'plugins' && <PluginBundlesSection />}
+            {activeTab === 'hooks' && isElectronMode && <SessionHooksSection />}
 
             {activeTab === 'general' && (
               <div className="space-y-5">

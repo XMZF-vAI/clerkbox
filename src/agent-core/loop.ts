@@ -53,6 +53,7 @@ import {
   type RewindTurn,
 } from './session-context'
 import type { ToolContext } from '../lib/tool-registry'
+import type { SessionHookContext, SessionHookEvent } from '../types/session-hooks'
 import { gapFromToolCall, isRewindableUserMessage } from '../lib/rewind'
 import { agentActionFamily, agentActionGrantKey, isAgentActionToolReadOnly } from '../lib/agent-actions'
 import type { WorkflowHostPort, WorkflowRun } from '../lib/workflow-runtime'
@@ -61,6 +62,18 @@ import { WORKFLOW_GATED_TOOLS } from '../lib/workflow-tools'
 import { escapeEnvelopeSpoofing, escapeExternalText, SYSTEM_INJECTION_DISCLAIMER } from '../lib/injection-hygiene'
 
 export const makeId = (): string => `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+export async function dispatchSessionHook(
+  ports: AgentPorts,
+  event: SessionHookEvent,
+  context: SessionHookContext,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted || !context.workingDir || (ports.workspace && ports.workspace.target.kind !== 'local')) return
+  try {
+    await ports.sessionHooks?.(event, context, signal)
+  } catch { /* 钩子运行失败由宿主审计，不影响正常对话和工具权限。 */ }
+}
 
 /** 每张多模态图片的固定 token 粗估成本（视觉输入按图片 token 计价，粗估 1000/张，用于截断/预算估算） */
 const IMAGE_TOKEN_ESTIMATE = 1000
@@ -1000,6 +1013,7 @@ export async function checkToolPermission(
     disallowedTools?: string[]
     signal?: AbortSignal
     workingDir?: string
+    assistantMessageId?: string
   } = {}
 ): Promise<{ allowed: boolean; reason?: string }> {
   const sessionId = ports.sessionId
@@ -1009,7 +1023,14 @@ export async function checkToolPermission(
     disallowedTools,
     workingDir = getWorkingDir(ports, ctx),
   } = opts
-  const ask = (request: Parameters<AgentPorts['permission']['confirm']>[0]) => askPermission(ports, request, opts.signal)
+  const ask = (request: Parameters<AgentPorts['permission']['confirm']>[0]) => {
+    if (ports.sessionHooks && opts.assistantMessageId) {
+      void dispatchSessionHook(ports, 'tool.permission.requested', {
+        sessionId, workingDir, toolName, messageId: opts.assistantMessageId,
+      }, opts.signal)
+    }
+    return askPermission(ports, request, opts.signal)
+  }
 
   // An explicitly empty allowlist means no tools. Omitted tools retain the default policy.
   if (allowedTools !== undefined && !allowedTools.includes('*') && !allowedTools.includes(toolName)) {
@@ -2230,11 +2251,27 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
           isError: true,
         }
       }
+      const hookContext = { sessionId, workingDir, messageId: assistantId, toolName: tc.name }
+      if (ports.sessionHookBeforeTool && workingDir && (!ports.workspace || ports.workspace.target.kind === 'local')) {
+        try {
+          const gate = await ports.sessionHookBeforeTool(hookContext, runController.signal)
+          if (runController.signal.aborted || gate.cancelled) {
+            return { toolCallId: tc.id, content: i18n.t('agent.interrupted'), isError: true }
+          }
+          if (gate.blocked) {
+            return { toolCallId: tc.id, content: i18n.t('agent.sessionHookDenied'), isError: true }
+          }
+        } catch { /* 钩子宿主临时不可用时继续原工具审批。 */ }
+      }
+      if (runController.signal.aborted) {
+        return { toolCallId: tc.id, content: i18n.t('agent.interrupted'), isError: true }
+      }
       // Permission check（子代理按 profile 白/黑名单进一步收窄，绝不放宽；
       // 任务工作流的 plan/spec 限制不传入子代理——它只作用于发起规划的那条消息）
       const permResult = await checkToolPermission(ports, ctx, tc.name, tc.arguments, {
         signal: runController.signal,
         workingDir,
+        assistantMessageId: assistantId,
         ...(isSub ? { taskMode: null, allowedTools: subAgent?.tools, disallowedTools: subAgent?.disallowedTools } : {}),
       })
       if (!permResult.allowed) {
@@ -2262,6 +2299,13 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
         }
       }
 
+      if (ports.sessionHooks) {
+        void dispatchSessionHook(ports, 'tool.before', hookContext, runController.signal)
+      }
+      if (runController.signal.aborted) {
+        return { toolCallId: tc.id, content: i18n.t('agent.interrupted'), isError: true }
+      }
+      let toolResult: ToolResult
       try {
         // 视觉观测走旁路：工具仍只回字符串，这里收集它顺手上报的截图
         const capturedImages: ToolResultImage[] = []
@@ -2318,7 +2362,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
           const hit = skillPathMap.get(normalizePathForComparison(String(argsWithCwd.path || '')))
           if (hit) turnLoadedSkills.set(hit.id, hit)
         }
-        return {
+        toolResult = {
           toolCallId: tc.id,
           content: result,
           isError,
@@ -2326,12 +2370,17 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
           ...(!isError && capturedImages.length > 0 ? { images: capturedImages } : {}),
         }
       } catch (err) {
-        return {
+        toolResult = {
           toolCallId: tc.id,
           content: i18n.t('agent.toolExecFailed', { message: err instanceof Error ? err.message : String(err) }),
           isError: true,
         }
       }
+      if (ports.sessionHooks) {
+        void dispatchSessionHook(ports, 'tool.after', hookContext, runController.signal)
+        if (toolResult.isError) void dispatchSessionHook(ports, 'tool.failed', hookContext, runController.signal)
+      }
+      return toolResult
     }
 
     // Preserve model order for side-effecting tools; read-only calls can still run concurrently.
@@ -2418,7 +2467,15 @@ export async function runReactLoop(
   /** 当轮相关技能提醒（sendMessage 计算；跨轮复用同一文本保证 API 前缀稳定） */
   skillReminder?: string
 ): Promise<void> {
-  await runAgentLoop(ports, ctx, initialMessages, controller, { role: 'main', taskMode, skillReminder })
+  const result = await runAgentLoop(ports, ctx, initialMessages, controller, { role: 'main', taskMode, skillReminder })
+  if (ports.sessionHooks && !result.aborted && !controller.signal.aborted) {
+    const message = result.messages.slice(initialMessages.length).reverse().find(
+      (item) => item.role === 'assistant' && !item.isSubAgentCard && !item.toolCalls?.length,
+    )
+    if (message) void dispatchSessionHook(ports, 'assistant.turn.finished', {
+      sessionId: ports.sessionId, messageId: message.id, workingDir: getWorkingDir(ports, ctx),
+    }, controller.signal)
+  }
 }
 
 export async function approveManagedWorkflow(

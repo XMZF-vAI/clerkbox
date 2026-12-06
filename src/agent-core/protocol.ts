@@ -30,6 +30,7 @@ import type { AgentSettings, PermissionReason } from './ports'
 
 export type AgentCommand =
   | { type: 'run'; sessionId: string; content: string;
+      suppressSessionHooks?: boolean;
       attachments?: MessageAttachment[]; taskMode?: TaskMode; skills?: MessageSkillSnapshot[];
       /**
        * P3 宿主运行随命令下发的快照。宿主不读渲染层的 zustand persist（localStorage），

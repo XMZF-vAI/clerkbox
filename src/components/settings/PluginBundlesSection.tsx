@@ -12,6 +12,7 @@ const KIND_LABEL_KEYS: Record<PluginComponentKind, string> = {
   mcp: 'settings.plugins.kindMcp',
   command: 'settings.plugins.kindCommand',
   agent: 'settings.plugins.kindAgent',
+  hook: 'settings.plugins.kindHook',
 }
 
 export default function PluginBundlesSection() {
@@ -148,6 +149,40 @@ export default function PluginBundlesSection() {
                   </div>
                   {resolved.component.description && (
                     <div className="text-ui-xs text-dark-onSurfaceVariant">{resolved.component.description}</div>
+                  )}
+                  {resolved.component.kind === 'hook' && (
+                    <div className="mt-2 space-y-1.5 text-ui-xs">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                        <span className="text-dark-onSurfaceVariant">
+                          {t('settings.hooks.events.' + resolved.component.event.replaceAll('.', '-'))}
+                          {' · '}
+                          {t(resolved.component.execution === 'process' ? 'settings.hooks.executionProcess' : 'settings.hooks.executionShell')}
+                        </span>
+                        <span className="text-dark-onSurfaceVariant">{t('settings.hooks.command')}</span>
+                        <code className="min-w-0 break-all rounded bg-dark-surfaceContainer px-1.5 py-0.5 font-mono text-ui-xs">
+                          {resolved.component.command}
+                        </code>
+                      </div>
+                      {(resolved.component.toolNames?.length || resolved.component.matcher) && (
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-dark-onSurfaceVariant">
+                          {resolved.component.toolNames?.length ? <>{t('settings.hooks.toolNames')} <code className="break-all">{resolved.component.toolNames.join(', ')}</code></> : null}
+                          {resolved.component.matcher ? <>{t('settings.hooks.matcher')} <code className="break-all">{resolved.component.matcher}</code></> : null}
+                        </div>
+                      )}
+                      {resolved.component.args.length > 0 && (
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                          <span className="text-dark-onSurfaceVariant">{t('settings.hooks.args')}</span>
+                          {resolved.component.args.map((argument, index) => (
+                            <code
+                              key={`${resolved.registeredId}-argument-${index}`}
+                              className="break-all rounded bg-dark-surfaceContainer px-1.5 py-0.5 font-mono text-ui-xs"
+                            >
+                              {argument}
+                            </code>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </li>
               ))}

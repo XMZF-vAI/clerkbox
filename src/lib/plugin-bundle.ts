@@ -185,6 +185,13 @@ async function rollbackUnregistered(
   return clean
 }
 
+function registrationOrder(components: ResolvedPluginComponent[]): ResolvedPluginComponent[] {
+  return [
+    ...components.filter((component) => component.component.kind !== 'hook'),
+    ...components.filter((component) => component.component.kind === 'hook'),
+  ]
+}
+
 /**
  * 按计划逐项注册。失败即原子回滚：本次已注册的组件全部撤销；
  * 若这是一次更新，已撤销的旧组件也会装回去。
@@ -225,7 +232,7 @@ export async function installPluginBundle(input: {
   }
 
   const registered: ResolvedPluginComponent[] = []
-  for (const component of plan.components) {
+  for (const component of registrationOrder(plan.components)) {
     try {
       await host.register(pluginId, component)
     } catch (error) {
@@ -267,7 +274,7 @@ export async function setPluginBundleEnabled(
   if (plugin.enabled === enabled) return plugin
   if (enabled) {
     const registered: ResolvedPluginComponent[] = []
-    for (const component of plugin.components) {
+    for (const component of registrationOrder(plugin.components)) {
       try {
         await host.register(plugin.id, component)
       } catch (error) {
@@ -337,6 +344,8 @@ export async function restorePluginBundles(
   const failed: Array<{ id: string; error: string }> = []
   for (const plugin of plugins) {
     for (const component of plugin.components) {
+      // 已授权的插件钩子会校验归属和执行定义后原位恢复，保留相同定义的授权。
+      if (plugin.enabled && component.component.kind === 'hook') continue
       try {
         await host.unregister(plugin.id, component)
       } catch {
@@ -346,7 +355,7 @@ export async function restorePluginBundles(
     if (!plugin.enabled) continue
     const registered: ResolvedPluginComponent[] = []
     let failure: string | null = null
-    for (const component of plugin.components) {
+    for (const component of registrationOrder(plugin.components)) {
       try {
         await host.register(plugin.id, component)
         registered.push(component)
@@ -359,7 +368,10 @@ export async function restorePluginBundles(
       restored.push(plugin)
       continue
     }
-    await rollbackRegistered(host, plugin.id, registered)
+    // 先撤销所有持久钩子，再回滚其他组件。未完成恢复的钩子也可能已有持久化定义。
+    const pluginHooks = plugin.components.filter((component) => component.component.kind === 'hook')
+    const registeredNonHooks = registered.filter((component) => component.component.kind !== 'hook')
+    await rollbackRegistered(host, plugin.id, [...registeredNonHooks, ...pluginHooks])
     failed.push({ id: plugin.id, error: failure })
   }
   return { restored, failed }

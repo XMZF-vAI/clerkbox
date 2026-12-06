@@ -1,8 +1,8 @@
-import { BarChart3, Cpu, Info, Keyboard, MessageSquare, Package, Palette, Plug, Server, Settings, User, Wrench } from 'lucide-react'
+import { BarChart3, Cpu, Info, Keyboard, MessageSquare, Package, Palette, Plug, Server, Settings, User, Webhook, Wrench } from 'lucide-react'
 
 export const SETTINGS_GROUPS = [
   { key: 'app', tabs: ['general', 'appearance', 'shortcuts'] },
-  { key: 'agent', tabs: ['api', 'agent', 'mcp', 'plugins', 'documentTools', 'workspaceTargets'] },
+  { key: 'agent', tabs: ['api', 'agent', 'mcp', 'plugins', 'hooks', 'documentTools', 'workspaceTargets'] },
   { key: 'data', tabs: ['usage', 'account', 'about'] },
 ] as const
 
@@ -17,6 +17,7 @@ export const SETTINGS_ICONS = {
   agent: MessageSquare,
   mcp: Plug,
   plugins: Package,
+  hooks: Webhook,
   documentTools: Wrench,
   workspaceTargets: Server,
   usage: BarChart3,

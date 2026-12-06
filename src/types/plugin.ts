@@ -1,14 +1,16 @@
 /**
  * 组合插件（plugin bundle）类型。
  *
- * 一个包 = 一份版本化 manifest + 若干组件（skill / mcp / command / agent）。
+ * 一个包 = 一份版本化 manifest + 若干组件（skill / mcp / command / agent / hook）。
  * 组件在注册时一律带包命名空间前缀，绝不覆盖已有独立组件。
  */
+
+import type { SessionHookDefinition } from './session-hooks'
 
 /** 当前唯一受支持的 manifest 版本；出现别的版本必须显式报错，不得静默忽略 */
 export const PLUGIN_MANIFEST_VERSION = 1
 
-export type PluginComponentKind = 'skill' | 'mcp' | 'command' | 'agent'
+export type PluginComponentKind = 'skill' | 'mcp' | 'command' | 'agent' | 'hook'
 
 /**
  * 组件授权（封闭集合）。未知键在解析期就被拒绝：
@@ -64,11 +66,25 @@ export interface PluginCommandComponent extends PluginComponentBase {
   prompt: string
 }
 
+/** 插件只声明钩子，启用和授权由使用者单独管理。 */
+export interface PluginHookComponent extends PluginComponentBase {
+  kind: 'hook'
+  event: SessionHookDefinition['event']
+  execution?: SessionHookDefinition['execution']
+  command: string
+  args: string[]
+  variables: SessionHookDefinition['variables']
+  toolNames?: string[]
+  matcher?: string
+  timeoutMs: number
+}
+
 export type PluginComponent =
   | PluginSkillComponent
   | PluginAgentComponent
   | PluginMcpComponent
   | PluginCommandComponent
+  | PluginHookComponent
 
 export type PluginSourceType = 'local' | 'url' | 'builtin'
 

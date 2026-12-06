@@ -22,6 +22,22 @@ const MAX_EARLY_CANCELLATIONS = 256
 const EARLY_CANCELLATION_TTL_MS = 60_000
 const PREVIEW_INTERVAL_MS = 150
 const PROCESS_CLEANUP_MS = 2_000
+const MAX_DIRECT_ARGV_LENGTH = 128
+const MAX_DIRECT_ARG_LENGTH = 8_192
+const MAX_EXECUTABLE_LENGTH = 4_096
+const MAX_STDIN_BYTES = 64 * 1024
+
+export function commandTaskInputError({ command, argv, stdin }: CommandTaskRequest): string | null {
+  if (stdin !== undefined && (typeof stdin !== 'string' || Buffer.byteLength(stdin, 'utf8') > MAX_STDIN_BYTES)) {
+    return 'Invalid command stdin'
+  }
+  if (argv !== undefined && (!Array.isArray(argv) || argv.length > MAX_DIRECT_ARGV_LENGTH ||
+    Array.from(argv).some((argument) => typeof argument !== 'string' || argument.length > MAX_DIRECT_ARG_LENGTH || argument.includes('\0')) ||
+    typeof command !== 'string' || command.length === 0 || command.length > MAX_EXECUTABLE_LENGTH || command.includes('\0'))) {
+    return 'Invalid direct process arguments'
+  }
+  return null
+}
 
 type StopStatus = 'stopped' | 'timed_out' | 'failed'
 type OutputStream = 'stdout' | 'stderr'
@@ -123,19 +139,27 @@ export class CommandTasks {
         return Promise.resolve({ kind: 'finished', stdout: '', stderr: '', exitCode: -1, stopped: true })
       }
     }
-    const { sessionId, toolCallId, command, cwd, subAgentId, runInBackground } = request
+    const { sessionId, toolCallId, command, argv, cwd, subAgentId, runInBackground } = request
     const allowBackground = request.allowBackground && !subAgentId
     const timeoutMs = Math.min(Math.max(request.timeoutMs || 120_000, 1_000), 600_000)
+    const inputError = commandTaskInputError(request)
+    if (inputError) return Promise.resolve({ kind: 'finished', stdout: '', stderr: inputError, exitCode: -1 })
 
-    // 目标解析与授权/断连/能力判定：远端不可用时在这里显式失败，
-    // 绝不会「找不到远端就退回本机跑一遍」。
     let spawnSpec: { file: string; args: string[]; cwd?: string } | null
-    try {
-      const backend = requireWorkspaceBackend(request.targetId, 'shell.exec')
-      spawnSpec = backend.shell.spawnCommand(command, cwd ?? '', request.shellType)
-    } catch (error) {
-      const code = error instanceof WorkspaceTargetError ? error.code : 'workspace-target-invalid'
-      return Promise.resolve({ kind: 'finished', stdout: '', stderr: `[ClerkBox] ${code}`, exitCode: -1 })
+    if (argv !== undefined) {
+      if (request.targetId !== undefined && request.targetId !== 'local') {
+        return Promise.resolve({ kind: 'finished', stdout: '', stderr: 'Direct process execution is local-only', exitCode: -1 })
+      }
+      spawnSpec = { file: command, args: argv, cwd }
+    } else {
+      // 远端目标须通过授权、连接与能力检查。失败时直接返回对应错误。
+      try {
+        const backend = requireWorkspaceBackend(request.targetId, 'shell.exec')
+        spawnSpec = backend.shell.spawnCommand(command, cwd ?? '', request.shellType)
+      } catch (error) {
+        const code = error instanceof WorkspaceTargetError ? error.code : 'workspace-target-invalid'
+        return Promise.resolve({ kind: 'finished', stdout: '', stderr: `[ClerkBox] ${code}`, exitCode: -1 })
+      }
     }
     if (!spawnSpec) return Promise.resolve({ kind: 'finished', stdout: '', stderr: 'Unsupported shell type', exitCode: -1 })
     const spec = spawnSpec
@@ -147,7 +171,7 @@ export class CommandTasks {
         env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
         windowsHide: true,
         detached: !remote && process.platform !== 'win32',
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [request.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       })
       const task: CommandTask = {
         snapshot: {
@@ -167,10 +191,15 @@ export class CommandTasks {
       }
       this.active.set(task.snapshot.id, task)
       child.once('spawn', () => {
+        if (request.stdin !== undefined && child.stdin) {
+          child.stdin.on('error', () => undefined)
+          if (task.stopStatus || task.exited) child.stdin.end()
+          else child.stdin.end(request.stdin, 'utf8')
+        }
         if (allowBackground && runInBackground) this.moveToBackground(task, 'requested')
       })
-      child.stdout.on('data', (chunk: Buffer) => this.append(task, 'stdout', chunk))
-      child.stderr.on('data', (chunk: Buffer) => this.append(task, 'stderr', chunk))
+      child.stdout?.on('data', (chunk: Buffer) => this.append(task, 'stdout', chunk))
+      child.stderr?.on('data', (chunk: Buffer) => this.append(task, 'stderr', chunk))
       child.once('error', (error) => {
         task.error = error.message
         this.finish(task, null)

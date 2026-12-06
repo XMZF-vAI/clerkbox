@@ -1,6 +1,6 @@
 /**
  * 组合插件的真实注册宿主：把引擎的抽象 register/unregister 落到
- * skills-store、mcp-store、commands、agent-registry 四张既有注册表上。
+ * skills-store、mcp-store、commands、agent-registry 和 session-hooks-store 的注册表上。
  *
  * 命名空间保证：注册 ID 一律是 `<包ID>:<组件名>`，与独立组件的 ID 空间不重叠；
  * 真撞上了（独立组件恰好用了同名的 slug）一律抛 collision，绝不覆盖。
@@ -9,11 +9,13 @@ import { useSkillsStore } from '../stores/skills-store'
 import { useSettingsStore } from '../stores/settings-store'
 import { usePluginStore } from '../stores/plugin-store'
 import { useChatStore } from '../stores/chat-store'
+import { syncDesktopHooks, useSessionHooksStore } from '../stores/session-hooks-store'
 import { syncMcpServersWithPlugins } from '../stores/mcp-store'
 import { COMMANDS, hasPluginCommand, registerPluginCommand, unregisterPluginCommand } from './commands'
 import { parseAgentFrontmatter, registerPluginAgent, unregisterPluginAgent } from './agent-registry'
 import { PluginRegistrationError, installPluginBundle, planPluginInstall, restorePluginBundles, setPluginBundleEnabled, uninstallPluginBundle, type PluginInstallResult, type PluginRegistrationHost } from './plugin-bundle'
-import { parsePluginManifestJson } from './plugin-manifest'
+import { parsePluginManifestJson, pluginHookId } from './plugin-manifest'
+import { beginPluginHookRestore, finishPluginHookRestore, registerPluginHookAvailability, unregisterPluginHookAvailability } from './session-hook-host'
 import { ipc } from './ipc-client'
 import i18n from '../i18n'
 import type { AgentDefinition } from '../types/agent'
@@ -159,12 +161,23 @@ export const pluginRegistrationHost: PluginRegistrationHost = {
       case 'agent':
         registerAgent(component)
         return
+      case 'hook': {
+        const { event, execution, command, args, variables, toolNames, matcher, timeoutMs, name } = component.component
+        const id = await pluginHookId(pluginId, name)
+        const hooks = useSessionHooksStore.getState()
+        if (hooks.hooks.some((hook) => hook.id === id && hook.pluginId !== pluginId)) {
+          throw new PluginRegistrationError('collision', component.registeredId, 'plugin hook id is already in use')
+        }
+        hooks.savePluginHook({ id, label: name, event, execution, command, args, variables, toolNames, matcher, timeoutMs }, pluginId)
+        registerPluginHookAvailability(id, pluginId, component.pluginVersion)
+        return
+      }
       default:
         throw new PluginRegistrationError('failed', component.registeredId, 'unknown component kind')
     }
   },
 
-  unregister: async (_pluginId, component) => {
+  unregister: async (pluginId, component) => {
     const id = component.registeredId
     switch (component.component.kind) {
       case 'skill':
@@ -183,6 +196,12 @@ export const pluginRegistrationHost: PluginRegistrationHost = {
       case 'agent':
         unregisterPluginAgent(id)
         return
+      case 'hook': {
+        const hookId = await pluginHookId(pluginId, component.component.name)
+        unregisterPluginHookAvailability(hookId, pluginId)
+        useSessionHooksStore.getState().deletePluginHook(hookId, pluginId)
+        return
+      }
       default:
         return
     }
@@ -199,32 +218,55 @@ export async function readPluginInstallPlan(dir: string): Promise<PluginInstallP
 }
 
 /** 用户确认后执行安装 / 更新（内部失败即原子回滚） */
-export async function confirmPluginInstall(plan: PluginInstallPlan): Promise<PluginInstallResult> {
-  const existing = usePluginStore.getState().installed.find((plugin) => plugin.id === plan.manifest.id) ?? null
-  const result = await installPluginBundle({ plan, existing, host: pluginRegistrationHost })
-  usePluginStore.getState().upsertInstalled(result.plugin)
-  return result
+export function confirmPluginInstall(plan: PluginInstallPlan): Promise<PluginInstallResult> {
+  return queuePluginOperation(async () => {
+    const existing = usePluginStore.getState().installed.find((plugin) => plugin.id === plan.manifest.id) ?? null
+    const result = await installPluginBundle({ plan, existing, host: pluginRegistrationHost })
+    usePluginStore.getState().upsertInstalled(result.plugin)
+    return result
+  })
 }
 
-export async function setPluginEnabled(id: string, enabled: boolean): Promise<void> {
-  const plugin = usePluginStore.getState().installed.find((item) => item.id === id)
-  if (!plugin) return
-  const next = await setPluginBundleEnabled(plugin, enabled, pluginRegistrationHost)
-  usePluginStore.getState().upsertInstalled(next)
+export function setPluginEnabled(id: string, enabled: boolean): Promise<void> {
+  return queuePluginOperation(async () => {
+    const plugin = usePluginStore.getState().installed.find((item) => item.id === id)
+    if (!plugin) return
+    const next = await setPluginBundleEnabled(plugin, enabled, pluginRegistrationHost)
+    usePluginStore.getState().upsertInstalled(next)
+  })
 }
 
-export async function uninstallPlugin(id: string): Promise<void> {
-  const plugin = usePluginStore.getState().installed.find((item) => item.id === id)
-  if (!plugin) return
-  await uninstallPluginBundle(plugin, pluginRegistrationHost)
-  usePluginStore.getState().removeInstalled(id)
+export function uninstallPlugin(id: string): Promise<void> {
+  return queuePluginOperation(async () => {
+    const plugin = usePluginStore.getState().installed.find((item) => item.id === id)
+    if (!plugin) return
+    await uninstallPluginBundle(plugin, pluginRegistrationHost)
+    usePluginStore.getState().removeInstalled(id)
+  })
 }
 
 /** 重启后按持久化记录恢复注册 */
-export async function restoreInstalledPlugins(): Promise<{ restored: string[]; failed: Array<{ id: string; error: string }> }> {
-  const result = await restorePluginBundles(usePluginStore.getState().installed, pluginRegistrationHost)
-  if (result.failed.length > 0) {
-    console.error('[plugin-host] restore failed:', result.failed)
-  }
-  return { restored: result.restored.map((plugin) => plugin.id), failed: result.failed }
+export function restoreInstalledPlugins(): Promise<{ restored: string[]; failed: Array<{ id: string; error: string }> }> {
+  return queuePluginOperation(async () => {
+    if (beginPluginHookRestore()) {
+      await syncDesktopHooks().catch((error) => console.error('[session-hooks] sync failed:', error))
+    }
+    const result = await restorePluginBundles(usePluginStore.getState().installed, pluginRegistrationHost)
+    const restored = result.restored.map((plugin) => plugin.id)
+    finishPluginHookRestore(new Set(restored))
+    useSessionHooksStore.getState().removeUnregisteredPluginHooks()
+    if (result.failed.length > 0) {
+      console.error('[plugin-host] restore failed:', result.failed)
+    }
+    return { restored, failed: result.failed }
+  })
+}
+
+// 恢复收尾会清理未登记的钩子，因此不能和安装、启用或卸载交叉执行。
+let pluginOperationQueue: Promise<unknown> = Promise.resolve()
+
+function queuePluginOperation<Result>(operation: () => Promise<Result>): Promise<Result> {
+  const next = pluginOperationQueue.catch(() => {}).then(operation)
+  pluginOperationQueue = next
+  return next
 }

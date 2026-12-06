@@ -204,6 +204,8 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   // 上游地址与 API Key（IM bot 会照着这份快照跑任务）。只有本地窗口可推，
   // handler 内还有一道 event===null 拒收，这里拦在 /api/invoke 入口更早。
   'agent:push-settings',
+  'session-hooks:sync',
+  'session-hooks:list-audit',
   // 文档工具管理面（documentTools:*）：download 写盘、activate / rollback 改生效版本、
   // setDisabled 改用户开关；连 list 也要起子进程探测系统工具版本并回吐本机绝对路径。
   // 整组都是本机能力，远程视图没有正当调用方，一条都不放。

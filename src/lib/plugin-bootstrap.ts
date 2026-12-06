@@ -5,27 +5,35 @@
  * 而本模块又是从 mcp-store 的 initMcp 里调用的，静态引入会成环。
  */
 import { usePluginStore } from '../stores/plugin-store'
-import { useSessionHooksStore } from '../stores/session-hooks-store'
+import { syncDesktopHooks, useSessionHooksStore } from '../stores/session-hooks-store'
+import { useWorkspaceTrustStore } from '../stores/workspace-trust-store'
 
-function restorePlugins(): void {
-  void import('./plugin-host')
-    .then((module) => module.restoreInstalledPlugins())
-    .catch((error) => console.error('[plugin-bootstrap] restore failed:', error))
+function afterHydration(persist: { hasHydrated(): boolean; onFinishHydration(listener: () => void): () => void }): Promise<void> {
+  if (persist.hasHydrated()) return Promise.resolve()
+  return new Promise((resolve) => {
+    let unsubscribe: () => void = () => {}
+    unsubscribe = persist.onFinishHydration(() => {
+      unsubscribe()
+      resolve()
+    })
+  })
 }
 
+let bootstrapTask: Promise<void> | undefined
+
 export function bootstrapPluginsAndHooks(): void {
-  const run = () => {
-    restorePlugins()
-    try {
-      useSessionHooksStore.getState().hydrateRuntime()
-    } catch (error) {
-      console.error('[plugin-bootstrap] hook hydration failed:', error)
-    }
-  }
-  const persist = usePluginStore.persist
-  if (!persist || persist.hasHydrated()) {
-    run()
-    return
-  }
-  persist.onFinishHydration(run)
+  if (bootstrapTask) return
+  bootstrapTask = Promise.all([
+    afterHydration(usePluginStore.persist),
+    afterHydration(useSessionHooksStore.persist),
+    afterHydration(useWorkspaceTrustStore.persist),
+  ]).then(async () => {
+    useSessionHooksStore.getState().hydrateRuntime()
+    const module = await import('./plugin-host')
+    await module.restoreInstalledPlugins()
+    await syncDesktopHooks()
+  }).catch((error) => {
+    bootstrapTask = undefined
+    console.error('[plugin-bootstrap] plugin/hook restore failed:', error)
+  })
 }

@@ -48,6 +48,7 @@ import { assertRemoteActive, resolveRemoteWorkspacePath } from './remote-host-di
 import { workspaceTargets } from './workspace-targets'
 import { assertCapability, targetCapabilities } from '../src/agent-core/workspace-target'
 import type { AgentWorkspacePort } from '../src/agent-core/ports'
+import { emitDesktopSessionHook, emitDesktopSessionHookBeforeTool } from './session-hook-host'
 
 /** 审批挂起上限（计划 §3.3）：超时即拒绝 */
 const PERMISSION_TIMEOUT_MS = 120_000
@@ -76,6 +77,9 @@ export function setRuntimeAgentHostMode(mode: AgentHostMode | null): void {
 export interface AgentCommandMeta {
   remote?: boolean
   wake?: boolean
+  /** Set by the IPC handler after validating the sender and its main frame. */
+  localDesktop?: boolean
+  suppressSessionHooks?: boolean
   /** Constructed only by the paired desktop connection, never read from command JSON. */
   pairedRemote?: RemotePrincipal
   /** Resolved by the paired dispatcher using host credentials; never deserialized from browser JSON. */
@@ -225,6 +229,7 @@ interface HostSession {
   pendingWrites: Set<Promise<void>>
   /** 会话已被删除：此后所有写入与事件都必须停手，否则会凭空把会话复活 */
   dropped?: boolean
+  desktopHookWorkingDir?: string
 }
 
 /** getSession 端口是同步签名，宿主侧用这份缓存承载异步读到的会话字段（工作目录 / harness 等） */
@@ -424,6 +429,7 @@ export class AgentSessionManager {
   private buildPorts(s: HostSession, cmd: Extract<AgentCommand, { type: 'run' }>, settings: AgentSettings, origin = s.run?.origin): AgentPorts {
     const sessionId = s.sessionId
     const ctx = this.contexts.get(sessionId)
+    const workspace = this.workspacePort(sessionId)
     // 唤醒入口常驻：ctx 是会话级单例，后台任务可能在两轮 run 之间 settle
     ctx.requestWake = () => this.wakeIdleSession(s)
 
@@ -678,7 +684,10 @@ export class AgentSessionManager {
           } finally { await handle.close() }
         },
       },
-      workspace: this.workspacePort(sessionId),
+      workspace,
+      ...(workspace.target.kind === 'local' && origin?.localDesktop && !origin.remote && !origin.pairedRemote &&
+          !origin.wake && !origin.suppressSessionHooks && !cmd.suppressSessionHooks
+        ? { sessionHooks: emitDesktopSessionHook, sessionHookBeforeTool: emitDesktopSessionHookBeforeTool } : {}),
       emit: (event) => this.emit(s, event),
     }
   }
@@ -1194,7 +1203,7 @@ export class AgentSessionManager {
         this.snapshotOrigins.set(s.sessionId, meta)
       }
       const queuedId = makeId()
-      s.queueOrigins.set(queuedId, meta)
+      s.queueOrigins.set(queuedId, { ...meta, suppressSessionHooks: cmd.suppressSessionHooks === true })
       this.setQueue(s, [...s.queue, {
         id: queuedId,
         content: cmd.content,
@@ -1258,6 +1267,23 @@ export class AgentSessionManager {
       const initialMessages = !userMsg ? history
         : history.some((m) => m.id === userMsg.id) ? history : [...history, userMsg]
       const ports = this.buildPorts(s, cmd, settings)
+      const workingDir = session?.workingDir || session?.defaultWorkDir
+      if (ports.sessionHooks && userMsg && workingDir && !controller.signal.aborted) {
+        let sessionStart: Promise<unknown> | undefined
+        if (!s.desktopHookWorkingDir) {
+          s.desktopHookWorkingDir = workingDir
+          sessionStart = ports.sessionHooks('session.start', { sessionId, workingDir }, controller.signal)
+        }
+        s.desktopHookWorkingDir = workingDir
+        void Promise.resolve(sessionStart)
+          .catch(() => undefined)
+          .then(() => {
+            if (!controller.signal.aborted) {
+              return ports.sessionHooks?.('user.message.submitted', { sessionId, workingDir, messageId: userMsg.id }, controller.signal)
+            }
+          })
+          .catch(() => undefined)
+      }
       await runReactLoop(ports, ctx, initialMessages, controller, cmd.taskMode, cmd.skillReminder)
     } catch (err) {
       if (controller.signal.aborted || s.dropped) return
@@ -1304,6 +1330,7 @@ export class AgentSessionManager {
     try {
       const result = await this.startRun(s, {
         ...cmd,
+        suppressSessionHooks: origin.suppressSessionHooks,
         content: next.content,
         attachments: next.attachments,
         taskMode: next.taskMode ?? undefined,
@@ -1417,12 +1444,13 @@ export class AgentSessionManager {
   }
 
   /** 会话删除时清运行态与上下文，避免宿主留下僵尸 run 与陈旧 token 锚点 */
-  dropSession(sessionId: string): void {
+  dropSession(sessionId: string, localDesktop = false): void {
     this.droppedSessions.add(sessionId)
     const context = this.contexts.peek(sessionId)
     if (context) context.requestWake = undefined
     abortSessionSubagents(sessionId)
     const s = this.sessions.get(sessionId)
+    const workingDir = s?.desktopHookWorkingDir
     if (s) {
       // 先立碑：此后所有写入与事件都停手，否则迟到的回调会把用户删掉的会话复活
       s.dropped = true
@@ -1449,6 +1477,9 @@ export class AgentSessionManager {
     this.snapshots.delete(sessionId)
     this.snapshotOrigins.delete(sessionId)
     sessionCache.delete(sessionId)
+    if (localDesktop && workingDir && !workspaceTargets.sessionTarget(sessionId)) {
+      void emitDesktopSessionHook('session.end', { sessionId, workingDir })
+    }
   }
 
   /** 诊断与单测用的运行态摘要 */
@@ -1567,14 +1598,20 @@ export function getAgentSessionManager(store: ChatStore): AgentSessionManager {
 }
 
 /** 主进程注册：'agent:command' 与 'agent:snapshot'；事件走 webContents.send('agent:event') */
-export function registerAgentHostIpc(store: ChatStore): void {
+export function registerAgentHostIpc(
+  store: ChatStore,
+  isTrustedDesktop: (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent | null) => boolean = () => false,
+): void {
   installAgentHostBridge()
   const m = getAgentSessionManager(store)
   // event 为 null 即来自 WebUI 的 /api/invoke（那边用 handler(null, ...) 直调），据此区分远程与本地
-  ipcMain.handle('agent:command', (event, cmd: AgentCommand) => m.handleCommand(cmd, { remote: event === null }))
+  ipcMain.handle('agent:command', (event, cmd: AgentCommand) =>
+    m.handleCommand(cmd, { remote: event === null, localDesktop: isTrustedDesktop(event) }))
   ipcMain.handle('agent:snapshot', (_event, sessionId: string | undefined, sinceSeq?: number) => m.snapshot(sessionId, sinceSeq ?? 0))
   // 渲染层靠它决定"自己跑循环"还是"下发指令当薄客户端"；P6 默认切 main 后此通道随之退役
   ipcMain.handle('agent:host-mode', () => resolveAgentHostMode())
-  ipcMain.on('agent:drop-session', (_event, sessionId: string) => m.dropSession(sessionId))
+  ipcMain.on('agent:drop-session', (event, sessionId: unknown) => {
+    if (isTrustedDesktop(event) && typeof sessionId === 'string' && sessionId.length <= 256) m.dropSession(sessionId, true)
+  })
   console.log(`[agent-host] ready, mode=${resolveAgentHostMode()}`)
 }

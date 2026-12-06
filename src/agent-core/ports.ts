@@ -33,6 +33,7 @@ import type {
 } from '../types/agent'
 import type { AgentEvent } from './protocol'
 import type { WorkspaceCapability, WorkspaceLinkState, WorkspaceTarget } from '../types/workspace-target'
+import type { SessionHookAuditRecord, SessionHookContext, SessionHookEvent, SessionHookGateResult } from '../types/session-hooks'
 
 /** loop 运行所需的设置快照（= useAgent 订阅的字段子集） */
 export type AgentSettings = Pick<
@@ -246,6 +247,8 @@ export interface AgentPorts {
    * 可选：未装配 = 本机目标，行为与改动前一致。
    */
   workspace?: AgentWorkspacePort
+  sessionHooks?(event: SessionHookEvent, context: SessionHookContext, signal?: AbortSignal): Promise<SessionHookAuditRecord[]>
+  sessionHookBeforeTool?(context: SessionHookContext, signal?: AbortSignal): Promise<SessionHookGateResult>
   /** 事件出口：P1 渲染层宿主为 no-op；P3 起接 'agent:event' 通道（带 seq）。 */
   emit(event: AgentEvent): void
   /**

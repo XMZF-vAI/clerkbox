@@ -12,7 +12,13 @@
 import * as path from 'path'
 import * as fs from 'fs'
 import { spawn } from 'child_process'
-import { commandTasks, decodeCommandOutput, resolveCommandShell } from './command-tasks'
+import { commandTaskInputError, commandTasks, decodeCommandOutput, resolveCommandShell } from './command-tasks'
+import {
+  configureDesktopSessionHookCommandPolicy,
+  desktopSessionHooks,
+  restoreDesktopSessionHooksSnapshot,
+  syncDesktopSessionHooksSnapshot,
+} from './session-hook-host'
 import type { CommandTaskCall, CommandTaskRequest, CommandTaskStartResult } from '../src/types/command-task'
 import * as https from 'https'
 import * as http from 'http'
@@ -936,6 +942,9 @@ function enqueueMemWrite<T>(op: () => Promise<T> | T): Promise<T> {
 }
 
 function registerIpcHandlers(chatStore: ChatStore) {
+  const isTrustedDesktopFrame = (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent | null) =>
+    !!event && !!mainWindow && !mainWindow.isDestroyed() &&
+    event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame
   // 日志转发与诊断导出（log:write / diagExport，见 electron/logger.ts）
   registerLogIpcHandlers()
   // Dialogs remain usable while the main window is closing or has not been created.
@@ -1617,14 +1626,19 @@ function registerIpcHandlers(chatStore: ChatStore) {
     { regex: /\btaskkill\b.*\/f\b/i, reason: '强制结束进程命令被禁止' },
   ]
 
-  /** 校验命令字符串，返回拒绝原因或 null */
-  function checkDangerousCommand(command: string): string | null {
+  /** Shell 检查原命令文本，直接执行检查程序名和完整参数。 */
+  function checkDangerousCommand(command: string, argv?: string[]): string | null {
     if (typeof command !== 'string' || !command) return 'Invalid command'
+    const commandText = argv === undefined
+      ? command
+      : [path.basename(command).replace(/\.exe$/i, ''), ...argv].join(' ')
     for (const { regex, reason } of DANGEROUS_CMD_PATTERNS) {
-      if (regex.test(command)) return reason
+      if (regex.test(commandText)) return reason
     }
     return null
   }
+
+  configureDesktopSessionHookCommandPolicy(checkDangerousCommand)
 
   commandTasks.subscribe((snapshot) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('command-task:changed', snapshot)
@@ -1637,12 +1651,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
   const validCommandTaskCall = (call?: CommandTaskCall): call is CommandTaskCall =>
     !!call && validCommandTaskId(call.sessionId) && validCommandTaskId(call.toolCallId) && validCommandTaskId(call.executionId)
 
-  ipcMain.handle('startCommandTask', (_event, request: CommandTaskRequest): Promise<CommandTaskStartResult> => {
-    if (!trustedCommandTaskCaller(_event)) throw new Error('Command tasks require the trusted desktop window')
-    const blockReason = checkDangerousCommand(request?.command)
-    if (blockReason) {
-      return Promise.resolve({ kind: 'finished', stdout: '', stderr: `命令被主进程拒绝：${blockReason}`, exitCode: -1 })
-    }
+  ipcMain.handle('startCommandTask', (event, request: CommandTaskRequest): Promise<CommandTaskStartResult> => {
+    if (!trustedCommandTaskCaller(event)) throw new Error('Command tasks require the trusted desktop window')
     if (!validCommandTaskCall(request) ||
         (request.subAgentId !== undefined && !validCommandTaskId(request.subAgentId)) ||
         (request.cwd !== undefined && typeof request.cwd !== 'string') ||
@@ -1650,6 +1660,12 @@ function registerIpcHandlers(chatStore: ChatStore) {
         !Number.isFinite(request.timeoutMs) || typeof request.runInBackground !== 'boolean' ||
         typeof request.allowBackground !== 'boolean') {
       return Promise.resolve({ kind: 'finished', stdout: '', stderr: 'Invalid command task', exitCode: -1 })
+    }
+    const inputError = commandTaskInputError(request)
+    if (inputError) return Promise.resolve({ kind: 'finished', stdout: '', stderr: inputError, exitCode: -1 })
+    const blockReason = checkDangerousCommand(request.command, request.argv)
+    if (blockReason) {
+      return Promise.resolve({ kind: 'finished', stdout: '', stderr: `命令被主进程拒绝：${blockReason}`, exitCode: -1 })
     }
     return commandTasks.start(request)
   })
@@ -2441,7 +2457,7 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // Agent 宿主（批次 B · P3）：装配主进程端口并注册 agent:command / agent:snapshot 通道。
   // 运行模式默认 renderer（P6 才切 main），故此处只挂通道，不改变现有渲染层驱动路径；
   // 桥接的 handler 查找是惰性的，放在这里不依赖其它 handler 已注册。
-  registerAgentHostIpc(chatStore)
+  registerAgentHostIpc(chatStore, isTrustedDesktopFrame)
   const remoteCredentials = createRemoteCredentialStore(app.getPath('userData'))
   remoteAccessService = new RemoteAccessService({
     store: chatStore,
@@ -2765,6 +2781,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // 避免 WebUI（不同 origin）读不到 localStorage 导致"未配置模型"。
   const kvPath = path.join(app.getPath('userData'), 'clerkbox-kv.json')
   let kvWriteQueue: Promise<void> = Promise.resolve()
+  const desktopHooksKey = 'desktop-session-hooks'
+  const privateHookKeys = new Set([desktopHooksKey, 'clerkbox-session-hooks', 'clerkbox-workspace-trust'])
 
   function readKvStore(): Record<string, string> {
     try {
@@ -2876,8 +2894,42 @@ function registerIpcHandlers(chatStore: ChatStore) {
     console.warn('[workspace-targets] restore skipped:', err)
   }
 
-  ipcMain.handle('kvGet', (_event, key: unknown): string | null => {
-    if (typeof key !== 'string') return null
+  try {
+    const savedHooks = readKvStore()[desktopHooksKey]
+    if (savedHooks) restoreDesktopSessionHooksSnapshot(JSON.parse(savedHooks))
+  } catch (error) {
+    console.warn('[session-hooks] could not restore desktop snapshot:', error)
+  }
+
+  desktopSessionHooks.subscribe((records) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    for (const record of records) mainWindow.webContents.send('session-hooks:audit', record)
+  })
+  ipcMain.handle('session-hooks:sync', (event, raw: unknown): Promise<void> => {
+    if (!isTrustedDesktopFrame(event)) return Promise.reject(new Error('desktop-hooks-local-only'))
+    return syncDesktopSessionHooksSnapshot(raw, (serialized) => {
+      const write = kvWriteQueue.then(() => {
+        const data = readKvStore()
+        if (serialized === null) {
+          if (!Object.prototype.hasOwnProperty.call(data, desktopHooksKey)) return
+          delete data[desktopHooksKey]
+        } else {
+          if (data[desktopHooksKey] === serialized) return
+          data[desktopHooksKey] = serialized
+        }
+        writeKvStore(data)
+      })
+      kvWriteQueue = write.catch((err) => console.error('[session-hooks] save failed:', err))
+      return write
+    })
+  })
+  ipcMain.handle('session-hooks:list-audit', (event) => {
+    if (!isTrustedDesktopFrame(event)) throw new Error('desktop-hooks-local-only')
+    return desktopSessionHooks.auditLog()
+  })
+
+  ipcMain.handle('kvGet', (event, key: unknown): string | null => {
+    if (typeof key !== 'string' || key === desktopHooksKey || (privateHookKeys.has(key) && !isTrustedDesktopFrame(event))) return null
     const data = readKvStore()
     return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null
   })
@@ -2885,6 +2937,7 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // Local and paired clients share the same atomic write queue and three-way merge.
   ipcMain.handle('remote:state.patch', (_event, input: { name: string; base: string | null; value: string | null }) => {
     if (!input || typeof input.name !== 'string' || !(input.base === null || typeof input.base === 'string') || !(input.value === null || typeof input.value === 'string')) throw new Error('remote-invalid-state')
+    if (privateHookKeys.has(input.name)) throw new Error('desktop-hooks-local-only')
     const write = kvWriteQueue.then(() => {
       const data = readKvStore()
       const value = mergeRemoteState(input.name, data[input.name] ?? null, input.base, input.value)
@@ -2919,8 +2972,9 @@ function registerIpcHandlers(chatStore: ChatStore) {
     pending.resolve({ runId: typeof result.runId === 'string' ? result.runId : null, error: typeof result.error === 'string' ? result.error.slice(0, 300) : undefined })
   })
 
-  ipcMain.handle('kvSet', (_event, key: unknown, value: unknown): Promise<void> => {
+  ipcMain.handle('kvSet', (event, key: unknown, value: unknown): Promise<void> => {
     if (typeof key !== 'string' || typeof value !== 'string') return Promise.resolve()
+    if (key === desktopHooksKey || (privateHookKeys.has(key) && !isTrustedDesktopFrame(event))) return Promise.reject(new Error('desktop-hooks-local-only'))
     const write = kvWriteQueue.then(() => {
       const data = readKvStore()
       data[key] = value
@@ -2931,8 +2985,9 @@ function registerIpcHandlers(chatStore: ChatStore) {
     return write
   })
 
-  ipcMain.handle('kvRemove', (_event, key: unknown): Promise<void> => {
+  ipcMain.handle('kvRemove', (event, key: unknown): Promise<void> => {
     if (typeof key !== 'string') return Promise.resolve()
+    if (key === desktopHooksKey || (privateHookKeys.has(key) && !isTrustedDesktopFrame(event))) return Promise.reject(new Error('desktop-hooks-local-only'))
     const write = kvWriteQueue.then(() => {
       const data = readKvStore()
       if (Object.prototype.hasOwnProperty.call(data, key)) {
@@ -4460,6 +4515,7 @@ app.on('before-quit', (event) => {
   // 真退出：置位后 close 拦截不再把窗口藏进托盘，并回收托盘图标与定时器
   isQuitting = true
   remoteAccessService?.dispose()
+  desktopSessionHooks.cancelPending()
   destroyTray()
   winAcrylic.dispose()
   systemMedia.dispose()

@@ -14,12 +14,13 @@ interface SettingEntry {
 }
 
 const SETTING_ENTRIES: SettingEntry[] = [
-  ...SETTINGS_TABS.map((tab) => ({
+  ...SETTINGS_TABS.map((tab): SettingEntry => ({
     tab,
     target: 'section',
     labelKey: `settings.tabs.${tab}`,
     keywordKeys: [`settings.sectionDescriptions.${tab}`],
     aliases: tab === 'about' ? 'ClerkBox version 版本' : undefined,
+    ...(tab === 'hooks' ? { only: 'electron' } : {}),
   })),
   { tab: 'api', target: 'providers', labelKey: 'settings.providers.title', aliases: 'API Key Base URL provider 模型供应商 密钥' },
   { tab: 'api', target: 'api-connection', labelKey: 'settings.api.testConnection', aliases: 'connection connectivity 测试 API' },

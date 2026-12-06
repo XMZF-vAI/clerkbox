@@ -6,9 +6,35 @@
  *
  * 没有工作目录的会话不发射：工作区受信是按目录判定的，没有目录就没有可受信的锚点。
  */
-import { sessionHookRuntime, defaultHookShell } from './session-hook-host'
+import { emitBeforeTool as emitSessionHookBeforeTool, sessionHookRuntime, defaultHookShell } from './session-hook-host'
 import type { SessionHookRuntime, HookShellType } from './session-hooks'
 import type { SessionHookContext, SessionHookEvent } from '../types/session-hooks'
+
+const localHookSessions = new Map<string, string>()
+
+export function runSessionHook(event: SessionHookEvent, context: SessionHookContext, signal?: AbortSignal) {
+  if (!context.sessionId || !context.workingDir || signal?.aborted) return Promise.resolve([])
+  return sessionHookRuntime.emit(event, context, safeShell(), signal)
+}
+
+export function runSessionHookBeforeTool(context: SessionHookContext, signal?: AbortSignal) {
+  if (!context.sessionId || !context.workingDir || signal?.aborted) {
+    return Promise.resolve({ blocked: false, cancelled: signal?.aborted === true, records: [] })
+  }
+  return emitSessionHookBeforeTool(context, signal)
+}
+
+export function startRendererHookSession(context: SessionHookContext, signal: AbortSignal) {
+  if (!context.workingDir || signal.aborted || localHookSessions.has(context.sessionId)) return Promise.resolve([])
+  localHookSessions.set(context.sessionId, context.workingDir)
+  return runSessionHook('session.start', context, signal)
+}
+
+export function endRendererHookSession(sessionId: string) {
+  const workingDir = localHookSessions.get(sessionId)
+  localHookSessions.delete(sessionId)
+  if (workingDir) void runSessionHook('session.end', { sessionId, workingDir }).catch(() => undefined)
+}
 
 /** 宿主平台不可用（测试环境）时退回 sh，绝不因此让发射抛错 */
 function safeShell(): HookShellType {

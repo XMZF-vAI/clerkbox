@@ -1,6 +1,7 @@
 ﻿import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../src/remote/protocol'
 import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from '../src/types/command-task'
+import type { SessionHookAuditRecord, SessionHookDefinition } from '../src/types/session-hooks'
 import type {
   AccountStatus,
   AccountSyncDownloadResult,
@@ -214,6 +215,15 @@ contextBridge.exposeInMainWorld('clerkbox', {
     const listener = (_event: Electron.IpcRendererEvent, task: CommandTaskSnapshot) => callback(task)
     ipcRenderer.on('command-task:changed', listener)
     return () => { ipcRenderer.removeListener('command-task:changed', listener) }
+  },
+  syncDesktopSessionHooks: (snapshot: { hooks: SessionHookDefinition[]; trustedDirectories: string[] }): Promise<void> =>
+    ipcRenderer.invoke('session-hooks:sync', snapshot),
+  listDesktopSessionHookAudit: (): Promise<SessionHookAuditRecord[]> =>
+    ipcRenderer.invoke('session-hooks:list-audit'),
+  onDesktopSessionHookAudit: (callback: (record: SessionHookAuditRecord) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, record: SessionHookAuditRecord) => callback(record)
+    ipcRenderer.on('session-hooks:audit', listener)
+    return () => { ipcRenderer.removeListener('session-hooks:audit', listener) }
   },
 
   // 系统全局快捷键（scope: 'global'）：注册由主进程 globalShortcut 完成，按下后回调命令 id

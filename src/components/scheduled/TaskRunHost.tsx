@@ -94,7 +94,7 @@ export default function TaskRunHost({ runId, sessionId, prompt, workingDir, mode
       try {
         // 等一帧让上面的 activateModel 先完成 store 更新，确保拿到的是新模型的 sendMessage
         await new Promise((resolve) => setTimeout(resolve, 50))
-        ok = await sendMessageRef.current(prompt)
+        ok = await sendMessageRef.current(prompt, undefined, undefined, undefined, true)
       } catch (err) {
         failure = err instanceof Error ? err.message : String(err)
       } finally {

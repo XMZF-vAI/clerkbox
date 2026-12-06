@@ -6,22 +6,49 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
+const startCommandTask = vi.hoisted(() => vi.fn(async (_request: unknown) => ({
+  kind: 'finished', exitCode: 0, stdout: '', stderr: '',
+})))
+const installed = vi.hoisted(() => [] as Array<{ id: string; version: string; enabled: boolean }>)
+
 vi.mock('../src/lib/ipc-client', () => ({
   ipc: {
     platform: () => 'linux',
-    startCommandTask: async () => ({ kind: 'finished', exitCode: 0 }),
+    startCommandTask,
     cancelCommandTaskCall: async () => undefined,
   },
 }))
 vi.mock('../src/stores/workspace-trust-store', () => ({
   useWorkspaceTrustStore: { getState: () => ({ isTrusted: () => true }) },
 }))
+vi.mock('../src/stores/plugin-store', () => ({
+  usePluginStore: { getState: () => ({ installed }) },
+}))
 
 import { SessionHookRuntime, type HookExecutionRequest } from '../src/lib/session-hooks'
 import { emitSessionHook } from '../src/lib/session-hook-emit'
+import { beginPluginHookRestore, commandTaskHookExecutor, finishPluginHookRestore, registerPluginHookAvailability, sessionHookRuntime } from '../src/lib/session-hook-host'
 import type { SessionHookDefinition } from '../src/types/session-hooks'
 
 const WORKDIR = '/workspace/project'
+
+it('forwards direct arguments and JSON stdin through the renderer command-task IPC', async () => {
+  const result = await commandTaskHookExecutor.run({
+    hookId: 'renderer-direct',
+    event: 'user.message.submitted',
+    command: 'check-message',
+    argv: ['one & two', ''],
+    stdin: '{"messageId":"m1"}\n',
+    cwd: WORKDIR,
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  expect(result).toMatchObject({ exitCode: 0 })
+  expect(startCommandTask).toHaveBeenLastCalledWith(expect.objectContaining({
+    command: 'check-message', argv: ['one & two', ''], stdin: '{"messageId":"m1"}\n',
+    cwd: WORKDIR, runInBackground: false, allowBackground: false,
+  }))
+})
 
 function makeRuntime(options: { trusted?: boolean; run?: (request: HookExecutionRequest) => Promise<{ exitCode: number }> } = {}) {
   const calls: HookExecutionRequest[] = []
@@ -49,6 +76,44 @@ function hookDefinition(overrides: Partial<SessionHookDefinition> = {}): Record<
     ...overrides,
   }
 }
+
+it('withholds authorized plugin hooks until restoration and the matching package version are complete', async () => {
+  const restored = { id: 'restored', version: '1.0.0', enabled: true }
+  const failed = { id: 'failed', version: '1.0.0', enabled: true }
+  const context = { sessionId: 'plugin-hooks', messageId: 'plugin-check', workingDir: WORKDIR }
+  const hookIds = ['plugin-restored', 'plugin-stale', 'plugin-failed']
+  installed.push(restored, failed)
+  beginPluginHookRestore()
+
+  try {
+    for (const [id, pluginId] of [[hookIds[0], restored.id], [hookIds[1], restored.id], [hookIds[2], failed.id]]) {
+      sessionHookRuntime.upsert(hookDefinition({ id, pluginId, enabled: true, consentedAt: 42 }))
+    }
+    registerPluginHookAvailability('plugin-restored', restored.id, restored.version)
+    registerPluginHookAvailability('plugin-failed', failed.id, failed.version)
+    expect(sessionHookRuntime.listAvailable()).toEqual([])
+    await expect(sessionHookRuntime.emit('user.message.submitted', context)).resolves.toEqual([])
+
+    finishPluginHookRestore(new Set([restored.id]))
+    expect(sessionHookRuntime.listAvailable()).toMatchObject([{ id: 'plugin-restored', enabled: true, consentedAt: 42 }])
+    await expect(sessionHookRuntime.emit('user.message.submitted', context)).resolves.toMatchObject([
+      { hookId: 'plugin-restored', status: 'started' },
+      { hookId: 'plugin-restored', status: 'finished' },
+    ])
+
+    registerPluginHookAvailability('plugin-restored', restored.id, '2.0.0')
+    expect(sessionHookRuntime.listAvailable()).toEqual([])
+    restored.version = '2.0.0'
+    restored.enabled = false
+    expect(sessionHookRuntime.listAvailable()).toEqual([])
+    restored.enabled = true
+    expect(sessionHookRuntime.listAvailable().map(({ id }) => id)).toEqual(['plugin-restored'])
+  } finally {
+    for (const id of hookIds) sessionHookRuntime.remove(id)
+    installed.length = 0
+    beginPluginHookRestore()
+  }
+})
 
 /** 发射是即发即忘的：等一拍让审计与执行器落定 */
 async function settle(ms = 20): Promise<void> {

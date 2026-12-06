@@ -10,6 +10,7 @@ import {
   namespaceComponentSlug,
   parsePluginManifest,
   parsePluginManifestJson,
+  pluginHookId,
   summarizePluginComponents,
 } from '../src/lib/plugin-manifest'
 import {
@@ -44,6 +45,18 @@ const BASE_MANIFEST = {
     { kind: 'command', name: 'review', prompt: 'Review the diff.', grants: { tools: ['read_file'] } },
     { kind: 'agent', name: 'auditor', path: 'agents/auditor.md', grants: { commands: true } },
   ],
+}
+
+const HOOK_COMPONENT = {
+  kind: 'hook',
+  name: 'completion-marker',
+  event: 'tool.after',
+  command: 'echo',
+  args: ['completed tool', '${toolName}'],
+  variables: ['toolName'],
+  toolNames: ['read_file'],
+  matcher: '^read_',
+  grants: { commands: true },
 }
 
 const BUNDLE_FILES: PluginFile[] = [
@@ -169,6 +182,36 @@ describe('manifest 校验', () => {
       expect((error as PluginManifestError).code).toBe('invalid-manifest')
     }
   })
+
+  it('accepts a declarative hook without flattening argv and includes its commands grant', () => {
+    const manifest = manifestOf({ components: [HOOK_COMPONENT] })
+    const [hook] = summarizePluginComponents(manifest).hooks
+    expect(hook).toMatchObject(HOOK_COMPONENT)
+    expect(hook?.execution).toBeUndefined()
+    expect(manifestOf({ components: [{ ...HOOK_COMPONENT, execution: 'shell' }] })).toEqual(manifest)
+    expect(hook?.timeoutMs).toBe(30_000)
+    expect(listGrantEntries(manifest)).toEqual([
+      { componentKind: 'hook', componentName: HOOK_COMPONENT.name, grantKey: 'commands', value: 'true' },
+    ])
+  })
+
+  it('keeps process execution and its argument boundaries through install planning', () => {
+    const hook = { ...HOOK_COMPONENT, execution: 'process' }
+    const plan = planFor(manifestOf({ components: [hook] }))
+    expect(plan.components[0]?.component).toMatchObject(hook)
+  })
+
+  it('rejects invalid hook fields, absent command grants and supplied consent or gate mode', () => {
+    const parse = (override: Record<string, unknown>) => manifestOf({ components: [{ ...HOOK_COMPONENT, ...override }] })
+    expect(() => parse({ event: 'unknown.event' })).toThrow(/unknown session event/)
+    expect(() => parse({ execution: 'invalid' })).toThrow(/execution must be shell or process/)
+    expect(() => parse({ args: ['${messageId}'] })).toThrow(/referenced but not declared/)
+    expect(() => parse({ matcher: '[read_file' })).toThrow(/valid regular expression/)
+    expect(() => parse({ grants: {} })).toThrow(/explicit commands grant/)
+    expect(() => parse({ enabled: true })).toThrow(/unknown field/)
+    expect(() => parse({ consentedAt: 1 })).toThrow(/unknown field/)
+    expect(() => parse({ mode: 'gate' })).toThrow(/unknown field/)
+  })
 })
 
 describe('命名空间', () => {
@@ -182,6 +225,16 @@ describe('命名空间', () => {
     const { host, registered } = createHost({ taken: ['mybundle:reviewer'] })
     await expect(installPluginBundle({ plan, host })).rejects.toBeInstanceOf(PluginInstallError)
     expect(registered.size).toBe(0)
+  })
+
+  it('uses a stable reserved runtime ID even for maximum-length plugin and hook names', async () => {
+    const plugin = 'a'.repeat(64)
+    const hook = 'b'.repeat(64)
+    const first = await pluginHookId(plugin, hook)
+    expect(first).toMatch(/^plugin-[a-f0-9]{57}$/)
+    expect(await pluginHookId(plugin, hook)).toBe(first)
+    expect(await pluginHookId(plugin, hook.slice(1))).not.toBe(first)
+    expect(await pluginHookId(plugin.slice(1), hook)).not.toBe(first)
   })
 })
 
@@ -236,6 +289,22 @@ describe('原子注册与回滚', () => {
     expect(registered.size).toBe(0)
   })
 
+  it('waits on non-hook registration before registering hooks during install or enable', async () => {
+    const plan = planFor(manifestOf({ components: [HOOK_COMPONENT, BASE_MANIFEST.components[0]] }))
+    const failingInstall = createHost({ failOn: 'mybundle:reviewer' })
+    await expect(installPluginBundle({ plan, host: failingInstall.host })).rejects.toMatchObject({ rolledBack: true })
+    expect(failingInstall.registerCalls).toEqual(['mybundle:reviewer'])
+
+    const fixture = createHost()
+    const { plugin } = await installPluginBundle({ plan, host: fixture.host })
+    expect(fixture.registerCalls).toEqual(['mybundle:reviewer', 'mybundle:completion-marker'])
+
+    const disabled = await setPluginBundleEnabled(plugin, false, fixture.host)
+    const failingEnable = createHost({ failOn: 'mybundle:reviewer' })
+    await expect(setPluginBundleEnabled(disabled, true, failingEnable.host)).rejects.toMatchObject({ rolledBack: true })
+    expect(failingEnable.registerCalls).toEqual(['mybundle:reviewer'])
+  })
+
   it('同 ID 同版本重复安装是幂等的', async () => {
     const { host, registerCalls } = createHost()
     const first = await installPluginBundle({ plan: planFor(manifestOf()), host })
@@ -274,6 +343,25 @@ describe('原子注册与回滚', () => {
       'mybundle:reviewer',
     ])
     expect(shared.get('mybundle:reviewer')?.pluginVersion).toBe('1.0.0')
+  })
+
+  it('reconciles a restored hook in place and removes it if another component fails to restore', async () => {
+    const processHook = { ...HOOK_COMPONENT, execution: 'process' }
+    const manifest = manifestOf({ components: [processHook, BASE_MANIFEST.components[0], BASE_MANIFEST.components[1]] })
+    const fixture = createHost()
+    const { plugin } = await installPluginBundle({ plan: planFor(manifest), host: fixture.host })
+    const hook = plugin.components.find((component) => component.component.kind === 'hook')!
+    const restore = createHost()
+    expect(await restorePluginBundles([plugin], restore.host)).toMatchObject({ failed: [] })
+    expect(restore.registered.get(hook.registeredId)?.component).toMatchObject(processHook)
+    expect(restore.unregisterCalls).not.toContain(hook.registeredId)
+
+    const failing = createHost({ failOn: 'mybundle:fetch' })
+    failing.registered.set(hook.registeredId, hook)
+    expect(await restorePluginBundles([plugin], failing.host)).toMatchObject({ restored: [], failed: [{ id: plugin.id }] })
+    expect(failing.registered.has(hook.registeredId)).toBe(false)
+    expect(failing.registerCalls).toEqual(['mybundle:reviewer', 'mybundle:fetch'])
+    expect(failing.unregisterCalls.slice(-2)).toEqual([hook.registeredId, 'mybundle:reviewer'])
   })
 })
 

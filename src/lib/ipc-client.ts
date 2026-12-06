@@ -62,6 +62,7 @@ import type {
 import type { MemoryEntry, MessageAttachment } from '../types/agent'
 import type { DocumentToolActionResult, DocumentToolInfo } from '../types/document-tools'
 import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from '../types/command-task'
+import type { SessionHookAuditRecord, SessionHookDefinition } from '../types/session-hooks'
 import type { JouleLoginResult, JouleStateSnapshot } from '../types/joule'
 import type { WorkspaceTarget, WorkspaceTargetInfo } from '../types/workspace-target'
 import type { BrowserViewportActionResult } from './browser-viewport'
@@ -584,6 +585,12 @@ export const ipc = {
   },
   onCommandTaskChanged: (callback: (task: CommandTaskSnapshot) => void): (() => void) =>
     isElectron ? window.clerkbox.onCommandTaskChanged?.(callback) ?? (() => {}) : () => {},
+  syncDesktopSessionHooks: (snapshot: { hooks: SessionHookDefinition[]; trustedDirectories: string[] }): Promise<void> =>
+    isElectron ? window.clerkbox.syncDesktopSessionHooks?.(snapshot) ?? Promise.resolve() : Promise.resolve(),
+  listDesktopSessionHookAudit: (): Promise<SessionHookAuditRecord[]> =>
+    isElectron ? window.clerkbox.listDesktopSessionHookAudit?.() ?? Promise.resolve([]) : Promise.resolve([]),
+  onDesktopSessionHookAudit: (callback: (record: SessionHookAuditRecord) => void): (() => void) =>
+    isElectron ? window.clerkbox.onDesktopSessionHookAudit?.(callback) ?? (() => {}) : () => {},
   // 系统全局快捷键：只有桌面主窗口有主进程 globalShortcut，WebUI / 远控一律不注册（返回空结果）
   registerGlobalShortcuts: (bindings: Array<{ id: string; accelerator: string }>): Promise<GlobalShortcutRegistrationResult> =>
     isElectron
