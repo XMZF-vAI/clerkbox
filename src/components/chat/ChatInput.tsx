@@ -370,12 +370,22 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     }
   }, [isMobile])
 
-  // Model dropdown state
   const [showModelMenu, setShowModelMenu] = useState(false)
-  // 模型菜单三级导航：root（Joule + 自定义入口）→ providers（供应商列表）→ 具体供应商
-  const [modelMenuLevel, setModelMenuLevel] = useState<'root' | 'providers' | string>('root')
+  // 模型与思考概览 → Joule 和自定义入口 → 供应商列表 → 具体供应商
+  const [modelMenuLevel, setModelMenuLevel] = useState('overview')
+  const modelMenuId = useId()
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
+  const modelPanelFirstControlRef = useRef<HTMLButtonElement>(null)
+  const modelPanelRef = useModalAccessibility(() => setShowModelMenu(false), modelPanelFirstControlRef, {
+    active: isMobile && showModelMenu,
+  })
+
+  useLayoutEffect(() => {
+    if (!showModelMenu) return
+    if (modelPanelRef.current) modelPanelRef.current.scrollTop = 0
+    modelPanelFirstControlRef.current?.focus({ preventScroll: true })
+  }, [modelMenuLevel, modelPanelRef, showModelMenu])
 
   // Harness 模式下拉（新对话可选一次，开始后锁定为标识）
   const [showHarnessMenu, setShowHarnessMenu] = useState(false)
@@ -413,10 +423,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const inputBoxRef = useRef<HTMLDivElement>(null)
   const [commandHighlight, setCommandHighlight] = useState(0)
 
-  const [showThinkingMenu, setShowThinkingMenu] = useState(false)
-  const thinkingMenuId = useId()
-  const thinkingMenuRef = useRef<HTMLDivElement>(null)
-  const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
   // 按字段订阅：skills 用于下拉菜单展示所有已安装技能，sessionSkillIds 用于判断激活态
   const skills = useSkillsStore((s) => s.skills)
   const sessionSkillIds = useSkillsStore((s) => s.sessionSkillIds)
@@ -1048,6 +1054,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     .find((effort) => effort !== undefined && reasoningEfforts.includes(effort)) ?? reasoningEfforts[0]
   const currentEffortIndex = selectedReasoningEffort ? reasoningEfforts.indexOf(selectedReasoningEffort) : 0
   const effortLabel = selectedReasoningEffort ? t(`chat.reasoningEffort.${selectedReasoningEffort}`) : ''
+  const thinkingStatus = thinkingActive ? effortLabel || t('chat.thinkingOn') : t('chat.thinkingOff')
 
   const toggleThinking = () => {
     if (!thinkingSupported || thinkingAlwaysOn) return
@@ -1079,7 +1086,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     }
     settings.activateModel(providerId, modelId)
     setShowModelMenu(false)
-    setModelMenuLevel('root')
+    modelTriggerRef.current?.focus({ preventScroll: true })
   }
 
   const openJouleSubscribe = () => {
@@ -1103,7 +1110,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
   const handleAddCustomModel = () => {
     setShowModelMenu(false)
-    setModelMenuLevel('root')
     settings.updateSettings({ showSettings: true })
   }
 
@@ -1126,24 +1132,21 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           setContent((v) => (v.trim() === '/' ? '' : v))
         }
       }
-      if (thinkingMenuRef.current && !thinkingMenuRef.current.contains(e.target as Node)) {
-        setShowThinkingMenu(false)
-      }
       if (folderPopoverRef.current && !folderPopoverRef.current.contains(e.target as Node)) {
         setShowFolderPopover(false)
       }
     }
-    if (showModelMenu || showApprovalMenu || showCommandMenu || showThinkingMenu || showFolderPopover || showHarnessMenu) {
+    if (showModelMenu || showApprovalMenu || showCommandMenu || showFolderPopover || showHarnessMenu) {
       document.addEventListener('mousedown', handleClickOutside)
       return () => document.removeEventListener('mousedown', handleClickOutside)
     }
-  }, [showModelMenu, showApprovalMenu, showCommandMenu, showThinkingMenu, showFolderPopover, showHarnessMenu])
+  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu])
 
   useEffect(() => {
-    if (!showModelMenu && !showApprovalMenu && !showCommandMenu && !showThinkingMenu && !showFolderPopover && !showHarnessMenu) return
+    if (!showModelMenu && !showApprovalMenu && !showCommandMenu && !showFolderPopover && !showHarnessMenu) return
 
     const handleEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
       const trigger = showModelMenu
         ? modelTriggerRef.current
         : showApprovalMenu
@@ -1152,14 +1155,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             ? harnessTriggerRef.current
             : showCommandMenu
               ? textareaRef.current
-              : showThinkingMenu
-                ? thinkingTriggerRef.current
-                : folderTriggerRef.current
+              : folderTriggerRef.current
       event.stopPropagation()
       setShowModelMenu(false)
       setShowApprovalMenu(false)
       setShowCommandMenu(false)
-      setShowThinkingMenu(false)
       setShowFolderPopover(false)
       setShowHarnessMenu(false)
       if (showCommandMenu) setContent((v) => (v.trim() === '/' ? '' : v))
@@ -1168,7 +1168,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
     document.addEventListener('keydown', handleEscape)
     return () => document.removeEventListener('keydown', handleEscape)
-  }, [showModelMenu, showApprovalMenu, showCommandMenu, showThinkingMenu, showFolderPopover, showHarnessMenu])
+  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu])
 
   // Harness 模式：会话未开始（无消息）时可改，开始后锁定为只读标识
   const harnessMode = normalizeHarnessMode(currentSession?.harnessMode)
@@ -1193,11 +1193,10 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const compactChipClass = vibe ? 'bg-md-primary/25 text-md-primary' : 'bg-md-primary/15 text-md-primary'
 
   // 当前模型显示名：优先取所属提供商里登记的 label，回落到 model id；都没有则提示未配置
-  const currentModelLabel = (() => {
-    const p = settings.providers.find((x) => x.id === settings.activeProviderId)
-    const m = p?.models.find((x) => x.id === settings.activeModelId)
-    return m?.label || m?.id || settings.model || t('chat.noModelActive')
-  })()
+  const currentModelLabel = activeModel?.label || activeModel?.id || settings.model || t('chat.noModelActive')
+  const modelControlLabel = thinkingSupported
+    ? `${t('chat.modelSelectAria')} · ${currentModelLabel} · ${t('chat.thinkingLevel')} · ${thinkingStatus}`
+    : `${t('chat.modelSelectAria')} · ${currentModelLabel}`
 
   // 只显示有模型的提供商，避免下拉里出现空组；Joule 恒为第一组
   const providersWithModels = settings.providers
@@ -1206,6 +1205,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     .sort((a, b) => (a.id === 'joule' ? -1 : b.id === 'joule' ? 1 : 0))
   const jouleProvider = providersWithModels.find((p) => p.id === 'joule')
   const customProviders = providersWithModels.filter((p) => p.id !== 'joule')
+  const menuProvider = customProviders.find((p) => p.id === modelMenuLevel)
 
   const isWelcome = variant === 'welcome'
 
@@ -1787,7 +1787,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         )}
 
         {/* Bottom button row - inside the box */}
-        <div ref={toolbarRef} className={`chat-input-toolbar flex min-w-0 items-center gap-1 flex-nowrap overflow-visible border-t pt-2 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
+        <div ref={toolbarRef} className={`chat-input-toolbar relative flex min-w-0 items-center gap-1 flex-nowrap overflow-visible border-t pt-2 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
           {/* Attach (images / files) button */}
           <button
             type="button"
@@ -2042,98 +2042,47 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             )}
           </div>
 
-          {/* Thinking and model-specific effort share one toolbar entry. */}
-          <div className="relative flex items-center" ref={thinkingMenuRef}>
-            <button
-              ref={thinkingTriggerRef}
-              type="button"
-              onClick={hasReasoningLevels ? () => setShowThinkingMenu((open) => !open) : toggleThinking}
-              disabled={!thinkingSupported || (!hasReasoningLevels && thinkingAlwaysOn)}
-              className={`md-focus flex h-8 shrink-0 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:h-11 ${
-                thinkingActive
-                  ? 'bg-md-tertiary/20 text-md-tertiary hover:bg-md-tertiary/25'
-                  : vibe
-                    ? 'text-white/75 hover:bg-white/15 disabled:opacity-30'
-                    : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer disabled:opacity-30'
-              }`}
-              title={!thinkingSupported
-                ? t('chat.thinkingUnsupported')
-                : hasReasoningLevels
-                  ? `${t('chat.thinkingLevel')} · ${thinkingActive ? effortLabel : t('chat.thinkingOff')}`
-                  : t(thinkingAlwaysOn ? 'chat.thinkingAlwaysOn' : 'chat.thinkingToggle')}
-              aria-label={t(!thinkingSupported ? 'chat.thinkingUnsupported' : hasReasoningLevels ? 'chat.thinkingLevel' : thinkingAlwaysOn ? 'chat.thinkingAlwaysOn' : 'chat.thinkingToggle')}
-              aria-pressed={hasReasoningLevels ? undefined : thinkingActive}
-              aria-expanded={hasReasoningLevels ? showThinkingMenu : undefined}
-              aria-controls={hasReasoningLevels && showThinkingMenu ? thinkingMenuId : undefined}
-            >
-              <Brain size={16} aria-hidden />
-              {hasReasoningLevels && (
-                <>
-                  <span className="chat-toolbar-label text-ui-xs">{thinkingActive ? effortLabel : t('chat.thinkingOff')}</span>
-                  <ChevronDown size={11} aria-hidden className={`chat-toolbar-chevron motion-safe:transition-transform ${showThinkingMenu ? 'rotate-180' : ''}`} />
-                </>
-              )}
-            </button>
-            {showThinkingMenu && thinkingSupported && hasReasoningLevels && (
-              <>
-                <div
-                  className="max-md:block hidden fixed inset-0 z-[65] bg-black/55 animate-fade-in"
-                  onClick={() => setShowThinkingMenu(false)}
-                  aria-hidden
-                />
-                <div id={thinkingMenuId} role="group" aria-label={t('chat.thinkingLevel')} className="reasoning-popover absolute bottom-full left-0 z-50 mb-1.5 w-64 rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHigh p-2.5 text-dark-onSurface
-                  max-md:fixed max-md:inset-x-2 max-md:bottom-2 max-md:z-[66] max-md:mx-auto max-md:mb-[env(safe-area-inset-bottom)] max-md:w-auto max-md:max-w-72">
-                  <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="text-ui-xs font-semibold">{t('chat.thinkingLevel')}</span>
-                      {thinkingActive && <span className="rounded-md3-xs bg-md-tertiary/15 px-2 py-0.5 text-ui-xs font-semibold text-md-tertiary">{effortLabel}</span>}
-                    </div>
-                    {thinkingAlwaysOn ? (
-                      <span className="text-ui-xs opacity-75">{t('chat.thinkingAlwaysOn')}</span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={toggleThinking}
-                        role="switch"
-                        aria-label={t('chat.thinkingToggle')}
-                        aria-checked={thinkingActive}
-                        className={`md-focus min-h-7 rounded-full px-2 text-ui-xs max-md:min-h-11 ${
-                          thinkingActive ? 'bg-md-tertiary/20 text-md-tertiary' : 'bg-md-tertiary/10 hover:bg-md-tertiary/15'
-                        }`}
-                      >
-                        {thinkingActive ? t('chat.thinkingOn') : t('chat.thinkingOff')}
-                      </button>
-                    )}
-                  </div>
-                  {reasoningEfforts.length > 1 && (
-                    <ReasoningEffortSlider efforts={reasoningEfforts} index={currentEffortIndex} active={thinkingActive} onSelect={setReasoningEffort} />
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+          <div className="flex-1" />
 
-          {/* Model selector dropdown */}
-          <div className="relative" ref={modelMenuRef}>
+          {!isWelcome && <CommandTaskTray sessionId={sessionId} vibe={vibe} />}
+
+          {isStreaming && (content.trim() || attachments.length > 0) && (
+            <button type="button" onClick={handleSend}
+              disabled={!remoteConnected || submitting || rewinding || queueDraftBlocked || isStopping}
+              aria-label={t('chat.queueMessageAria')} title={t('chat.queueMessageAria')}
+              className={`md-focus inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md3-sm border px-2.5 text-ui-xs font-medium transition-colors disabled:opacity-40 max-md:min-h-11 max-md:min-w-11 ${vibe ? 'border-white/20 text-white hover:bg-white/10' : 'border-dark-onSurfaceVariant/20 text-dark-onSurface hover:bg-dark-surfaceContainerHigh'}`}>
+              {submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />}
+              <span className="chat-toolbar-label">{t('chat.queueMessageAria')}</span>
+            </button>
+          )}
+
+          <div className="shrink-0" ref={modelMenuRef}>
             <button
               ref={modelTriggerRef}
               type="button"
               onClick={() => {
-                setShowModelMenu((open) => {
-                  if (!open) setModelMenuLevel('root')
-                  return !open
-                })
+                if (!showModelMenu) setModelMenuLevel('overview')
+                setShowModelMenu(!showModelMenu)
               }}
-              className={`h-8 max-md:h-11 max-md:px-3 flex items-center gap-1 px-2 flex-shrink-0 rounded-md3-sm transition-colors ${
-                vibe ? 'hover:bg-white/15 text-white/70' : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
+              className={`md-focus flex min-h-9 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:min-h-11 max-md:min-w-11 max-md:justify-center ${
+                vibe
+                  ? 'text-white/90 hover:bg-white/15 aria-expanded:bg-white/15'
+                  : 'text-dark-onSurface hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
               }`}
-              aria-label={t('chat.modelSelectAria')}
-              aria-controls="chat-model-menu"
+              title={modelControlLabel}
+              aria-label={modelControlLabel}
+              aria-haspopup="dialog"
+              aria-controls={showModelMenu ? modelMenuId : undefined}
               aria-expanded={showModelMenu}
             >
-              <Settings2 size={14} className="chat-toolbar-model-icon hidden" />
-              <span className="chat-toolbar-model-label max-w-40 truncate text-ui-xs">{currentModelLabel}</span>
-              <ChevronDown size={12} className={`chat-toolbar-chevron transition-transform ${showModelMenu ? 'rotate-180' : ''}`} />
+              <Settings2 size={14} aria-hidden className="chat-toolbar-model-icon hidden shrink-0" />
+              <span className="chat-toolbar-model-label max-w-40 truncate text-ui-xs font-medium">{currentModelLabel}</span>
+              {thinkingSupported && (
+                <span className={`chat-toolbar-label whitespace-nowrap border-s pl-1.5 text-ui-xs ${
+                  vibe ? 'border-white/15 text-white/70' : 'border-dark-onSurfaceVariant/20 text-dark-onSurfaceVariant'
+                }`}>{thinkingStatus}</span>
+              )}
+              <ChevronDown size={12} aria-hidden className={`chat-toolbar-chevron shrink-0 opacity-70 motion-safe:transition-transform ${showModelMenu ? 'rotate-180' : ''}`} />
             </button>
             {showModelMenu && (
               <>
@@ -2143,18 +2092,94 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowModelMenu(false)}
                   aria-hidden
                 />
-                <div id="chat-model-menu" className={`absolute bottom-full mb-1 left-0 w-60 rounded-md3-md overflow-hidden z-50 py-1 max-h-72 overflow-y-auto
-                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:mb-0 max-md:w-full max-md:max-h-[72dvh]
+                <div ref={modelPanelRef} id={modelMenuId} role="dialog" aria-label={t('chat.modelSelectAria')}
+                  aria-modal={isMobile || undefined} tabIndex={-1}
+                  className={`reasoning-popover absolute bottom-full right-0 z-50 mb-2 w-72 max-w-full max-h-[min(22rem,50dvh)] overflow-y-auto overscroll-contain rounded-md3-md border py-1 shadow-elevation-3
+                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:mb-0 max-md:w-full max-md:max-h-[72dvh]
                   max-md:rounded-t-2xl max-md:rounded-b-none max-md:border-t max-md:border-dark-onSurfaceVariant/15
                   max-md:z-[66] max-md:pb-[calc(env(safe-area-inset-bottom)+8px)] ${
                   vibe
-                    ? 'liquid-glass-strong'
-                    : 'bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/10 shadow-elevation-3'
+                    ? 'liquid-glass-strong text-white'
+                    : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
                 }`}>
                   {/* 移动端拖动指示条 */}
                   <div className="hidden max-md:flex justify-center pt-2 pb-1 flex-shrink-0" aria-hidden>
                     <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
                   </div>
+
+                  {modelMenuLevel === 'overview' ? (
+                    <div className="space-y-2.5 p-2.5">
+                      <button
+                        ref={modelPanelFirstControlRef}
+                        type="button"
+                        onClick={() => setModelMenuLevel('root')}
+                        aria-label={`${t('chat.modelSelectAria')} · ${currentModelLabel}`}
+                        className={`md-focus flex min-h-11 w-full items-center gap-2.5 rounded-md3-sm px-2.5 py-2 text-start transition-colors ${
+                          vibe ? 'bg-white/10 hover:bg-white/15' : 'bg-dark-surfaceContainer hover:bg-dark-surfaceContainerHigh'
+                        }`}
+                      >
+                        <Settings2 size={16} aria-hidden className="shrink-0 text-md-primary" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-semibold" title={currentModelLabel}>{currentModelLabel}</span>
+                          <span className={`block truncate text-ui-xs ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`}>
+                            {activeProvider?.name || t('chat.modelSelectAria')}
+                          </span>
+                        </span>
+                        <ChevronRight size={16} aria-hidden className="shrink-0 opacity-70" />
+                      </button>
+                      {thinkingSupported && (
+                        <div className={`border-t px-2 pt-2 ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/15'}`}>
+                          <div className="flex min-h-9 items-center gap-2">
+                            <Brain size={16} aria-hidden className={`shrink-0 ${thinkingActive ? 'text-md-tertiary' : 'opacity-70'}`} />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-ui-xs font-medium">{t('chat.thinkingLevel')}</div>
+                              <div className={`text-ui-xs ${thinkingActive ? 'text-md-tertiary' : vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`}>
+                                {thinkingAlwaysOn && !hasReasoningLevels ? t('chat.thinkingAlwaysOn') : thinkingStatus}
+                              </div>
+                            </div>
+                            {!thinkingAlwaysOn && (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-label={t('chat.thinkingToggle')}
+                                aria-checked={thinkingActive}
+                                onClick={toggleThinking}
+                                className="md-focus grid min-h-9 min-w-11 shrink-0 place-items-center rounded-md3-sm max-md:min-h-11"
+                              >
+                                <span aria-hidden className={`flex h-5 w-9 items-center rounded-full border px-0.5 transition-colors ${
+                                  thinkingActive
+                                    ? 'justify-end border-md-tertiary bg-md-tertiary text-md-onTertiary'
+                                    : 'justify-start border-dark-onSurfaceVariant/30 bg-dark-surfaceContainer text-dark-onSurfaceVariant'
+                                }`}>
+                                  <span className="size-3.5 rounded-full bg-current" />
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                          {reasoningEfforts.length > 1 && (
+                            <ReasoningEffortSlider efforts={reasoningEfforts} index={currentEffortIndex} active={thinkingActive} onSelect={setReasoningEffort} />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className={`flex items-center gap-1.5 border-b px-2 py-1.5 ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
+                      <button
+                        ref={modelPanelFirstControlRef}
+                        type="button"
+                        onClick={() => setModelMenuLevel(modelMenuLevel === 'root' ? 'overview' : modelMenuLevel === 'providers' ? 'root' : 'providers')}
+                        aria-label={t('common.back')}
+                        className={`md-focus grid size-8 shrink-0 place-items-center rounded-md3-sm max-md:size-11 ${
+                          vibe ? 'hover:bg-white/10 text-white/80' : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
+                        }`}
+                      >
+                        <ArrowLeft size={15} aria-hidden />
+                      </button>
+                      <span className="truncate text-ui-xs font-semibold">
+                        {modelMenuLevel === 'root' ? t('chat.modelSelectAria') : menuProvider?.name || t('joule.customModels')}
+                      </span>
+                    </div>
+                  )}
 
                   {modelMenuLevel === 'root' && (
                     jouleProvider ? (
@@ -2184,6 +2209,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                               key={m.id}
                               onClick={() => handleSelectModel('joule', m.id)}
                               disabled={!jouleUnlocked}
+                              aria-current={active || undefined}
                               title={jouleUnlocked ? undefined : t('joule.modelsLocked')}
                               className={`w-full text-left pl-5 pr-3 py-2 max-md:py-3.5 transition-colors ${
                                 !jouleUnlocked
@@ -2263,19 +2289,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
                   {modelMenuLevel === 'providers' && (
                     <>
-                      <div className={`flex items-center gap-1.5 px-2 py-1.5 max-md:py-2.5 border-b ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
-                        <button
-                          type="button"
-                          onClick={() => setModelMenuLevel('root')}
-                          aria-label={t('common.back')}
-                          className={`w-6 h-6 max-md:w-8 max-md:h-8 flex items-center justify-center rounded-md3-sm ${
-                            vibe ? 'hover:bg-white/10 text-white/70' : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
-                          }`}
-                        >
-                          <ArrowLeft size={14} />
-                        </button>
-                        <span className="text-[11px] max-md:text-xs font-semibold uppercase tracking-wide truncate">{t('joule.customModels')}</span>
-                      </div>
                       {customProviders.length === 0 ? (
                         <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
                           {t('chat.noModels')}
@@ -2326,74 +2339,42 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     </>
                   )}
 
-                  {modelMenuLevel !== 'root' && modelMenuLevel !== 'providers' && (() => {
-                    const provider = providersWithModels.find((p) => p.id === modelMenuLevel)
-                    return (
-                      <>
-                        <div className={`flex items-center gap-1.5 px-2 py-1.5 max-md:py-2.5 border-b ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
-                          <button
-                            type="button"
-                            onClick={() => setModelMenuLevel('providers')}
-                            aria-label={t('common.back')}
-                            className={`w-6 h-6 max-md:w-8 max-md:h-8 flex items-center justify-center rounded-md3-sm ${
-                              vibe ? 'hover:bg-white/10 text-white/70' : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
-                            }`}
-                          >
-                            <ArrowLeft size={14} />
-                          </button>
-                          <span className="text-[11px] max-md:text-xs font-semibold uppercase tracking-wide truncate">{provider?.name ?? t('joule.customModels')}</span>
-                        </div>
-                        {!provider || provider.models.length === 0 ? (
-                          <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
-                            {t('chat.noModels')}
+                  {modelMenuLevel !== 'overview' && modelMenuLevel !== 'root' && modelMenuLevel !== 'providers' && (
+                    !menuProvider ? (
+                      <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
+                        {t('chat.noModels')}
+                      </div>
+                    ) : menuProvider.models.map((m) => {
+                      const active = menuProvider.id === settings.activeProviderId && m.id === settings.activeModelId
+                      return (
+                        <button
+                          type="button"
+                          key={m.id}
+                          onClick={() => handleSelectModel(menuProvider.id, m.id)}
+                          aria-current={active || undefined}
+                          className={`md-focus w-full text-left px-3 py-2 max-md:py-3.5 transition-colors ${
+                            active
+                              ? vibe ? 'text-md-primary bg-md-primary/10' : 'text-md-primary bg-md-primary/5'
+                              : vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs max-md:text-[15px] font-medium truncate flex-1">{m.label || m.id}</span>
+                            {active && <Check size={12} aria-hidden className="flex-shrink-0" />}
                           </div>
-                        ) : provider.models.map((m) => {
-                          const active = provider.id === settings.activeProviderId && m.id === settings.activeModelId
-                          return (
-                            <button
-                              type="button"
-                              key={m.id}
-                              onClick={() => handleSelectModel(provider.id, m.id)}
-                              className={`w-full text-left px-3 py-2 max-md:py-3.5 transition-colors ${
-                                active
-                                  ? vibe ? 'text-md-primary bg-md-primary/10' : 'text-md-primary bg-md-primary/5'
-                                  : vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
-                              }`}
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-xs max-md:text-[15px] font-medium truncate flex-1">{m.label || m.id}</span>
-                                {active && <Check size={12} className="flex-shrink-0" />}
-                              </div>
-                              {m.label && (
-                                <div className={`text-[10px] max-md:text-xs truncate mt-0.5 ${active ? 'text-md-primary/70' : vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/70'}`}>
-                                  {m.id}
-                                </div>
-                              )}
-                            </button>
-                          )
-                        })}
-                      </>
-                    )
-                  })()}
+                          {m.label && m.label !== m.id && (
+                            <div className={`text-[10px] max-md:text-xs truncate mt-0.5 ${active ? 'text-md-primary/70' : vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/70'}`}>
+                              {m.id}
+                            </div>
+                          )}
+                        </button>
+                      )
+                    })
+                  )}
                 </div>
               </>
             )}
           </div>
-
-          {/* Spacer to push send button to the right */}
-          <div className="flex-1" />
-
-          {!isWelcome && <CommandTaskTray sessionId={sessionId} vibe={vibe} />}
-
-          {isStreaming && (content.trim() || attachments.length > 0) && (
-            <button type="button" onClick={handleSend}
-              disabled={!remoteConnected || submitting || rewinding || queueDraftBlocked || isStopping}
-              aria-label={t('chat.queueMessageAria')} title={t('chat.queueMessageAria')}
-              className={`md-focus inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md3-sm border px-2.5 text-ui-xs font-medium transition-colors disabled:opacity-40 max-md:min-h-11 max-md:min-w-11 ${vibe ? 'border-white/20 text-white hover:bg-white/10' : 'border-dark-onSurfaceVariant/20 text-dark-onSurface hover:bg-dark-surfaceContainerHigh'}`}>
-              {submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />}
-              <span className="chat-toolbar-label">{t('chat.queueMessageAria')}</span>
-            </button>
-          )}
 
           {!isWebUIMode && (
             <VoiceInputButton
