@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, Check, Minus, Moon, Monitor, Palette, Sparkles, Sun, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, BriefcaseBusiness, Check, Code2, Minus, Moon, Monitor, Palette, Sparkles, Sun, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
+import { useJouleStore } from '../../stores/joule-store'
+import type { InterfaceMode } from '../../types/agent'
 import { MACARON_PRESETS, schemeSwatches } from '../../lib/theme-engine'
 import ThemeWaves from '../chat/ThemeWaves'
 import { SUPPORTED_LANGUAGES } from '../../i18n'
+import JouleAccountCard from '../settings/JouleAccountCard'
 
 import APP_ICON from '../../assets/icon.png'
 
@@ -19,6 +22,11 @@ const THEME_LABEL_KEY: Record<string, string> = {
   dark: 'onboarding.theme.dark',
   system: 'onboarding.theme.system',
 }
+
+const MODE_OPTIONS = [
+  { value: 'coding', icon: Code2 },
+  { value: 'general', icon: BriefcaseBusiness },
+] as const
 
 /** 主按钮：MD3 filled 风格，跟随当前种子色实时变化 */
 function PrimaryButton({
@@ -42,7 +50,7 @@ function PrimaryButton({
   )
 }
 
-/** 首次启动欢迎流程：欢迎 → 主题选择 → 启程 */
+/** 首次启动欢迎流程：欢迎 → 默认模式 → 主题选择 → Joule */
 export default function OnboardingFlow() {
   const { t } = useTranslation()
   const [step, setStep] = useState(0)
@@ -52,7 +60,12 @@ export default function OnboardingFlow() {
   const colorScheme = useSettingsStore((s) => s.colorScheme)
   const customSeedColor = useSettingsStore((s) => s.customSeedColor)
   const language = useSettingsStore((s) => s.language)
+  const interfaceMode = useSettingsStore((s) => s.interfaceMode)
   const updateSettings = useSettingsStore((s) => s.updateSettings)
+  const loggingIn = useJouleStore((s) => s.loggingIn)
+  const userCode = useJouleStore((s) => s.userCode)
+  const cancelLogin = useJouleStore((s) => s.cancelLogin)
+  const [selectedMode, setSelectedMode] = useState<InterfaceMode>(interfaceMode)
   // mac：窗口控制走系统红绿灯（左上角），欢迎页不再自绘窗口键，避免与红绿灯冲突
   const isMac = window.clerkbox?.platform === 'darwin'
 
@@ -60,7 +73,8 @@ export default function OnboardingFlow() {
     if (leaving) return
     setLeaving(true)
     // Wait for the exit transition before rendering the main application.
-    completionTimerRef.current = setTimeout(() => updateSettings({ hasCompletedOnboarding: true }), 320)
+    if (loggingIn || userCode) void cancelLogin()
+    completionTimerRef.current = setTimeout(() => updateSettings({ interfaceMode: selectedMode, hasCompletedOnboarding: true }), 320)
   }
 
   useEffect(() => () => {
@@ -142,6 +156,42 @@ export default function OnboardingFlow() {
         )}
 
         {step === 1 && (
+          <div className="flex w-full max-w-lg flex-col animate-slide-up">
+            <h2 className="text-center text-2xl font-semibold">{t('onboarding.mode.title')}</h2>
+            <p className="mt-2 text-center text-xs text-dark-onSurfaceVariant/60">{t('onboarding.mode.subtitle')}</p>
+            <div className="mt-8 grid gap-3 sm:grid-cols-2">
+              {MODE_OPTIONS.map(({ value, icon: Icon }) => {
+                const selected = selectedMode === value
+                return (
+                  <button
+                    type="button"
+                    key={value}
+                    onClick={() => setSelectedMode(value)}
+                    aria-pressed={selected}
+                    className={`flex min-h-40 flex-col items-start gap-3 rounded-2xl border p-5 text-left transition-colors ${selected ? 'border-md-primary/60 bg-md-primary/10 text-md-primary' : 'border-dark-onSurfaceVariant/15 text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'}`}
+                  >
+                    <span className={`flex h-10 w-10 items-center justify-center rounded-xl ${selected ? 'bg-md-primary/15' : 'bg-dark-surfaceContainerHigh'}`}>
+                      <Icon size={20} />
+                    </span>
+                    <span className="flex items-center gap-2 text-sm font-medium">
+                      {t(`onboarding.mode.${value}`)}
+                      {selected && <Check size={16} aria-hidden="true" />}
+                    </span>
+                    <span className="text-xs leading-relaxed text-dark-onSurfaceVariant/70">{t(`onboarding.mode.${value}Description`)}</span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="mt-10 flex items-center justify-center gap-3">
+              <button type="button" onClick={() => setStep(0)} className="inline-flex items-center gap-1.5 rounded-full border border-dark-onSurfaceVariant/20 px-6 py-2.5 text-sm text-dark-onSurfaceVariant transition-colors hover:bg-dark-surfaceContainer">
+                <ArrowLeft size={15} />{t('onboarding.mode.prev')}
+              </button>
+              <PrimaryButton onClick={() => setStep(2)}>{t('onboarding.mode.next')}<ArrowRight size={16} /></PrimaryButton>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
           <div className="flex w-full max-w-sm flex-col animate-slide-up">
             <h2 className="text-center text-2xl font-semibold">{t('onboarding.theme.title')}</h2>
             <p className="mt-2 text-center text-xs text-dark-onSurfaceVariant/60">{t('onboarding.theme.subtitle')}</p>
@@ -231,13 +281,13 @@ export default function OnboardingFlow() {
             <div className="mt-10 flex items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => setStep(0)}
+                onClick={() => setStep(1)}
                 className="inline-flex items-center gap-1.5 rounded-full border border-dark-onSurfaceVariant/20 px-6 py-2.5 text-sm text-dark-onSurfaceVariant transition-colors hover:bg-dark-surfaceContainer"
               >
                 <ArrowLeft size={15} />
                 {t('onboarding.theme.prev')}
               </button>
-              <PrimaryButton onClick={() => setStep(2)}>
+              <PrimaryButton onClick={() => setStep(3)}>
                 {t('onboarding.theme.next')}
                 <ArrowRight size={16} />
               </PrimaryButton>
@@ -245,28 +295,32 @@ export default function OnboardingFlow() {
           </div>
         )}
 
-        {step === 2 && (
-          <div className="flex flex-col items-center animate-slide-up">
-            <div className="relative mb-8">
-              <div className="relative flex h-24 w-24 items-center justify-center rounded-full bg-md-primary/15 ring-1 ring-md-primary/30">
-                <Sparkles size={44} className="text-md-primary" />
+        {step === 3 && (
+          <div className="flex w-full max-w-lg flex-col animate-slide-up">
+            <div className="flex flex-col items-center">
+              <div className="relative flex h-16 w-16 items-center justify-center rounded-2xl bg-md-primary/15 ring-1 ring-md-primary/30">
+                <Sparkles size={30} className="text-md-primary" />
               </div>
+              <h2 className="mt-6 text-2xl font-semibold">{t('onboarding.joule.title')}</h2>
+              <p className="mt-2 text-center text-xs leading-relaxed text-dark-onSurfaceVariant/70">{t('onboarding.joule.subtitle')}</p>
             </div>
-            <h2 className="text-3xl font-semibold">{t('onboarding.done.title')}</h2>
-            <p className="mt-3 text-sm text-dark-onSurfaceVariant/70">{t('onboarding.done.subtitle')}</p>
-            <div className="mt-12">
-              <PrimaryButton onClick={finish} disabled={leaving}>
-                <Sparkles size={16} />
-                {t('onboarding.done.start')}
-              </PrimaryButton>
+            <div className="mt-7"><JouleAccountCard /></div>
+            <div className="mt-8 flex items-center justify-center gap-3">
+              <button type="button" onClick={() => setStep(2)} className="inline-flex items-center gap-1.5 rounded-full border border-dark-onSurfaceVariant/20 px-6 py-2.5 text-sm text-dark-onSurfaceVariant transition-colors hover:bg-dark-surfaceContainer">
+                <ArrowLeft size={15} />{t('onboarding.joule.prev')}
+              </button>
+              <PrimaryButton onClick={finish} disabled={leaving}><Check size={16} />{t('onboarding.joule.start')}</PrimaryButton>
             </div>
+            <button type="button" onClick={finish} disabled={leaving} className="mx-auto mt-4 rounded-full px-4 py-2 text-xs text-dark-onSurfaceVariant/70 transition-colors hover:bg-dark-surfaceContainer hover:text-dark-onSurface disabled:opacity-50">
+              {t('onboarding.joule.skip')}
+            </button>
           </div>
         )}
       </div>
 
       {/* 进度指示 */}
       <div className="absolute bottom-10 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2" aria-hidden="true">
-        {[0, 1, 2].map((i) => (
+        {[0, 1, 2, 3].map((i) => (
           <span
             key={i}
             className={`h-1.5 rounded-full transition-all duration-300 ${
@@ -276,7 +330,7 @@ export default function OnboardingFlow() {
         ))}
       </div>
 
-      {/* 主题色波浪：第 2 步选色时实时跟随 */}
+      {/* 主题色波浪：引导期间实时跟随 */}
       <ThemeWaves />
     </div>
   )

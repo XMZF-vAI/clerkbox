@@ -80,6 +80,16 @@
       subtitle: 'Your AI desktop workbench',
       next: 'Next',
     },
+    mode: {
+      title: 'Choose a default mode',
+      subtitle: 'You can switch modes from the sidebar anytime',
+      coding: 'Coding mode',
+      codingDescription: 'Show code, commands, files, and changes for development work.',
+      general: 'General mode',
+      generalDescription: 'Show progress and results for writing, research, and daily tasks.',
+      prev: 'Back',
+      next: 'Next',
+    },
     theme: {
       title: 'Choose your theme',
       subtitle: 'What you see is what you get — adjust anytime in Settings',
@@ -97,6 +107,13 @@
       title: 'All set',
       subtitle: 'Theme applied — start your first conversation anytime',
       start: 'Start Vibe Working!',
+    },
+    joule: {
+      title: 'Connect Joule',
+      subtitle: 'Connect to use ClerkBox Joule models. You can enter the workbench first and configure it later.',
+      prev: 'Back',
+      start: 'Enter workbench',
+      skip: 'Set up Joule later',
     },
     language: {
       title: 'Choose your language',

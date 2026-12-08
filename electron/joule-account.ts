@@ -66,6 +66,8 @@ interface LoginSession {
 let deps: JouleDeps | null = null
 let state: JouleStateSnapshot = emptyState()
 let login: LoginSession | null = null
+let loginStartInFlight = false
+let pendingLoginCancel = false
 let quotaTimer: ReturnType<typeof setInterval> | null = null
 let modelTimer: ReturnType<typeof setInterval> | null = null
 let lastManualRefreshAt = 0
@@ -400,7 +402,11 @@ async function pollOnce(session: LoginSession): Promise<void> {
 /** 发起设备码登录：返回 Promise 在浏览器确认/取消/超时后结算。 */
 export async function startLogin(): Promise<JouleLoginResult> {
   if (!deps) return { error: '主进程尚未就绪' }
-  if (login) return { error: '登录已在进行中' }
+  if (login || loginStartInFlight) return { error: '登录已在进行中' }
+  loginStartInFlight = true
+  pendingLoginCancel = false
+
+  try {
 
   // 每次登录生成新的安装密钥对：公钥随设备码登记，私钥在授权成功后落 safeStorage。
   // 生成失败不阻断登录，只是拿不到客户端折扣。
@@ -410,6 +416,7 @@ export async function startLogin(): Promise<JouleLoginResult> {
   } catch {
     install = null
   }
+  if (pendingLoginCancel) return { cancelled: true }
 
   let res: { status: number; ok: boolean; data: unknown }
   try {
@@ -425,6 +432,7 @@ export async function startLogin(): Promise<JouleLoginResult> {
   } catch (error) {
     return { error: `无法连接 Joule：${errorMessage(error)}` }
   }
+  if (pendingLoginCancel) return { cancelled: true }
 
   const data = res.data as {
     device_code?: unknown
@@ -443,6 +451,7 @@ export async function startLogin(): Promise<JouleLoginResult> {
   if (!verificationUrl.startsWith('https://clerkbox.xmzf.space/dashboard/device')) {
     return { error: 'Joule 返回的授权地址无效' }
   }
+  if (pendingLoginCancel) return { cancelled: true }
 
   const session: LoginSession = {
     deviceCode: data.device_code,
@@ -471,11 +480,18 @@ export async function startLogin(): Promise<JouleLoginResult> {
   })
   schedulePoll(session, 0)
   return result
+  } finally {
+    loginStartInFlight = false
+    pendingLoginCancel = false
+  }
 }
 
 export function cancelLogin(): void {
   const session = login
-  if (!session) return
+  if (!session) {
+    if (loginStartInFlight) pendingLoginCancel = true
+    return
+  }
   session.cancelled = true
   settle(session, { cancelled: true })
 }

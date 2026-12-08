@@ -80,6 +80,16 @@
       subtitle: '你的 AI 桌面工作台',
       next: '下一步',
     },
+    mode: {
+      title: '选择默认模式',
+      subtitle: '之后可以在侧栏随时切换',
+      coding: '编程模式',
+      codingDescription: '突出代码、命令、文件和变更，适合开发工作。',
+      general: '通用模式',
+      generalDescription: '突出进度和结果，适合写作、整理和日常任务。',
+      prev: '上一步',
+      next: '下一步',
+    },
     theme: {
       title: '选择你喜欢的主题',
       subtitle: '所选即所得，之后可在设置中随时调整',
@@ -97,6 +107,13 @@
       title: '一切就绪',
       subtitle: '主题已生效，随时开启你的第一段对话',
       start: '开始 Vibe Working 吧！',
+    },
+    joule: {
+      title: '连接 Joule',
+      subtitle: '连接后即可使用 ClerkBox 的 Joule 模型。你也可以先进入工作台，之后再设置。',
+      prev: '上一步',
+      start: '进入工作台',
+      skip: '稍后设置 Joule',
     },
     language: {
       title: '选择语言',
