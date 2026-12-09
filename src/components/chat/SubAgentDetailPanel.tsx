@@ -6,7 +6,7 @@ import { stopSubAgentRun, steerSubAgentRun } from '../../lib/subagent-control'
 import { MarkdownContent } from './MarkdownContent'
 import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
 import { SubAgentStatus, SubAgentUsageSummary, useSubAgentElapsed } from './SubAgentRows'
-import type { Message, ToolCall, ToolResult } from '../../types/agent'
+import type { Message, SubAgentDispatch, ToolCall, ToolResult } from '../../types/agent'
 
 interface SubAgentDetailContentProps {
   sessionId: string
@@ -17,6 +17,31 @@ interface SubAgentDetailContentProps {
   active?: boolean
   vibe?: boolean
   onClose: () => void
+}
+
+const dispatchLabels = {
+  spawn_agent: 'chat.subAgentDirectDispatch',
+  workflow: 'chat.subAgentWorkflowDispatch',
+  send_message_to_agent: 'chat.subAgentResumedDispatch',
+} as const
+
+function SubAgentDispatchDetails({ dispatch, latest }: { dispatch: SubAgentDispatch; latest?: boolean }) {
+  const { t } = useTranslation()
+  return (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5 break-all text-ui-xs">
+      <dt>{t(latest ? 'chat.subAgentLatestDispatch' : 'chat.subAgentFirstDispatch')}</dt>
+      <dd>{t(dispatchLabels[dispatch.source])}</dd>
+      {dispatch.parentRunId && (
+        <><dt>{t('chat.subAgentParentRun')}</dt><dd className="select-text font-mono">{dispatch.parentRunId}</dd></>
+      )}
+      {dispatch.workflowRunId && (
+        <><dt>{t('chat.subAgentWorkflowRun')}</dt><dd className="select-text font-mono">{[dispatch.workflowRunId, dispatch.workflowStepKey].filter(Boolean).join(' / ')}</dd></>
+      )}
+      {dispatch.toolCallId && (
+        <><dt>{t('chat.subAgentDispatchCall')}</dt><dd className="select-text font-mono">{dispatch.toolCallId}</dd></>
+      )}
+    </dl>
+  )
 }
 
 // 工具调用条（轻量版，不依赖 chat-store）
@@ -237,6 +262,12 @@ export function SubAgentDetailContent({ sessionId, runId, titleSnapshot, active,
                 {!!run.continuations && <span>{t('chat.subAgentContinuations', { count: run.continuations })}</span>}
                 {!running && run.usage && <span><SubAgentUsageSummary usage={run.usage} /></span>}
               </div>
+              {(run.dispatch || run.latestDispatch) && (
+                <div className={`mb-3 space-y-2 ${muted}`}>
+                  {run.dispatch && <SubAgentDispatchDetails dispatch={run.dispatch} />}
+                  {run.latestDispatch && <SubAgentDispatchDetails dispatch={run.latestDispatch} latest />}
+                </div>
+              )}
               <h4 className={`text-ui-xs font-semibold ${muted}`}>{t('chat.subAgentTask')}</h4>
               <div className="mt-1 max-h-32 overflow-y-auto overscroll-contain break-words">
                 <MarkdownContent content={run.prompt} vibe={vibe} size="compact" />

@@ -3,6 +3,7 @@ import { Check, FileText, AlertTriangle, ChevronDown, ChevronUp, Wrench, Archive
 import { useTranslation } from 'react-i18next'
 import type { Message } from '../../types/agent'
 import { useChatStore } from '../../stores/chat-store'
+import { parseBackgroundAgentNotices } from '../../lib/command-task-notices'
 import { parsePermissionAudit } from '../../lib/permission-preview'
 import { MarkdownContent } from './MarkdownContent'
 import { PermissionAuditRow } from './PermissionCard'
@@ -10,7 +11,6 @@ import { CopyButton, MessageActions } from './MessageActions'
 import { isRenderedByUnifiedEntry } from './tool-renderers/resolveRenderer'
 import { ToolCallRow } from './ToolCallRow'
 import { SubAgentCard } from './SubAgentCard'
-import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
 import PathImageAttachment from './PathImageAttachment'
 
 interface MessageItemProps {
@@ -186,12 +186,10 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
     )
   }
 
-  // 后台子代理完成通知：user 角色承载（要进模型上下文），但画成居中的通知条而不是
-  // 用户气泡。把 <subagent-notification> XML 解析成一条条带状态图标的摘要。
+  // 后台子 Agent 的状态和结果由对应的子 Agent 卡片显示。
   if (message.isSubAgentNotice) {
-    const notifications = parseSubagentNotifications(message.content)
-    const workflowNotices = parseWorkflowNotifications(message.content)
-    if (!notifications.length && !workflowNotices.length) return null
+    const { workflows } = parseBackgroundAgentNotices(message)
+    if (!workflows.length) return null
     return (
       <div className="flex justify-center animate-slide-up my-1">
         <div className={`max-w-[560px] w-full px-3 py-2 rounded-md3-md text-[11px] leading-relaxed ${
@@ -200,30 +198,18 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
             : 'bg-dark-surfaceContainer/40 border border-dark-onSurfaceVariant/[0.04] text-dark-onSurfaceVariant/65'
         }`}>
           <div className="mb-1 flex items-center gap-1 font-medium">
-            {notifications.length > 0 ? <ClerkBoxIcon className="h-4 w-4" /> : <BellRing className="h-3 w-3" aria-hidden="true" />}
-            {t('chat.subAgentNoticeTitle')}
+            <BellRing className="h-3 w-3" aria-hidden="true" />
+            {t('chat.workflowNoticeTitle')}
           </div>
-          {notifications.map((n, i) => (
-            <div key={i} className="mt-1 whitespace-pre-line">
-              <span className={n.status === 'completed' ? 'text-md-success' : n.status === 'failed' ? 'text-md-error' : ''}>
-                {n.status === 'completed' ? '✓' : n.status === 'failed' ? '✕' : '·'}
-              </span>{' '}
-              <span className="font-medium">{n.agent}</span>
-              <span className="opacity-60"> ({n.agentId})</span>
-              <span className="opacity-60"> · {t(`chat.subAgentNoticeStatus.${n.status}`, { defaultValue: n.status })}</span>
-              {n.usage && <span className="opacity-60"> · {n.usage}</span>}
-              {n.body && <div className="mt-0.5 opacity-80">{subagentNoticeExcerpt(n.body)}</div>}
-            </div>
-          ))}
-          {workflowNotices.map((w, i) => (
-            <div key={`wf-${i}`} className="mt-1 whitespace-pre-line">
+          {workflows.map((w, i) => (
+            <div key={`${w.runId}-${i}`} className="mt-1 whitespace-pre-line">
               <Workflow size={10} className="mr-1 inline align-[-1px]" />
               <span className={w.status === 'completed' ? 'text-md-success' : w.status === 'aborted' ? '' : 'text-md-error'}>
                 {w.status === 'completed' ? '✓' : w.status === 'aborted' ? '⏹' : '✕'}
               </span>{' '}
               <span className="font-medium">{w.name}</span>
               <span className="opacity-60"> · {t(`chat.workflowNoticeStatus.${w.status}`, { defaultValue: w.status })}</span>
-              {w.body && <div className="mt-0.5 opacity-80">{subagentNoticeExcerpt(w.body)}</div>}
+              {w.body && <div className="mt-0.5 opacity-80">{workflowNoticeExcerpt(w.body)}</div>}
             </div>
           ))}
         </div>
@@ -429,48 +415,12 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
 
 export default memo(MessageItem)
 
-/**
- * 通知条的正文摘录：剥掉 markdown 标记噪音（标题井号/加粗星号），折叠空白后截前 200 字。
- * 完整结果永远在子代理卡片与详情面板里 —— 通知条只负责「谁完成了、结果一句话是什么」，
- * 整段报告贴进时间线既臃肿又会把裸 markdown 符号暴露给用户。
- */
-function subagentNoticeExcerpt(body: string): string {
+/** 工作流通知只展示短摘录。 */
+function workflowNoticeExcerpt(body: string): string {
   const cleaned = body
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
   return cleaned.length > 200 ? `${cleaned.slice(0, 200)}…` : cleaned
-}
-
-/** 后台子代理通知消息的解析：<subagent-notification> XML → 摘要条目 */
-function parseSubagentNotifications(content: string): Array<{ agentId: string; agent: string; type: string; status: string; body: string; usage?: string }> {
-  const out: Array<{ agentId: string; agent: string; type: string; status: string; body: string; usage?: string }> = []
-  const re = /<subagent-notification agentId="([^"]*)" agent="([^"]*)" type="([^"]*)" status="([^"]*)"( inline="true")?>([\s\S]*?)<\/subagent-notification>/g
-  for (const m of content.matchAll(re)) {
-    if (m[5]) continue
-    let body = m[6] ?? ''
-    let usage: string | undefined
-    const usageMatch = body.match(/<usage>([\s\S]*?)<\/usage>/)
-    if (usageMatch) {
-      usage = (usageMatch[1] ?? '').replace(/\s+/g, ' ').trim()
-      body = body.replace(/<usage>[\s\S]*?<\/usage>/g, '').trim()
-    }
-    out.push({ agentId: m[1] ?? '', agent: m[2] ?? '', type: m[3] ?? '', status: m[4] ?? '', body: body.trim(), usage })
-  }
-  return out
-}
-
-/**
- * 后台工作流完成通知（v2）：<workflow-notification runId name status>。
- * 与 <subagent-notification> 同一信封（<background-agent-notifications>）注入，
- * 这里单独解析、单独渲染一行——工作流不是子代理，图标与状态语义都不同。
- */
-function parseWorkflowNotifications(content: string): Array<{ runId: string; name: string; status: string; body: string }> {
-  const out: Array<{ runId: string; name: string; status: string; body: string }> = []
-  const re = /<workflow-notification runId="([^"]*)" name="([^"]*)" status="([^"]*)">([\s\S]*?)<\/workflow-notification>/g
-  for (const m of content.matchAll(re)) {
-    out.push({ runId: m[1] ?? '', name: m[2] ?? '', status: m[3] ?? '', body: (m[4] ?? '').trim() })
-  }
-  return out
 }

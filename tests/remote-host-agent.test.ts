@@ -98,6 +98,70 @@ const idle = () => vi.waitFor(() => expect(manager.inspect().every((s) => !s.has
 const paired = () => ({ remote: true, pairedRemote: principal })
 const lastUserText = (run: typeof h.runs[number]) => run.messages.filter((message) => message.role === 'user').at(-1)?.content
 
+it('only offers the advisor to explicit local turns, with independent selection for queued turns', async () => {
+  const advisorSelection = { providerId: 'review', modelId: 'reviewer' }
+  const localSettings: AgentSettings = {
+    ...settings,
+    providers: [{ id: 'review', name: 'Review', apiCompat: 'anthropic', baseUrl: 'https://review.invalid', apiKey: 'review-secret', models: [{ id: 'reviewer' }] }],
+  }
+  const local = { localDesktop: true }
+  await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'local', settings: localSettings, advisorSelection }, local)
+  await vi.waitFor(() => expect(h.runs).toHaveLength(1))
+  expect(h.runs[0].ports.advisor).toMatchObject({ model: 'reviewer', providerId: 'review', apiCompat: 'anthropic' })
+  await manager.handleCommand({ type: 'queue.enqueue', sessionId: 's1', item: { id: 'without', content: 'off', queuedAt: 1 } }, local)
+  await manager.handleCommand({ type: 'queue.enqueue', sessionId: 's1', item: { id: 'with', content: 'on', queuedAt: 2 }, advisorSelection }, local)
+  await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'remote', advisorSelection }, paired())
+  const wakeContext = h.runs[0].ctx
+  for (let index = 0; index < 3; index += 1) {
+    h.runs[index].finish()
+    await vi.waitFor(() => expect(h.runs).toHaveLength(index + 2))
+  }
+  expect(h.runs.map(({ ports }) => ports.advisor?.model)).toEqual(['reviewer', undefined, 'reviewer', undefined])
+  h.runs[3].finish()
+  await idle()
+  await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'local once more', settings: localSettings, advisorSelection }, local)
+  await vi.waitFor(() => expect(h.runs).toHaveLength(5))
+  wakeContext.pendingSubagentNotifications.push('child completed')
+  h.runs[4].finish()
+  await vi.waitFor(() => expect(h.runs).toHaveLength(6))
+  expect(h.runs[5].ports.advisor).toBeUndefined()
+  h.runs[5].finish()
+  await idle()
+})
+
+it('revokes the advisor of active and queued turns when the desktop turns it off', async () => {
+  const selection = { providerId: 'review', modelId: 'reviewer' }
+  const local = { localDesktop: true }
+  const localSettings: AgentSettings = {
+    ...settings,
+    providers: [{ id: 'review', name: 'Review', apiCompat: 'openai', baseUrl: 'https://review.invalid/v1', apiKey: 'review-secret', models: [{ id: 'reviewer' }] }],
+  }
+  await manager.handleCommand({ type: 'run', sessionId: 's1', content: 'running', settings: localSettings, advisorSelection: selection }, local)
+  await vi.waitFor(() => expect(h.runs).toHaveLength(1))
+  const { advisor } = h.runs[0].ports
+  expect(advisor).toBeDefined()
+  await manager.handleCommand({
+    type: 'queue.enqueue',
+    sessionId: 's1',
+    item: { id: 'queued-before-disable', content: 'queued', queuedAt: 1 },
+    advisorSelection: selection,
+  }, local)
+  expect(await manager.handleCommand({ type: 'advisor.configure', sessionId: 's1', selection: null }, paired()))
+    .toEqual({ ok: false, error: 'advisor-local-only' })
+  expect(await manager.handleCommand({ type: 'advisor.configure', sessionId: 's1', selection: null }, local))
+    .toEqual({ ok: true })
+  await expect(advisor!.stream({}, new AbortController().signal)).rejects.toThrow('Advisor is unavailable')
+
+  // A new opt-in must not revive the earlier turn's authorization.
+  await manager.handleCommand({ type: 'advisor.configure', sessionId: 's1', selection }, local)
+  await expect(advisor!.stream({}, new AbortController().signal)).rejects.toThrow('Advisor is unavailable')
+  h.runs[0].finish()
+  await vi.waitFor(() => expect(h.runs).toHaveLength(2))
+  expect(h.runs[1].ports.advisor).toBeUndefined()
+  h.runs[1].finish()
+  await idle()
+})
+
 describe('desktop and paired device concurrency', () => {
   it('serializes two devices starting the same idle session after asynchronous validation', async () => {
     const results = await Promise.all([

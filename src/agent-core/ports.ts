@@ -32,6 +32,7 @@ import type {
   UserQuestion,
 } from '../types/agent'
 import type { AgentEvent } from './protocol'
+import type { AdvisorModelPort } from './advisor'
 import type { WorkspaceCapability, WorkspaceLinkState, WorkspaceTarget } from '../types/workspace-target'
 import type { SessionHookAuditRecord, SessionHookContext, SessionHookEvent, SessionHookGateResult } from '../types/session-hooks'
 
@@ -136,7 +137,7 @@ export interface AgentUiPort {
   askQuestion(sessionId: string, questions: UserQuestion[]): Promise<Record<string, string[]>>
   setTodos(sessionId: string, items: TodoItem[]): void
   notify(sessionId: string, kind: 'error' | 'done' | 'confirm-danger', message?: string): void
-  recordUsage(entry: { usage: TokenUsage; sessionId: string; model: string; providerId?: string }): void
+  recordUsage(entry: { usage: TokenUsage; sessionId: string; model: string; providerId?: string; kind?: 'advisor' }): void
   agentMemoryCapture(payload: {
     sessionId: string
     workingDir: string
@@ -230,6 +231,7 @@ export interface AgentPorts {
   sessionId: string
   settings: AgentSettings
   model: AgentModelPort
+  advisor?: AdvisorModelPort
   tools: AgentToolPort
   store: AgentStorePort
   permission: AgentPermissionPort

@@ -37,6 +37,8 @@ import type {
   HarnessMode,
   Message,
   ReadFileSnapshot,
+  SubAgentDispatch,
+  SubAgentRun,
   TaskMode,
   ToolCall,
   ToolResult,
@@ -45,14 +47,17 @@ import type {
   TokenUsage,
 } from '../types/agent'
 import type { AgentPorts, AgentSettings, PermissionApproval } from './ports'
+import { ADVISOR_TOOL, AdvisorError, consultAdvisor } from './advisor'
+import { extractRetryAfterMs, isContextOverflowError, isRetryableError, runWithRetry } from './model-retry'
 import {
+  MAX_CONCURRENT_SUBAGENTS,
   registerSubagentControl,
   unregisterSubagentControl,
   type SessionContext,
   type SubagentRunRecord,
   type RewindTurn,
 } from './session-context'
-import type { ToolContext } from '../lib/tool-registry'
+import type { SubagentSpawnOptions, ToolContext } from '../lib/tool-registry'
 import type { SessionHookContext, SessionHookEvent } from '../types/session-hooks'
 import { gapFromToolCall, isRewindableUserMessage } from '../lib/rewind'
 import { agentActionFamily, agentActionGrantKey, isAgentActionToolReadOnly } from '../lib/agent-actions'
@@ -202,6 +207,7 @@ const DOOM_LOOP_THRESHOLD = 3
 
 /** 自动压缩连续失败熔断阈值（参考 Claude Code：3 次失败后停止自动重试，防死亡螺旋） */
 const MAX_AUTO_COMPACT_FAILURES = 3
+const MAX_ADVISOR_REQUESTS_PER_TURN = 3
 
 // ── microcompact（工具结果级清理，参考 Claude Code Function Result Clearing）──
 /** 清空老工具结果时保留的最近条数 */
@@ -246,86 +252,7 @@ function isDoomLoopSig(signatures: string[], sig: string): boolean {
   return true
 }
 
-/** 可重试的 HTTP 状态码（瞬时故障，退避重试） */
-const RETRYABLE_CODES = [408, 429, 500, 502, 503, 504]
-
-/** 上下文溢出类错误（重试无用，必须压缩后重放） */
-const CONTEXT_OVERFLOW_PATTERN =
-  /context length|prompt is too long|too many tokens|maximum context|context_length_exceeded|request too large|exceed[s]? the (maximum )?context|context window/i
-
-/** 配额/计费类错误（重试无用，直接失败提示用户） */
-const NON_RETRYABLE_QUOTA_PATTERN =
-  /insufficient_quota|quota exceeded|out of budget|billing|insufficient balance|payment required|credit.*(exhaust|expired)/i
-
-/** 判断错误是否属于「上下文溢出」——触发强制压缩恢复链而非重试。 */
-export function isContextOverflowError(err: unknown): boolean {
-  if (err instanceof Error && err.name === 'AbortError') return false
-  const msg = err instanceof Error ? err.message : String(err)
-  return CONTEXT_OVERFLOW_PATTERN.test(msg)
-}
-
-/** 判断错误是否属于「瞬时、值得重试」的类型（429/502/超时/网络中断等）。
- *  溢出与配额/计费类错误明确不可重试——前者要压缩，后者要用户处理。 */
-export function isRetryableError(err: unknown): boolean {
-  if (err instanceof Error && err.name === 'AbortError') return false
-  const msg = err instanceof Error ? err.message : String(err)
-  if (CONTEXT_OVERFLOW_PATTERN.test(msg)) return false
-  if (NON_RETRYABLE_QUOTA_PATTERN.test(msg)) return false
-  // 网络 / 超时 / 连接类
-  if (/timeout|abort|network|fetch failed|ECONNRESET|socket hang up|ENOTFOUND/i.test(msg)) return true
-  // HTTP 状态码（API Error 429 / HTTP 502 等）
-  const m = msg.match(/API Error\s+(\d+)/i) || msg.match(/HTTP\s+(\d+)/i)
-  if (m && RETRYABLE_CODES.includes(Number(m[1]))) return true
-  return false
-}
-
-/** 从错误消息提取服务端指定的重试延迟（毫秒）。
- *  错误文本格式由传输层统一生成："API Error 429 (retry after 8000ms): ..." */
-export function extractRetryAfterMs(err: unknown): number | null {
-  const msg = err instanceof Error ? err.message : String(err)
-  const m = msg.match(/retry after (\d+)ms/i)
-  if (!m) return null
-  const v = Number(m[1])
-  // 上限 60s：服务端要求等更久说明不是瞬时抖动，交给用户决定
-  return Number.isFinite(v) && v > 0 ? Math.min(v, 60_000) : null
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * 带指数退避的重试：最多 retries 次，间隔按 baseDelayMs 倍增（低增）。
- * 默认间隔 1s → 2s → 4s → 8s → 16s，乘 (1 - random*0.25) 随机抖动防惊群。
- * 服务端通过 Retry-After 头明确指定延迟时（getRetryAfterMs）优先遵循，不加抖动。
- * shouldRetry 返回 false 时立即抛出不再重试。
- * onRetry 在每次「将要重试」时调用（已确定可重试、等待退避前），可用来更新 UI 提示。
- */
-export async function runWithRetry<T>(
-  fn: () => Promise<T>,
-  opts: {
-    retries?: number
-    baseDelayMs?: number
-    shouldRetry?: (err: unknown) => boolean
-    getRetryAfterMs?: (err: unknown) => number | null
-    onRetry?: (attempt: number, delayMs: number, err: unknown) => void
-  } = {}
-): Promise<T> {
-  const { retries = 5, baseDelayMs = 1000, shouldRetry = () => true, getRetryAfterMs, onRetry } = opts
-  let attempt = 0
-  for (;;) {
-    try {
-      return await fn()
-    } catch (err) {
-      attempt++
-      if (attempt > retries || !shouldRetry(err)) throw err
-      const serverDelay = getRetryAfterMs?.(err) ?? null
-      const delay = serverDelay ?? baseDelayMs * 2 ** (attempt - 1) * (1 - Math.random() * 0.25)
-      onRetry?.(attempt, delay, err)
-      await sleep(delay)
-    }
-  }
-}
+export { extractRetryAfterMs, isContextOverflowError, isRetryableError, runWithRetry } from './model-retry'
 
 /** Get working directory for current session, with default fallback.
  *  优先读本会话本次运行时登记的工作目录（sendMessage 设置，finally 清除）。 */
@@ -437,6 +364,7 @@ async function callAPI(
     settingsOverride?: Partial<AgentSettings>
     /** 子 agent 变体：schema 级工具裁剪 */
     toolFilter?: { allowedTools?: string[]; disallowedTools?: string[]; hidden?: ReadonlySet<string> }
+    advisorEnabled?: boolean
   } = {}
 ): Promise<{ chunks: AsyncIterable<string>; compat: ApiCompat }> {
   const settings = opts.settingsOverride ? { ...ports.settings, ...opts.settingsOverride } : ports.settings
@@ -460,6 +388,7 @@ async function callAPI(
       return true
     })
   }
+  if (opts.advisorEnabled) tools.push(ADVISOR_TOOL)
 
   const effectiveModel = opts.modelOverride || settings.model
   const compat: ApiCompat = settings.apiCompat || 'openai'
@@ -1047,7 +976,7 @@ export async function checkToolPermission(
   // 规划期禁止模型读取会话历史 / 技能清单是自缚手脚，规划本来就需要这些上下文。
   const READ_TOOLS = [
     'read_file', 'read_image', 'list_dir', 'search_files', 'search_content', 'web_search', 'web_fetch', 'search_memory',
-    'app_status', 'app_list_sessions', 'app_read_session', 'app_list_skills', 'app_list_agents', 'app_search_memory', 'app_list_mcp_servers',
+    'app_status', 'app_list_sessions', 'app_read_session', 'app_list_skills', 'app_list_agents', 'app_search_memory', 'app_list_mcp_servers', 'wait_agent', ADVISOR_TOOL.name,
   ]
 
   // ── Plan 规划期：严格只读，用户确认后的下一条消息以普通模式运行 ──
@@ -1377,7 +1306,7 @@ function recordToolGap(ports: AgentPorts, turn: RewindTurn, toolName: string, pa
 /** 子代理 schema 级隐藏工具。这些工具在子代理语境没有执行面（ctx 不注入 handler，
  *  调用只会得到运行时错误）或没有审批恢复面（question 需要用户在场）——
  *  与其让模型看到再失败，不如 schema 层直接隐藏（对齐 ZCode「派发工具不进子代理」）。 */
-const SUBAGENT_HIDDEN_TOOLS = new Set(['spawn_agent', 'send_message_to_agent', 'question', 'todowrite', 'scheduled_task', 'create_workflow', 'save_workflow', 'resume_workflow'])
+const SUBAGENT_HIDDEN_TOOLS = new Set(['spawn_agent', 'send_message_to_agent', 'wait_agent', 'question', 'todowrite', 'scheduled_task', 'create_workflow', 'save_workflow', 'resume_workflow'])
 
 /** 子代理默认轮次上限。maxTurns 是防失控护栏而不是目标值；agent 预设显式写了
  *  maxTurns 的仍以预设为准，显式值封顶主循环上限（MAX_REACT_ITERATIONS）。 */
@@ -1389,6 +1318,7 @@ const SUBAGENT_NOTIFICATION_RESULT_CAP = 4000
 /** 循环运行变体：主对话与子代理共用的差异点集合 */
 export interface AgentLoopVariant {
   role: 'main' | 'subagent'
+  parentRunId?: string
   /** 主对话：本次运行的任务工作流模式与技能提醒（子代理不继承） */
   taskMode?: TaskMode
   skillReminder?: string
@@ -1428,6 +1358,9 @@ async function runAgentLoop(
   const sessionId = ports.sessionId
   const settings = ports.settings
   let conversationMessages = [...initialMessages]
+  const advisor = isMain ? ports.advisor : undefined
+  let advisorRequests = 0
+  let advisorInFlight = false
 
   // ── 消息面：主对话走 store（持久化 + DB），子代理走 ui 的 run 轨迹（内存）。
   // 子代理消息统一盖 subAgentId 章（轨迹归属依赖它）。 ──
@@ -1712,15 +1645,20 @@ async function runAgentLoop(
 
   // ── 主对话专属：spawn_agent / send_message_to_agent 的工具侧入口。
   // 子代理的工具 ctx 不注入这两个闭包 → 派发/续聊工具在子代理内不可用（无嵌套派生）。──
-  const mainSpawnSubAgent = async (agentType: string, subPrompt: string, spawnOpts?: { runInBackground?: boolean; signal?: AbortSignal }): Promise<string> => {
+  const mainSpawnSubAgent = async (dispatch: SubAgentDispatch, agentType: string, subPrompt: string, spawnOpts?: SubagentSpawnOptions): Promise<string> => {
+    const workflowSignal = dispatch.source === 'workflow' ? (spawnOpts?.signal ?? controller.signal) : undefined
     // 先验证 agent 再落卡片：若 findAgent 失败则卡片已持久化但 runs store 无记录，成为永久孤儿
     const agent = await ports.tools.findAgent(agentType, workingDir)
-    if ((spawnOpts?.signal ?? controller.signal).aborted) return '[aborted]'
+    if ((workflowSignal ?? controller.signal).aborted) return '[aborted]'
     if (!agent) {
-      return i18n.t('agent.unknownAgentType', { type: agentType })
+      const message = i18n.t('agent.unknownAgentType', { type: agentType })
+      if (workflowSignal) throw new Error(message)
+      return message
     }
+    const releaseSlot = workflowSignal ? undefined : ctx.tryReserveSubagentSlot()
+    if (!workflowSignal && !releaseSlot) return subagentCapacityMessage()
     const newSubAgentId = `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    ports.store.addMessage(sessionId, {
+    const addCard = () => ports.store.addMessage(sessionId, {
       id: makeId(),
       role: 'assistant',
       content: '',
@@ -1728,34 +1666,34 @@ async function runAgentLoop(
       isSubAgentCard: true,
       subAgentId: newSubAgentId,
     })
-    // run_in_background 显式指定优先；未指定时采纳 profile 的默认后台标记
-    if (!spawnOpts?.signal && (spawnOpts?.runInBackground || agent.background === true)) {
-      return launchBackgroundSubagent(ports, ctx, agent, newSubAgentId, subPrompt)
+    const runOptions = { agent, workingDir, rewindTurn, dispatch, onStart: addCard, releaseSlot }
+    if (!workflowSignal && (spawnOpts?.runInBackground || agent.background === true)) {
+      void runSubAgentLoop(ports, ctx, agentType, subPrompt, controller, newSubAgentId, { ...runOptions, background: true })
+        .catch(() => { /* 失败状态与通知由子代理运行器发布。 */ })
+      return i18n.t('agent.subAgentBackgroundLaunched', { id: newSubAgentId, name: agent.name })
     }
     // 外部中止信号（后台工作流）：链接出一个派生控制器——工作流被停时在飞的
     // 子代理立即收到 abort，而不是等它自然跑完。父控制器语义原样保留。
     let effectiveController = controller
     let unlinkWorkflow: (() => void) | undefined
-    if (spawnOpts?.signal) {
-      const signal = spawnOpts.signal
+    if (workflowSignal) {
       const linked = new AbortController()
       const onAbort = () => linked.abort()
-      signal.addEventListener('abort', onAbort, { once: true })
-      unlinkWorkflow = () => signal.removeEventListener('abort', onAbort)
+      workflowSignal.addEventListener('abort', onAbort, { once: true })
+      unlinkWorkflow = () => workflowSignal.removeEventListener('abort', onAbort)
       effectiveController = linked
     }
     try {
       let acknowledgePromotion: (content: string) => void = () => {}
       const promoted = new Promise<string>((resolve) => { acknowledgePromotion = resolve })
       const result = runSubAgentLoop(ports, ctx, agentType, subPrompt, effectiveController, newSubAgentId, {
-        agent,
-        workingDir,
-        rewindTurn,
-        onPromoted: spawnOpts?.signal ? undefined : () => acknowledgePromotion(
+        ...runOptions,
+        waitForCapacity: !!workflowSignal,
+        onPromoted: workflowSignal ? undefined : () => acknowledgePromotion(
           i18n.t('agent.subAgentBackgroundLaunched', { id: newSubAgentId, name: agent.name }),
         ),
       }).then((text) => ({ text }))
-      const outcome = spawnOpts?.signal ? await result : await Promise.race([result, promoted])
+      const outcome = workflowSignal ? await result : await Promise.race([result, promoted])
       if (typeof outcome === 'string') return outcome
       const subResult = outcome.text
       if (subResult === '[aborted]') return subResult
@@ -1771,24 +1709,34 @@ async function runAgentLoop(
 
 agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAgentId}' to continue this agent)${usageLine}`
     } catch (e) {
+      if (workflowSignal) throw e
       return i18n.t('agent.subAgentFailed', { message: e instanceof Error ? e.message : String(e) })
     } finally {
       unlinkWorkflow?.()
     }
   }
 
-  const mainSendMessageToAgent = async (agentId: string, message: string): Promise<string> =>
-    deliverToSubagent(ports, ctx, agentId, message)
-
-  // 主对话专属工具 ctx 附加件（预构建为 Partial<ToolContext>，保持箭头函数参数的上下文类型；
-  // 子代理展开空对象——派发/续聊/交互/待办在子代理语境没有执行面，schema 层也已隐藏）。
-  // recordImage 例外：它是逐调用的截图旁路，留在 execOne 内部（子代理没有图像工具，恒空）。
-  const mainToolCtxExtras: Partial<ToolContext> = isMain ? {
-    requestUserInput: (questions) => ports.ui.askQuestion(sessionId, questions),
-    updateTodoList: (items) => ports.ui.setTodos(sessionId, items),
-    spawnSubAgent: mainSpawnSubAgent,
-    sendMessageToAgent: mainSendMessageToAgent,
-  } : {}
+  const mainToolCtxExtras = (assistantMessageId: string, toolCallId: string, signal: AbortSignal): Partial<ToolContext> => {
+    const origin = { parentRunId: variant.parentRunId, assistantMessageId, toolCallId }
+    return {
+      requestUserInput: (questions) => ports.ui.askQuestion(sessionId, questions),
+      updateTodoList: (items) => ports.ui.setTodos(sessionId, items),
+      spawnSubAgent: (agentType, prompt, opts) => mainSpawnSubAgent({
+        ...origin,
+        source: opts?.signal || opts?.workflowRunId ? 'workflow' : 'spawn_agent',
+        workflowRunId: opts?.workflowRunId,
+        workflowStepKey: opts?.workflowStepKey,
+      }, agentType, prompt, opts),
+      sendMessageToAgent: (agentId, message) => deliverToSubagent(ports, ctx, agentId, message, {
+        ...origin,
+        source: 'send_message_to_agent',
+      }, signal),
+      waitForAgents: async (agentIds, timeoutMs) => {
+        const result = await ctx.waitForSubagents(agentIds, timeoutMs, signal)
+        return result ? JSON.stringify(result) : `Error: ${i18n.t('agent.interrupted')}`
+      },
+    }
+  }
 
   for (let iteration = 0; ; iteration++) {
     if (controller.signal.aborted) {
@@ -1852,6 +1800,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
     const runModelTurn = async (): Promise<Awaited<ReturnType<typeof parseStream>>> => {
       const response = await callAPI(ports, apiMessages, controller, {
         thinkingBlocks,
+        advisorEnabled: advisor !== undefined && advisorRequests < MAX_ADVISOR_REQUESTS_PER_TURN,
         harnessMode: isMain ? harnessMode : undefined,
         modelOverride: isSub ? subAgent?.model : undefined,
         settingsOverride: isSub && subAgent ? {
@@ -2307,6 +2256,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
       }
       let toolResult: ToolResult
       try {
+        let advisorUsage: ToolResult['advisor']
         // 视觉观测走旁路：工具仍只回字符串，这里收集它顺手上报的截图
         const capturedImages: ToolResultImage[] = []
         const result = await ports.tools.execute(tc.name, argsWithCwd, {
@@ -2347,9 +2297,46 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
                 journalPut: (run) => ports.workflowJournal?.put(run as WorkflowRun),
               }
             : undefined,
+          consultAdvisor: tc.name === ADVISOR_TOOL.name && advisor ? async () => {
+            if (advisorInFlight) return 'Error: an advisor request is already running'
+            if (advisorRequests >= MAX_ADVISOR_REQUESTS_PER_TURN) return 'Error: advisor consultation limit reached for this turn'
+            advisorRequests += 1
+            advisorInFlight = true
+            const attribution = { providerId: advisor.providerId, modelId: advisor.model }
+            advisorUsage = attribution
+            try {
+              return await consultAdvisor(advisor, {
+                messages: conversationMessages,
+                backgroundSummaries: isMain && variant.parentRunId
+                  ? [...ctx.subagentRuns.values()].flatMap(({ id, attempt, backgroundCompletion }) =>
+                      attempt.status === 'completed' && backgroundCompletion && backgroundCompletion.parentRunId === variant.parentRunId
+                        ? [{ agentId: id, text: backgroundCompletion.text }]
+                        : [])
+                  : undefined,
+                signal: runController.signal,
+                secrets: [settings.apiKey, ...settings.providers.map((provider) => provider.apiKey)],
+                onUsage: (usage) => {
+                  advisorUsage = { ...attribution, totalTokens: usage.total_tokens || usage.prompt_tokens + usage.completion_tokens }
+                  try {
+                    ports.ui.recordUsage({ usage, sessionId, model: advisor.model, providerId: advisor.providerId, kind: 'advisor' })
+                  } catch { /* A stats failure does not discard the review. */ }
+                },
+              })
+            } catch (error) {
+              if (runController.signal.aborted) return `Error: ${i18n.t('agent.interrupted')}`
+              const reason = error instanceof AdvisorError ? error.kind : 'provider'
+              const status = error instanceof AdvisorError ? error.httpStatus : undefined
+              const detail = status && status >= 500
+                ? i18n.t('chat.advisor.gatewayError', { status })
+                : status ? i18n.t('chat.advisor.httpError', { status }) : i18n.t(`chat.advisor.errors.${reason}`)
+              return `Error: ${detail}`
+            } finally {
+              advisorInFlight = false
+            }
+          } : undefined,
           // spawn / 续聊 / 交互 / 待办仅主对话注入：子代理没有这些执行面，
           // 对应工具也在 schema 层被裁掉（SUBAGENT_HIDDEN_TOOLS）
-          ...mainToolCtxExtras,
+          ...(isMain ? mainToolCtxExtras(assistantId, tc.id, runController.signal) : {}),
         })
         // 记录已执行调用的签名（含失败结果），供 doom-loop 连续性判定
         recentToolSignatures.push(callSig)
@@ -2366,6 +2353,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
           toolCallId: tc.id,
           content: result,
           isError,
+          ...(advisorUsage ? { advisor: advisorUsage } : {}),
           // 失败的截图不外发：失败原因的文字说明已经足够，一张半渲染的图只会误导模型
           ...(!isError && capturedImages.length > 0 ? { images: capturedImages } : {}),
         }
@@ -2465,9 +2453,10 @@ export async function runReactLoop(
   controller: AbortController,
   taskMode?: TaskMode,
   /** 当轮相关技能提醒（sendMessage 计算；跨轮复用同一文本保证 API 前缀稳定） */
-  skillReminder?: string
+  skillReminder?: string,
+  parentRunId = makeId(),
 ): Promise<void> {
-  const result = await runAgentLoop(ports, ctx, initialMessages, controller, { role: 'main', taskMode, skillReminder })
+  const result = await runAgentLoop(ports, ctx, initialMessages, controller, { role: 'main', taskMode, skillReminder, parentRunId })
   if (ports.sessionHooks && !result.aborted && !controller.signal.aborted) {
     const message = result.messages.slice(initialMessages.length).reverse().find(
       (item) => item.role === 'assistant' && !item.isSubAgentCard && !item.toolCalls?.length,
@@ -2509,7 +2498,7 @@ export function createManagedWorkflowHost(
   const rewindTurn = ctx.rewindTurn
   let messageId: string | undefined
   return {
-    async runAgent({ prompt, agentType, signal }) {
+    async runAgent({ prompt, agentType, signal, runId, stepKey }) {
       if (!available() || signal?.aborted) return { result: '[aborted]', agentId: null }
       const agent = await ports.tools.findAgent(agentType, workingDir)
       if (!available() || signal?.aborted) return { result: '[aborted]', agentId: null }
@@ -2519,8 +2508,14 @@ export function createManagedWorkflowHost(
       signal?.addEventListener('abort', abort, { once: true })
       const agentId = makeId().replace('msg-', 'subagent-')
       try {
-        const result = await runSubAgentLoop(ports, ctx, agentType, prompt, controller, agentId, { agent, workingDir, rewindTurn })
-        return { result, agentId }
+        const result = await runSubAgentLoop(ports, ctx, agentType, prompt, controller, agentId, {
+          agent,
+          workingDir,
+          rewindTurn,
+          waitForCapacity: true,
+          dispatch: { source: 'workflow', toolCallId, workflowRunId: runId, workflowStepKey: stepKey },
+        })
+        return { result, agentId: ctx.subagentRuns.has(agentId) ? agentId : null }
       } finally {
         signal?.removeEventListener('abort', abort)
       }
@@ -2593,18 +2588,8 @@ function formatSubagentNotification(input: {
   return `<subagent-notification agentId="${input.runId}" agent="${input.agentName}" type="${input.agentType}" status="${input.status}"${inline}>\n${SYSTEM_INJECTION_DISCLAIMER}\n${safeBody}\n</subagent-notification>`
 }
 
-/** 后台派生：立即返回确认文本（含 agentId），run 脱离主循环独立执行；
- *  完成后经 ctx.pendingSubagentNotifications 注回主循环。 */
-function launchBackgroundSubagent(
-  ports: AgentPorts,
-  ctx: SessionContext,
-  agent: AgentDefinition,
-  subAgentId: string,
-  prompt: string
-): string {
-  void runSubAgentLoop(ports, ctx, agent.agentType, prompt, new AbortController(), subAgentId, { background: true })
-    .catch(() => { /* 失败收口（failSubAgentRun + 通知）在 wrapper 内完成 */ })
-  return i18n.t('agent.subAgentBackgroundLaunched', { id: subAgentId, name: agent.name })
+function subagentCapacityMessage(): string {
+  return `Error: ${i18n.t('agent.subAgentCapacity', { limit: MAX_CONCURRENT_SUBAGENTS })}`
 }
 
 /** send_message_to_agent 的三态投递（对齐 ZCode SendMessage）：
@@ -2615,23 +2600,53 @@ async function deliverToSubagent(
   ports: AgentPorts,
   ctx: SessionContext,
   agentId: string,
-  message: string
+  message: string,
+  dispatch: SubAgentDispatch,
+  signal: AbortSignal,
 ): Promise<string> {
-  const record = ctx.subagentRuns.get(agentId)
-  if (!record) {
+  if (signal.aborted) return '[aborted]'
+  const unknownAgent = () => {
     const known = [...ctx.subagentRuns.keys()].slice(-20).join(', ')
     return i18n.t('agent.subAgentUnknownId', { id: agentId, known: known || '—' })
   }
-  if (record.running) {
+  const record = ctx.subagentRuns.get(agentId)
+  if (!record) return unknownAgent()
+  const steer = () => {
     record.pendingMessages.push(message)
     return i18n.t('agent.subAgentSteered', { id: agentId })
   }
-  void runSubAgentLoop(ports, ctx, record.agent.agentType, message, new AbortController(), record.id, {
+  if (record.running) return steer()
+
+  const workingDir = getWorkingDir(ports, ctx)
+  const agent = await ports.tools.findAgent(record.agent.agentType, workingDir)
+  if (signal.aborted) return '[aborted]'
+  if (ctx.subagentRuns.get(agentId) !== record) return unknownAgent()
+  if (record.running) return steer()
+  if (!agent) return `Error: ${i18n.t('agent.unknownAgentType', { type: record.agent.agentType })}`
+  const releaseSlot = ctx.tryReserveSubagentSlot()
+  if (!releaseSlot) return subagentCapacityMessage()
+  void runSubAgentLoop(ports, ctx, agent.agentType, message, new AbortController(), record.id, {
+    agent,
+    workingDir,
     background: true,
-    resumeMessages: [...record.messages],
-    resumeCount: record.continuations ?? 0,
+    resume: record,
+    dispatch,
+    releaseSlot,
   }).catch(() => { /* 失败收口在 wrapper 内完成 */ })
-  return i18n.t('agent.subAgentResumed', { id: agentId, name: record.agent.name })
+  return i18n.t('agent.subAgentResumed', { id: agentId, name: agent.name })
+}
+
+interface SubagentLoopOptions {
+  background?: boolean
+  resume?: SubagentRunRecord
+  agent?: AgentDefinition
+  onStart?: () => void
+  onPromoted?: () => void
+  workingDir?: string
+  rewindTurn?: RewindTurn
+  dispatch?: SubAgentDispatch
+  releaseSlot?: () => void
+  waitForCapacity?: boolean
 }
 
 /** 派生子 agent 执行独立子任务。
@@ -2639,7 +2654,7 @@ async function deliverToSubagent(
  *  支持自动上下文压缩（auto-compact），结果回流到主对话。
  *  presetSubAgentId: 由调用方预先生成的 ID（用于关联主对话中的卡片消息），不传则内部生成。
  *  opts.background: 后台运行——不与父 controller 级联取消，完成后经通知队列注回主循环。
- *  opts.resumeMessages: 续跑（send_message_to_agent 唤醒）——以既有对话为基础继续。 */
+ *  opts.resume: 续跑（send_message_to_agent 唤醒）——以既有对话为基础继续。 */
 export async function runSubAgentLoop(
   ports: AgentPorts,
   ctx: SessionContext,
@@ -2647,15 +2662,38 @@ export async function runSubAgentLoop(
   prompt: string,
   parentController: AbortController,
   presetSubAgentId?: string,
-  opts?: {
-    background?: boolean
-    resumeMessages?: Message[]
-    resumeCount?: number
-    agent?: AgentDefinition
-    onPromoted?: () => void
-    workingDir?: string
-    rewindTurn?: RewindTurn
+  opts?: SubagentLoopOptions,
+): Promise<string> {
+  const release = opts?.releaseSlot ?? (opts?.waitForCapacity
+    ? await ctx.waitForSubagentSlot(parentController.signal)
+    : ctx.tryReserveSubagentSlot())
+  if (!release) {
+    if (opts?.waitForCapacity && parentController.signal.aborted) return '[aborted]'
+    throw new Error(subagentCapacityMessage())
   }
+  let released = false
+  const releaseOnce = () => {
+    if (released) return
+    released = true
+    release()
+  }
+  try {
+    if (opts?.waitForCapacity && parentController.signal.aborted) return '[aborted]'
+    return await executeSubagentRun(ports, ctx, agentType, prompt, parentController, releaseOnce, presetSubAgentId, opts)
+  } finally {
+    releaseOnce()
+  }
+}
+
+async function executeSubagentRun(
+  ports: AgentPorts,
+  ctx: SessionContext,
+  agentType: string,
+  prompt: string,
+  parentController: AbortController,
+  release: () => void,
+  presetSubAgentId?: string,
+  opts?: SubagentLoopOptions,
 ): Promise<string> {
   const sessionId = ports.sessionId
   const workingDir = opts?.workingDir ?? getWorkingDir(ports, ctx)
@@ -2663,8 +2701,8 @@ export async function runSubAgentLoop(
   if (!agent) throw new Error(i18n.t('agent.unknownAgentType', { type: agentType }))
   let background = opts?.background === true
   let promoted = false
-  const resumeMessages = opts?.resumeMessages
-  const isResume = (resumeMessages?.length ?? 0) > 0
+  const resume = opts?.resume
+  const generation = resume ? resume.attempt.generation + 1 : 0
   const subAgentId = presetSubAgentId || `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const startedAt = Date.now()
 
@@ -2680,49 +2718,28 @@ export async function runSubAgentLoop(
   }
 
   // 初始消息：续跑 = 既有对话 + 新指令；新任务 = prompt 作为首条 user 消息
-  const initialMessages: Message[] = isResume
-    ? [...resumeMessages!, { id: makeId(), role: 'user', content: prompt, timestamp: Date.now() }]
+  const initialMessages: Message[] = resume
+    ? [...resume.messages, { id: makeId(), role: 'user', content: prompt, timestamp: Date.now() }]
     : [{ id: makeId(), role: 'user', content: buildSubagentTaskPrompt(ports, ctx, prompt), timestamp: Date.now() }]
 
-  if (isResume) {
-    // 续跑：卡片已存在，回到 running 并记录续聊代数
-    ports.ui.patchSubAgentRun?.(sessionId, subAgentId, {
-      status: 'running',
-      continuations: (opts?.resumeCount ?? 0) + 1,
-      background,
-      startedAt,
-      finishedAt: undefined,
-      error: undefined,
-      result: undefined,
-    })
-  } else {
-    ports.ui.addSubAgentRun(sessionId, {
-      id: subAgentId,
-      agentType: agent.agentType,
-      agentName: agent.name,
-      prompt,
-      status: 'running',
-      messages: [...initialMessages],
-      startedAt,
-      ...(background ? { background: true } : {}),
-    })
-  }
-
-  // 运行记录：复用既有记录（续跑，保留未消费的 steering 队列）；否则新建
-  const existing = ctx.subagentRuns.get(subAgentId)
-  const record: SubagentRunRecord = existing ?? {
+  const attempt = { generation, status: 'running' as const }
+  const record: SubagentRunRecord = resume ?? {
     id: subAgentId,
     agent,
     controller,
     pendingMessages: [],
     messages: initialMessages,
-    running: false,
-    continuations: 0,
+    running: true,
+    attempt,
+    dispatch: opts?.dispatch,
   }
   record.agent = agent
   record.controller = controller
   record.messages = initialMessages
   record.running = true
+  record.attempt = attempt
+  record.usage = undefined
+  record.backgroundCompletion = undefined
   record.foreground = opts?.onPromoted ? {
     parent: parentController,
     promote: () => {
@@ -2737,7 +2754,7 @@ export async function runSubAgentLoop(
       return true
     },
   } : undefined
-  if (opts?.resumeCount !== undefined) record.continuations = opts.resumeCount
+  if (resume) ctx.subagentRuns.delete(subAgentId)
   ctx.subagentRuns.set(subAgentId, record)
   registerSubagentControl(sessionId, subAgentId, {
     controller,
@@ -2757,7 +2774,34 @@ export async function runSubAgentLoop(
     }
   }
 
+  let terminalStatus: Exclude<SubAgentRun['status'], 'running'> = 'failed'
   try {
+    opts?.onStart?.()
+    if (resume) {
+      ports.ui.patchSubAgentRun?.(sessionId, subAgentId, {
+        status: 'running',
+        continuations: generation,
+        background,
+        startedAt,
+        finishedAt: undefined,
+        error: undefined,
+        result: undefined,
+        usage: undefined,
+        latestDispatch: opts?.dispatch,
+      })
+    } else {
+      ports.ui.addSubAgentRun(sessionId, {
+        id: subAgentId,
+        agentType: agent.agentType,
+        agentName: agent.name,
+        prompt,
+        status: 'running',
+        messages: [...initialMessages],
+        startedAt,
+        ...(record.dispatch ? { dispatch: record.dispatch } : {}),
+        ...(background ? { background: true } : {}),
+      })
+    }
     const result = await runAgentLoop(ports, ctx, initialMessages, controller, {
       role: 'subagent',
       subagent: { agent, subAgentId },
@@ -2765,9 +2809,9 @@ export async function runSubAgentLoop(
       rewindTurn: opts?.rewindTurn,
     })
     record.messages = result.messages
-    record.running = false
     // Preserve an aborted terminal state instead of reporting a completed run.
     if (result.aborted || controller.signal.aborted) {
+      terminalStatus = 'aborted'
       ports.ui.abortSubAgentRun(sessionId, subAgentId)
       if (background) {
         pushSubagentNotification(ctx, formatSubagentNotification({
@@ -2782,9 +2826,12 @@ export async function runSubAgentLoop(
       ? { totalTokens: result.totalTokens ?? 0, toolCalls: result.toolCallCount, durationMs: Date.now() - startedAt }
       : undefined
     if (usage) record.usage = usage
+    terminalStatus = 'completed'
     ports.ui.completeSubAgentRun(sessionId, subAgentId, result.text)
     if (usage) ports.ui.patchSubAgentRun?.(sessionId, subAgentId, { usage })
     if (background) {
+      const parentRunId = opts?.dispatch?.parentRunId
+      if (parentRunId && result.text) record.backgroundCompletion = { parentRunId, text: result.text }
       const usageLine = usage
         ? `\n\n<usage>subagent_tokens: ${usage.totalTokens}, tool_uses: ${usage.toolCalls}, duration_ms: ${usage.durationMs}</usage>`
         : ''
@@ -2797,9 +2844,9 @@ export async function runSubAgentLoop(
     }
     return result.text
   } catch (err) {
-    record.running = false
     // Abort signals represent cancellation, not a failed subagent run.
     if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      terminalStatus = 'aborted'
       ports.ui.abortSubAgentRun(sessionId, subAgentId)
       if (background) {
         pushSubagentNotification(ctx, formatSubagentNotification({
@@ -2808,8 +2855,9 @@ export async function runSubAgentLoop(
           inline: promoted,
         }))
       }
-      throw new Error('[aborted]')
+      return '[aborted]'
     }
+    terminalStatus = 'failed'
     const errMsg = err instanceof Error ? err.message : String(err)
     ports.ui.failSubAgentRun(sessionId, subAgentId, errMsg)
     if (background) {
@@ -2824,5 +2872,7 @@ export async function runSubAgentLoop(
     record.foreground = undefined
     removeParentListener?.()
     unregisterSubagentControl(sessionId, subAgentId)
+    release()
+    ctx.finishSubagent(record, terminalStatus)
   }
 }

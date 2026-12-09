@@ -10,7 +10,7 @@
 import { Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ChevronRight, CircleHelp, FilePen, Globe, LayoutGrid, ListTodo, MonitorSmartphone,
-  MousePointerClick, Pencil, Search, SquareTerminal, Workflow,
+  MessageSquareText, MousePointerClick, Pencil, Search, SquareTerminal, Workflow,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { StreamingToolCall, ToolCall, ToolResult } from '../../types/agent'
@@ -22,7 +22,7 @@ import {
   resolveToolCardAutoAction, setToolCardOpen,
 } from '../../lib/tool-card-state'
 import { resolveRenderer } from './tool-renderers/resolveRenderer'
-import { ToolDetailLines, ToolShell, ToolSkeleton, noteToolRunning } from './tool-renderers/ToolShell'
+import { ToolDetailLines, ToolDetailPanel, ToolShell, ToolSkeleton, ToolStatusLine, noteToolRunning } from './tool-renderers/ToolShell'
 import { parseEditDiff, stripEditDiff, type EditDiffMetaView } from './tool-renderers/shared'
 import type { ToolRowItem } from './stream-rows'
 import { isToolRunning } from './stream-rows'
@@ -56,6 +56,8 @@ function toolKindMeta(name: string, running: boolean, t: TFn): { icon: ReactNode
       return { icon: <ListTodo size={16} />, label: t('chat.toolKind.todo') }
     case 'question':
       return { icon: <CircleHelp size={16} />, label: t('tools.question', { defaultValue: name }) }
+    case 'advisor':
+      return { icon: <MessageSquareText size={16} />, label: t(running ? 'chat.advisor.reviewing' : 'chat.advisor.reviewed') }
     case 'create_workflow':
       return { icon: <Workflow size={16} />, label: t('tools.create_workflow', { defaultValue: name }) }
   }
@@ -244,7 +246,19 @@ export function ToolCallRow({ item, vibe, sessionId, showIcon = true }: ToolCall
         />
       </button>
       <ToolShell open={open} id={detailId}>
-        {Renderer ? (
+        {call.name === 'advisor' && result ? (
+          <ToolDetailPanel vibe={vibe}>
+            <div className="whitespace-pre-wrap break-words text-ui-sm">{result.content}</div>
+            {result.advisor && (
+              <ToolStatusLine vibe={vibe}>
+                <span className="min-w-0 truncate">{result.advisor.modelId}</span>
+                {result.advisor.totalTokens !== undefined && (
+                  <span>{t('chat.advisor.tokenUsage', { count: result.advisor.totalTokens })}</span>
+                )}
+              </ToolStatusLine>
+            )}
+          </ToolDetailPanel>
+        ) : Renderer ? (
           mountDetail ? (
             <Suspense fallback={<ToolSkeleton vibe={vibe} />}>
               <Renderer call={call} result={result} isError={isError} args={call.arguments} vibe={vibe} sessionId={sessionId} commandTask={commandTask} commandNotice={commandNotice} />

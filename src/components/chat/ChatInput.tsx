@@ -1,6 +1,6 @@
 import { useState, useRef, useId, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, useEffect, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Plug, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, type LucideIcon } from 'lucide-react'
+import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Plug, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, MessageSquareQuote, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
 import ReasoningEffortSlider from './ReasoningEffortSlider'
@@ -30,6 +30,10 @@ import { useComposerQueueStore, EMPTY_QUEUE_OPERATIONS, mutateComposerQueue, ref
 import { useComposerToolbarFit } from '../../hooks/use-composer-toolbar-fit'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 import { getRemoteBootstrap, getRemoteConnection, isCloudRemoteMode, subscribeRemoteConnection } from '../../remote/browser'
+import { canUseAdvisorProvider, type AdvisorSelection } from '../../lib/advisor-provider'
+import { setAdvisorSelection, useAdvisorSelection } from '../../lib/advisor-selection'
+
+const ADVISOR_MENU = Symbol('advisor')
 
 // ── "/" 命令菜单里的命令（任务工作流 + 上下文压缩；工作流对齐 TRAE：Spec / Plan / Goal；Browser 模式不做） ──
 // 上下文压缩命令：选中后出现芯片，回车即手动压缩（输入文本作为可选的压缩重点指令）
@@ -372,7 +376,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
   const [showModelMenu, setShowModelMenu] = useState(false)
   // 模型与思考概览 → Joule 和自定义入口 → 供应商列表 → 具体供应商
-  const [modelMenuLevel, setModelMenuLevel] = useState('overview')
+  const [modelMenuLevel, setModelMenuLevel] = useState<string | typeof ADVISOR_MENU>('overview')
+  const [advisorWorkspaceSessionId, setAdvisorWorkspaceSessionId] = useState<string>()
+  const [savingAdvisorSelection, setSavingAdvisorSelection] = useState(false)
+  const advisorSelection = useAdvisorSelection(sessionId)
+  const showAdvisor = !isWebUIMode && !cloudRemote && advisorWorkspaceSessionId === sessionId && Boolean(currentSession)
   const modelMenuId = useId()
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
@@ -386,6 +394,17 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     if (modelPanelRef.current) modelPanelRef.current.scrollTop = 0
     modelPanelFirstControlRef.current?.focus({ preventScroll: true })
   }, [modelMenuLevel, modelPanelRef, showModelMenu])
+
+  useEffect(() => {
+    if (isWebUIMode || cloudRemote || !showModelMenu) return
+    let current = true
+    void ipc.workspaceIsLocalSession(sessionId).then((local) => {
+      if (current) setAdvisorWorkspaceSessionId(local ? sessionId : undefined)
+    }).catch(() => {
+      if (current) setAdvisorWorkspaceSessionId(undefined)
+    })
+    return () => { current = false }
+  }, [cloudRemote, sessionId, showModelMenu])
 
   // Harness 模式下拉（新对话可选一次，开始后锁定为标识）
   const [showHarnessMenu, setShowHarnessMenu] = useState(false)
@@ -552,7 +571,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   }
 
   const handleSend = () => {
-    if (!remoteConnected) return
+    if (!remoteConnected || savingAdvisorSelection) return
     if (useChatStore.getState().draftSubmitting[sessionId] || useChatStore.getState().rewindingSessionIds.has(sessionId) || queueDraftBlocked || isStopping) return
     const trimmed = content.trim()
     // AI 运行/压缩中：消息进入排队组件（可编辑/立即发送/删除，运行结束后 FIFO 自动发出）。
@@ -1089,6 +1108,21 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     modelTriggerRef.current?.focus({ preventScroll: true })
   }
 
+  const handleSelectAdvisor = async (selection: AdvisorSelection | undefined) => {
+    if (!showAdvisor || savingAdvisorSelection) return
+    setSavingAdvisorSelection(true)
+    try {
+      const result = await ipc.agentCommand({ type: 'advisor.configure', sessionId, selection: selection ?? null })
+      if (!result.ok) throw new Error('Advisor selection was rejected')
+      setAdvisorSelection(sessionId, selection)
+      setModelMenuLevel('overview')
+    } catch {
+      setFeedback(t('chat.advisor.saveFailed'))
+    } finally {
+      setSavingAdvisorSelection(false)
+    }
+  }
+
   const openJouleSubscribe = () => {
     setShowModelMenu(false)
     void ipc.openExternal('https://joule.xmzf.space/console#subscribe')
@@ -1206,6 +1240,14 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const jouleProvider = providersWithModels.find((p) => p.id === 'joule')
   const customProviders = providersWithModels.filter((p) => p.id !== 'joule')
   const menuProvider = customProviders.find((p) => p.id === modelMenuLevel)
+  const advisorProviders = showAdvisor ? providersWithModels.filter((provider) => canUseAdvisorProvider(provider, jouleUnlocked)) : []
+  const advisorProvider = advisorProviders.find((provider) => provider.id === advisorSelection?.providerId)
+  const advisorModel = advisorProvider?.models.find((model) => model.id === advisorSelection?.modelId)
+  const advisorSummary = advisorProvider && advisorModel ? `${advisorProvider.name} · ${advisorModel.label || advisorModel.id}`
+    : t(advisorSelection ? 'chat.advisor.unavailable' : 'chat.advisor.off')
+  const advisorOptionClass = `md-focus flex min-h-11 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-start text-ui-xs transition-colors ${
+    vibe ? 'hover:bg-white/15 aria-pressed:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh aria-pressed:bg-dark-surfaceContainer'
+  }`
 
   const isWelcome = variant === 'welcome'
 
@@ -2048,7 +2090,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
           {isStreaming && (content.trim() || attachments.length > 0) && (
             <button type="button" onClick={handleSend}
-              disabled={!remoteConnected || submitting || rewinding || queueDraftBlocked || isStopping}
+              disabled={!remoteConnected || savingAdvisorSelection || submitting || rewinding || queueDraftBlocked || isStopping}
               aria-label={t('chat.queueMessageAria')} title={t('chat.queueMessageAria')}
               className={`md-focus inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md3-sm border px-2.5 text-ui-xs font-medium transition-colors disabled:opacity-40 max-md:min-h-11 max-md:min-w-11 ${vibe ? 'border-white/20 text-white hover:bg-white/10' : 'border-dark-onSurfaceVariant/20 text-dark-onSurface hover:bg-dark-surfaceContainerHigh'}`}>
               {submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />}
@@ -2061,7 +2103,10 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               ref={modelTriggerRef}
               type="button"
               onClick={() => {
-                if (!showModelMenu) setModelMenuLevel('overview')
+                if (!showModelMenu) {
+                  setModelMenuLevel('overview')
+                  setAdvisorWorkspaceSessionId(undefined)
+                }
                 setShowModelMenu(!showModelMenu)
               }}
               className={`md-focus flex min-h-9 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:min-h-11 max-md:min-w-11 max-md:justify-center ${
@@ -2092,7 +2137,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowModelMenu(false)}
                   aria-hidden
                 />
-                <div ref={modelPanelRef} id={modelMenuId} role="dialog" aria-label={t('chat.modelSelectAria')}
+                <div ref={modelPanelRef} id={modelMenuId} role="dialog" aria-label={t(modelMenuLevel === ADVISOR_MENU ? 'chat.advisor.label' : 'chat.modelSelectAria')}
                   aria-modal={isMobile || undefined} tabIndex={-1}
                   className={`reasoning-popover absolute bottom-full right-0 z-50 mb-2 w-72 max-w-full max-h-[min(22rem,50dvh)] overflow-y-auto overscroll-contain rounded-md3-md border py-1 shadow-elevation-3
                   max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:mb-0 max-md:w-full max-md:max-h-[72dvh]
@@ -2161,13 +2206,32 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                           )}
                         </div>
                       )}
+                      {showAdvisor && (
+                        <button
+                          type="button"
+                          onClick={() => setModelMenuLevel(ADVISOR_MENU)}
+                          aria-label={`${t('chat.advisor.label')} · ${advisorSummary}`}
+                          className={`md-focus flex min-h-11 w-full items-center gap-2.5 rounded-md3-sm px-2.5 py-2 text-start transition-colors ${
+                            vibe ? 'hover:bg-white/15' : 'hover:bg-dark-surfaceContainerHigh'
+                          }`}
+                        >
+                          <MessageSquareQuote size={16} aria-hidden className={`shrink-0 ${advisorModel ? 'text-md-primary' : 'opacity-70'}`} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-ui-xs font-medium">{t('chat.advisor.label')}</span>
+                            <span className={`block truncate text-ui-xs ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`} title={advisorSummary}>
+                              {advisorSummary}
+                            </span>
+                          </span>
+                          <ChevronRight size={16} aria-hidden className="shrink-0 opacity-70" />
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className={`flex items-center gap-1.5 border-b px-2 py-1.5 ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
                       <button
                         ref={modelPanelFirstControlRef}
                         type="button"
-                        onClick={() => setModelMenuLevel(modelMenuLevel === 'root' ? 'overview' : modelMenuLevel === 'providers' ? 'root' : 'providers')}
+                        onClick={() => setModelMenuLevel(modelMenuLevel === 'root' || modelMenuLevel === ADVISOR_MENU ? 'overview' : modelMenuLevel === 'providers' ? 'root' : 'providers')}
                         aria-label={t('common.back')}
                         className={`md-focus grid size-8 shrink-0 place-items-center rounded-md3-sm max-md:size-11 ${
                           vibe ? 'hover:bg-white/10 text-white/80' : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
@@ -2176,8 +2240,59 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                         <ArrowLeft size={15} aria-hidden />
                       </button>
                       <span className="truncate text-ui-xs font-semibold">
-                        {modelMenuLevel === 'root' ? t('chat.modelSelectAria') : menuProvider?.name || t('joule.customModels')}
+                        {modelMenuLevel === ADVISOR_MENU ? t('chat.advisor.label') : modelMenuLevel === 'root' ? t('chat.modelSelectAria') : menuProvider?.name || t('joule.customModels')}
                       </span>
+                    </div>
+                  )}
+
+                  {modelMenuLevel === ADVISOR_MENU && showAdvisor && (
+                    <div className="space-y-2 p-2.5">
+                      <p className={`px-2 py-1 text-ui-xs leading-relaxed ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
+                        {t('chat.advisor.description')}
+                      </p>
+                      <button
+                        type="button"
+                        aria-pressed={!advisorSelection}
+                        disabled={savingAdvisorSelection}
+                        onClick={() => handleSelectAdvisor(undefined)}
+                        className={`${advisorOptionClass} font-medium`}
+                      >
+                        <span className="flex-1">{t('chat.advisor.off')}</span>
+                        {!advisorSelection && <Check size={15} aria-hidden className="shrink-0 text-md-primary" />}
+                      </button>
+                      {advisorProviders.map((provider) => (
+                        <div key={provider.id} role="group" aria-label={provider.name}>
+                          <div className={`px-2.5 py-1 text-ui-xs font-medium ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`}>
+                            {provider.name}
+                          </div>
+                          {provider.models.map((model) => {
+                            const selected = advisorSelection?.providerId === provider.id && advisorSelection.modelId === model.id
+                            return (
+                              <button
+                                key={model.id}
+                                type="button"
+                                aria-pressed={selected}
+                                disabled={savingAdvisorSelection}
+                                onClick={() => handleSelectAdvisor({ providerId: provider.id, modelId: model.id })}
+                                className={advisorOptionClass}
+                              >
+                                <span className="min-w-0 flex-1 truncate" title={model.label || model.id}>{model.label || model.id}</span>
+                                {selected && <Check size={15} aria-hidden className="shrink-0 text-md-primary" />}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ))}
+                      {advisorProviders.length === 0 && (
+                        <div>
+                          <p className={`px-2 py-1 text-ui-xs leading-relaxed ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
+                            {t('chat.advisor.noModels')}
+                          </p>
+                          <button type="button" onClick={manageProviders} className={`${advisorOptionClass} font-medium`}>
+                            <Settings2 size={15} aria-hidden /> {t('joule.manageProviders')}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2339,7 +2454,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     </>
                   )}
 
-                  {modelMenuLevel !== 'overview' && modelMenuLevel !== 'root' && modelMenuLevel !== 'providers' && (
+                  {modelMenuLevel !== 'overview' && modelMenuLevel !== 'root' && modelMenuLevel !== 'providers' && modelMenuLevel !== ADVISOR_MENU && (
                     !menuProvider ? (
                       <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
                         {t('chat.noModels')}
@@ -2392,7 +2507,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           <button
             type="button"
             onClick={isStreaming ? onStop : handleSend}
-            disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
+            disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
             aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
             title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : t('chat.sendMessageAria')}
             className={`chat-toolbar-send md-focus h-9 w-9 max-md:h-11 max-md:w-11 flex-shrink-0 flex items-center justify-center rounded-md3-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${

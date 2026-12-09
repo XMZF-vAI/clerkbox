@@ -45,7 +45,7 @@ export const MISSING_FINGERPRINT = 'missing'
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_image', 'list_dir', 'search_files', 'search_content',
   'web_search', 'web_fetch', 'search_memory', 'question', 'todowrite',
-  'scheduled_task', 'spawn_agent', 'goal_set', 'goal_update', 'memory_read', 'memory_search',
+  'scheduled_task', 'spawn_agent', 'wait_agent', 'advisor', 'goal_set', 'goal_update', 'memory_read', 'memory_search',
 ])
 
 /** write_file / search_replace 由快照覆盖，不进缺口 */

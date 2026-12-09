@@ -254,7 +254,14 @@ export function checkWorkflowScript(source: string): WorkflowScriptCheck {
 /** 宿主端口：脚本环境与真实子代理机制的唯一缝隙（依赖注入，双宿主同构） */
 export interface WorkflowHostPort {
   /** 派发一个前台子代理并等它完成。返回干净结果正文与 agentId（续聊钥匙）。 */
-  runAgent(step: { name: string; prompt: string; agentType: string; signal?: AbortSignal }): Promise<{ result: string; agentId: string | null }>
+  runAgent(step: {
+    name: string
+    prompt: string
+    agentType: string
+    runId: string
+    stepKey: string
+    signal?: AbortSignal
+  }): Promise<{ result: string; agentId: string | null }>
   /** 会话级中止信号：停止会话 = 停止工作流 */
   signal?: AbortSignal
   /**
@@ -396,6 +403,7 @@ async function executeWorkflow(
     reject(error: Error): void
   }>()
   const queuedAgents: Array<{ start(): void; cancel(error: Error): void }> = []
+  const stepController = new AbortController()
   const activeSteps = new Set<Promise<string>>()
   let activeAgents = 0
   let resolveFinished!: () => void
@@ -415,7 +423,8 @@ async function executeWorkflow(
     }
   }
 
-  const cancelWaiting = (error: Error) => {
+  const cancelRemaining = (error: Error) => {
+    stepController.abort(error)
     if (run.pendingInputs?.length) {
       run.pendingInputs = undefined
       for (const pending of waitingInputs.values()) pending.reject(error)
@@ -425,8 +434,9 @@ async function executeWorkflow(
   }
   let rejectStart: ((error: Error) => void) | undefined
   const onAbort = () => {
-    rejectStart?.(abortError())
-    cancelWaiting(abortError())
+    const error = abortError()
+    rejectStart?.(error)
+    cancelRemaining(error)
     emitProgress()
   }
   input.host.signal?.addEventListener('abort', onAbort, { once: true })
@@ -546,11 +556,11 @@ async function executeWorkflow(
         throw new Error('parallel() 需要一个函数数组：parallel([() => agent("a", "..."), () => agent("b", "...")])')
       }
       return Promise.all(
-        fns.map((fn, i) => {
+        fns.map(async (fn, i) => {
           if (typeof fn !== 'function') {
-            return Promise.reject(new Error(`parallel() 第 ${i + 1} 项不是函数——数组元素应当是 () => agent(...)`))
+            throw new Error(`parallel() 第 ${i + 1} 项不是函数——数组元素应当是 () => agent(...)`)
           }
-          return (fn as () => Promise<unknown>)()
+          return (fn as () => unknown)()
         }),
       )
     },
@@ -612,11 +622,19 @@ async function executeWorkflow(
     run.steps.push(step)
     emitProgress()
     try {
-      // signal 透传给宿主：停止工作流时要能掐断**在飞**的子代理，而不只是挡住下一步
-      const { result, agentId } = await input.host.runAgent({ name: stepName, prompt: effectivePrompt, agentType: step.agentType, signal: input.host.signal })
+      // 工作流停止或结束时，取消已在宿主运行或排队的步骤。
+      const { result, agentId } = await input.host.runAgent({
+        name: stepName,
+        prompt: effectivePrompt,
+        agentType: step.agentType,
+        runId: run.id,
+        stepKey,
+        signal: stepController.signal,
+      })
       if (run.status !== 'running') throw abortError()
       if (result === '[aborted]') {
         abortSeen = true
+        cancelRemaining(abortError())
       }
       if (aborted()) throw abortError()
       step.status = 'completed'
@@ -667,7 +685,7 @@ async function executeWorkflow(
     run.endedAt = Date.now()
     input.host.signal?.removeEventListener('abort', onAbort)
     liveRuns.delete(run.id)
-    cancelWaiting(new Error('工作流已经结束'))
+    cancelRemaining(new Error('工作流已经结束'))
     // 收尾：仍在 running 的步骤（脚本抛错时未走到赋值）按运行终态归档
     for (const step of run.steps) {
       if (step.status === 'running') {

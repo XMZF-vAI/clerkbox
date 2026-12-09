@@ -200,6 +200,25 @@ return (await agent('汇总', x.slice(0, 5) + y.slice(0, 5)))
     expect(run.steps[0]?.status).toBe('failed')
   })
 
+  it('parallel 回调同步抛错时，已派发的兄弟分支仍由工作流取消和收尾', async () => {
+    const runAgent = vi.fn<WorkflowHostPort['runAgent']>(({ signal }) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    const run = await executeWorkflowScript({
+      sessionId: 's1',
+      name: '失败后取消并行步骤',
+      script: `await parallel([
+  () => agent('已启动', '先排队'),
+  () => { throw new Error('同步分支失败') },
+])`,
+      host: { runAgent },
+    })
+
+    expect(run).toMatchObject({ status: 'failed', error: '同步分支失败' })
+    expect(runAgent.mock.calls[0]?.[0].signal?.aborted).toBe(true)
+    await expect(runAgent.mock.results[0]?.value).rejects.toThrow('工作流已经结束')
+  })
+
   it('宿主返回 [aborted] → run aborted，后续步骤不再派发', async () => {
     const host = makeHost(['[aborted]', '不该被消费'])
     const run = await executeWorkflowScript({

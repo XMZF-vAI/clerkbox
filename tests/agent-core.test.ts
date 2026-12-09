@@ -32,6 +32,8 @@ import { ZCODE_SYSTEM_PROMPT } from '../src/lib/harness-prompts/zcode'
 import { SessionContext, SessionContextStore } from '../src/agent-core/session-context'
 import type { AgentPorts, AgentSettings, AgentStorePort, PermissionApproval } from '../src/agent-core/ports'
 import type { SkillCatalogEntry } from '../src/lib/skill-catalog'
+import { toolRegistry } from '../src/lib/tool-registry'
+import { parseToolResults } from '../src/lib/chat-row'
 import type {
   AgentDefinition,
   Message,
@@ -256,6 +258,62 @@ it('uses project-only memory with an empty home without reusing a local private 
   expect(env.buildMemoryPrompt).toHaveBeenCalledWith(workingDir, '')
   expect(JSON.stringify(model.bodies)).toContain('safe-project-memory')
   expect(JSON.stringify(model.bodies)).not.toContain('private-global-secret')
+})
+
+describe('advisor in the main loop', () => {
+  it('offers the tool in the main turn, returns advice, and keeps advisor usage out of the main context usage', async () => {
+    const { ports, model, ui, session } = makePorts({
+      turns: [toolTurn('advisor', {}), textTurn('I checked the missing case.')],
+    })
+    ports.tools.execute = (name, args, ctx) => toolRegistry.execute(name, args, ctx)
+    const review = makeModel([[
+      sse(textDelta('Check the missing case.')),
+      sse(usageChunk({ prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 })),
+      sse(finishChunk('stop')),
+    ]])
+    ports.advisor = { providerId: 'reviewer-provider', model: 'reviewer-model', apiCompat: 'openai', stream: review.stream }
+
+    const { ctx } = await runLoop(ports, { messages: [userMsg('Review this change. The configured credential is sk-test.')] })
+
+    expect(model.bodies[0]).toMatchObject({
+      model: 'test-model',
+      tools: expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: 'advisor' }) })]),
+    })
+    expect(JSON.stringify(review.bodies)).not.toContain('sk-test')
+    expect(review.bodies[0]).toMatchObject({ model: 'reviewer-model' })
+    expect((review.bodies[0] as { tools?: unknown[] }).tools ?? []).toHaveLength(0)
+    expect(JSON.stringify(model.bodies[1])).toContain('Check the missing case.')
+    expect(session.messages.at(-1)?.content).toBe('I checked the missing case.')
+    const result = session.messages.flatMap((message) => message.toolResults ?? []).find(({ toolCallId }) => toolCallId === 'tc1')
+    expect(parseToolResults(JSON.stringify([result]))?.[0]?.advisor).toEqual({
+      providerId: 'reviewer-provider', modelId: 'reviewer-model', totalTokens: 17,
+    })
+    expect(ui.recordUsage).toHaveBeenCalledWith(expect.objectContaining({ kind: 'advisor', providerId: 'reviewer-provider' }))
+    expect(ctx.tokenTracker.getLastUsage()?.total_tokens).not.toBe(17)
+  })
+
+  it('continues after the provider fails and does not expose the provider error in the conversation', async () => {
+    const { ports, model, session } = makePorts({ turns: [toolTurn('advisor', {}), textTurn('Continued.') ] })
+    ports.tools.execute = (name, args, ctx) => toolRegistry.execute(name, args, ctx)
+    const review = makeModel([new Error('private-provider-error')])
+    ports.advisor = { providerId: 'reviewer-provider', model: 'reviewer-model', apiCompat: 'openai', stream: review.stream }
+    await runLoop(ports)
+    expect(model.bodies).toHaveLength(2)
+    expect(JSON.stringify(model.bodies[1])).not.toContain('private-provider-error')
+    expect(session.messages.some(({ toolResults }) => toolResults?.some(({ isError }) => isError))).toBe(true)
+    expect(session.messages.at(-1)?.content).toBe('Continued.')
+  })
+
+  it('rejects a fabricated advisor call without an advisor and rejects tool arguments', async () => {
+    const { ports, model, session } = makePorts({ turns: [toolTurn('advisor', {}), textTurn('Continued.')] })
+    ports.tools.execute = (name, args, ctx) => toolRegistry.execute(name, args, ctx)
+    await runLoop(ports)
+    expect(JSON.stringify(model.bodies[0])).not.toContain('"advisor"')
+    expect(session.messages.some(({ toolResults }) => toolResults?.some(({ isError }) => isError))).toBe(true)
+    const consultation = vi.fn(async () => 'Unexpected')
+    expect(await toolRegistry.execute('advisor', { prompt: 'private override' }, { consultAdvisor: consultation })).toMatch(/^Error:/)
+    expect(consultation).not.toHaveBeenCalled()
+  })
 })
 
 // ═══════════════ 纯函数与工具 ═══════════════

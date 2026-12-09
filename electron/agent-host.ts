@@ -49,6 +49,10 @@ import { workspaceTargets } from './workspace-targets'
 import { assertCapability, targetCapabilities } from '../src/agent-core/workspace-target'
 import type { AgentWorkspacePort } from '../src/agent-core/ports'
 import { emitDesktopSessionHook, emitDesktopSessionHookBeforeTool } from './session-hook-host'
+import { getState as getJouleState } from './joule-account'
+import { canUseAdvisorProvider, createAdvisorModelPort, type AdvisorSelection } from '../src/lib/advisor-provider'
+import { AdvisorError } from '../src/agent-core/advisor'
+import { canSelectJouleModel } from '../src/lib/joule-models'
 
 /** 审批挂起上限（计划 §3.3）：超时即拒绝 */
 const PERMISSION_TIMEOUT_MS = 120_000
@@ -80,6 +84,7 @@ export interface AgentCommandMeta {
   /** Set by the IPC handler after validating the sender and its main frame. */
   localDesktop?: boolean
   suppressSessionHooks?: boolean
+  advisorSelection?: AdvisorSelection
   /** Constructed only by the paired desktop connection, never read from command JSON. */
   pairedRemote?: RemotePrincipal
   /** Resolved by the paired dispatcher using host credentials; never deserialized from browser JSON. */
@@ -187,6 +192,7 @@ function sameMessageSet(a: Message[], b: Message[]): boolean {
 
 interface HostSession {
   sessionId: string
+  advisorSelection?: AdvisorSelection
   seq: ReturnType<typeof createSeqCounter>
   ring: { seq: number; event: AgentEvent }[]
   /** 上一次因环溢出广播 resync 的时刻（合并窗口用） */
@@ -230,6 +236,17 @@ interface HostSession {
   /** 会话已被删除：此后所有写入与事件都必须停手，否则会凭空把会话复活 */
   dropped?: boolean
   desktopHookWorkingDir?: string
+}
+
+function updateAdvisorSelection(session: HostSession, selection: AdvisorSelection | null): void {
+  if (!selection || typeof selection.providerId !== 'string' || !selection.providerId ||
+      typeof selection.modelId !== 'string' || !selection.modelId) {
+    session.advisorSelection = undefined
+    return
+  }
+  const current = session.advisorSelection
+  if (current?.providerId === selection.providerId && current.modelId === selection.modelId) return
+  session.advisorSelection = { providerId: selection.providerId, modelId: selection.modelId }
 }
 
 /** getSession 端口是同步签名，宿主侧用这份缓存承载异步读到的会话字段（工作目录 / harness 等） */
@@ -543,7 +560,7 @@ export class AgentSessionManager {
         // 上下文用量指示器的 ContextUsageInfo 需要分类明细（渲染层由 tokenTracker + 消息算得）。
         // P3 先在宿主留档，P4 决定是随快照取回还是在事件里带上，避免此处造出对不上的数字。
         recordUsage: (entry) => {
-          s.lastUsage = entry.usage
+          if (entry.kind !== 'advisor') s.lastUsage = entry.usage
         },
         agentMemoryCapture: async (payload) => {
           if (origin?.pairedRemote && origin.pairedRemote.scope !== 'desktop') return
@@ -885,10 +902,20 @@ export class AgentSessionManager {
       if (cmd.type === 'permission.resolve' || cmd.type === 'question.resolve') return { ok: false, error: 'stale-request' }
       return { ok: false, error: 'session-dropped' }
     }
+    const localDesktop = meta.localDesktop && !meta.remote && !principal && !meta.wake
+    if (cmd.type === 'advisor.configure' && !localDesktop) return { ok: false, error: 'advisor-local-only' }
     const s = this.session(cmd.sessionId)
+    const advisorSelection = (selection: AdvisorSelection | null | undefined) => {
+      if (!localDesktop || selection === undefined) return undefined
+      updateAdvisorSelection(s, selection)
+      return s.advisorSelection
+    }
     switch (cmd.type) {
+      case 'advisor.configure':
+        updateAdvisorSelection(s, cmd.selection)
+        return { ok: true }
       case 'run':
-        return this.startRun(s, cmd, meta)
+        return this.startRun(s, cmd, { ...meta, advisorSelection: advisorSelection(cmd.advisorSelection) })
       case 'abort': {
         if (!s.run) return { ok: false, error: 'no-run' }
         s.run.controller.abort()
@@ -908,7 +935,7 @@ export class AgentSessionManager {
           this.snapshotOrigins.set(s.sessionId, meta)
         }
         s.receivedQueueIds.add(cmd.item.id)
-        s.queueOrigins.set(cmd.item.id, meta)
+        s.queueOrigins.set(cmd.item.id, { ...meta, advisorSelection: advisorSelection(cmd.advisorSelection) })
         if (s.receivedQueueIds.size > 1000) {
           const oldest = s.receivedQueueIds.values().next().value
           if (oldest) s.receivedQueueIds.delete(oldest)
@@ -1185,7 +1212,10 @@ export class AgentSessionManager {
       : (meta.remote || principal)
       ? { ...base, approvalMode: 'manual', ...(principal ? { permissionRules: [], browserUseEnabled: false, computerUseEnabled: false } : {}) }
       : base
-    const resolvedCmd: Extract<AgentCommand, { type: 'run' }> = { ...cmd, settings }
+    const { advisorSelection: _selection, ...runCommand } = cmd
+    const resolvedCmd: Extract<AgentCommand, { type: 'run' }> = { ...runCommand, settings }
+    // A queued item can carry its own choice, but an automatic wake or future item must not inherit it.
+    const { advisorSelection: _advisorSelection, ...snapshotOrigin } = meta
     // 本地 run 才是这份全局快照的唯一合法来源：渲染层每次发都带自己的配置，
     // 于是「桌面换模型」下一步就是 bot 用新模型，不需要重启任何东西。
     if (!meta.remote && !principal) this.lastLocalSettings = settings
@@ -1200,7 +1230,7 @@ export class AgentSessionManager {
       // 历史会话可能刚重启还没有 run 快照；撤回期间收到的首条 run 仍需能在解锁后发送。
       if (s.rewinding && !cached) {
         this.snapshots.set(s.sessionId, resolvedCmd)
-        this.snapshotOrigins.set(s.sessionId, meta)
+        this.snapshotOrigins.set(s.sessionId, snapshotOrigin)
       }
       const queuedId = makeId()
       s.queueOrigins.set(queuedId, { ...meta, suppressSessionHooks: cmd.suppressSessionHooks === true })
@@ -1217,7 +1247,7 @@ export class AgentSessionManager {
 
     const sessionId = s.sessionId
     this.snapshots.set(sessionId, resolvedCmd)
-    this.snapshotOrigins.set(sessionId, meta)
+    this.snapshotOrigins.set(sessionId, snapshotOrigin)
     const controller = new AbortController()
     const runId = makeId()
     s.run = { runId, controller, startedAt: Date.now(), origin: meta }
@@ -1267,6 +1297,26 @@ export class AgentSessionManager {
       const initialMessages = !userMsg ? history
         : history.some((m) => m.id === userMsg.id) ? history : [...history, userMsg]
       const ports = this.buildPorts(s, cmd, settings)
+      if (meta.localDesktop && !meta.remote && !meta.pairedRemote && !meta.wake &&
+          !session?.kind && ports.workspace?.target.kind === 'local' && meta.advisorSelection &&
+          meta.advisorSelection === s.advisorSelection) {
+        ports.advisor = createAdvisorModelPort(
+          settings.providers,
+          meta.advisorSelection,
+          meta.advisorSelection.providerId === 'joule' && canSelectJouleModel(getJouleState()),
+          async (provider, body, signal) => {
+            const current = this.lastLocalSettings?.providers.find(({ id }) => id === provider.id)
+            if (s.advisorSelection !== meta.advisorSelection || this.workspacePort(sessionId).target.kind !== 'local' || signal.aborted ||
+                !current || current.baseUrl !== provider.baseUrl || current.apiCompat !== provider.apiCompat ||
+                !current.models.some(({ id }) => id === meta.advisorSelection?.modelId) ||
+                !canUseAdvisorProvider(current, current.id === 'joule' && canSelectJouleModel(getJouleState()))) {
+              throw new AdvisorError('unavailable', 'Advisor is unavailable')
+            }
+            return hostModelStream(current, body, signal)
+          },
+          settings.enableThinking,
+        )
+      }
       const workingDir = session?.workingDir || session?.defaultWorkDir
       if (ports.sessionHooks && userMsg && workingDir && !controller.signal.aborted) {
         let sessionStart: Promise<unknown> | undefined
@@ -1284,7 +1334,7 @@ export class AgentSessionManager {
           })
           .catch(() => undefined)
       }
-      await runReactLoop(ports, ctx, initialMessages, controller, cmd.taskMode, cmd.skillReminder)
+      await runReactLoop(ports, ctx, initialMessages, controller, cmd.taskMode, cmd.skillReminder, runId)
     } catch (err) {
       if (controller.signal.aborted || s.dropped) return
       const msg = err instanceof Error ? err.message : String(err)

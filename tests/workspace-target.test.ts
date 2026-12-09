@@ -389,7 +389,7 @@ describe('链接状态机（中止 / 断连 / 重连）', () => {
 
 describe('远控面与工作区目标是两条独立的轴', () => {
   it('远程请求不能选择工作区目标（目标授权只在桌面主窗口上做）', () => {
-    for (const method of ['workspaceListTargets', 'workspaceAuthorizeTarget', 'workspaceRevokeTarget', 'workspaceSetSessionTarget', 'workspaceProbeHostKey']) {
+    for (const method of ['workspaceListTargets', 'workspaceAuthorizeTarget', 'workspaceRevokeTarget', 'workspaceSetSessionTarget', 'workspaceProbeHostKey', 'workspaceIsLocalSession']) {
       expect(() => assertNoWorkspaceTargetSelection(method, [])).toThrowError(/remote-workspace-target-forbidden/)
     }
   })

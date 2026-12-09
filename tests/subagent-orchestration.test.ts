@@ -18,7 +18,7 @@ vi.mock('../src/lib/ipc-client', () => ({
   },
 }))
 
-import { runReactLoop, runSubAgentLoop } from '../src/agent-core/loop'
+import { createManagedWorkflowHost, runReactLoop, runSubAgentLoop } from '../src/agent-core/loop'
 import {
   SessionContext,
   registerSubagentControl,
@@ -28,6 +28,9 @@ import {
 } from '../src/agent-core/session-context'
 import { parseAgentFrontmatter } from '../src/lib/agent-registry'
 import { planAgentEvent } from '../src/lib/agent-reducer'
+import { toolRegistry } from '../src/lib/tool-registry'
+import { executeWorkflowScript } from '../src/lib/workflow-runtime'
+import { buildWorkflowHost } from '../src/lib/workflow-tools'
 import type { AgentPorts, AgentSettings, AgentStorePort, PermissionApproval } from '../src/agent-core/ports'
 import type { AgentDefinition, Message, Session, ToolDefinition } from '../src/types/agent'
 
@@ -56,6 +59,18 @@ const twoSpawnTurn = () => [
   sse(toolCallDelta(1, 'tcB', 'spawn_agent', JSON.stringify({ agent_type: 'explorer', prompt: 'B' }))),
   sse(finishChunk('stop')),
 ]
+
+function gatedTurn(text: string) {
+  let finish!: () => void
+  const gate = new Promise<void>((resolve) => { finish = resolve })
+  return {
+    finish,
+    turn: async function* () {
+      await gate
+      yield* textTurn(text)
+    },
+  }
+}
 
 const userMsg = (content: string): Message => ({ id: `u-${Math.random().toString(36).slice(2, 8)}`, role: 'user', content, timestamp: Date.now() })
 
@@ -272,6 +287,245 @@ describe('spawn_agent 真并行', () => {
   }, 8000)
 })
 
+describe('会话级并发与等待', () => {
+  it('同一会话前后台共用上限，拒绝超额派发和续跑，任务结束后可重试', async () => {
+    const { ports, session, model, ui } = makePorts({ execute: orchestrationExecute })
+    const ctx = new SessionContext(session.id)
+    model.subQueue.push(() => textTurn('initial result'))
+    await runSubAgentLoop(ports, ctx, 'explorer', 'previous', new AbortController(), 'subagent-previous')
+    const gates = Array.from({ length: 4 }, (_, index) => gatedTurn(`worker ${index}`))
+    model.subQueue.push(...gates.map(({ turn }) => turn))
+    model.mainQueue.push(() => [
+      ...Array.from({ length: 4 }, (_, index) => sse(toolCallDelta(index, `worker-${index}`, 'spawn_agent', JSON.stringify({
+        agent_type: 'explorer', prompt: `worker ${index}`, run_in_background: true,
+      })))),
+      sse(finishChunk('stop')),
+    ], () => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'over capacity' }, 'rejected-spawn'),
+    () => toolTurn('send_message_to_agent', { agent_id: 'subagent-previous', message: 'try to resume' }, 'rejected-resume'),
+    () => textTurn('done'))
+
+    try {
+      await runReactLoop(ports, ctx, [userMsg('start tasks')], new AbortController(), undefined, undefined, 'parent-turn')
+      expect(findToolResult(session, 'rejected-spawn')).toMatch(/^Error: .*4/)
+      expect(findToolResult(session, 'rejected-resume')).toMatch(/^Error: .*4/)
+      expect(session.messages.filter((message) => message.isSubAgentCard)).toHaveLength(4)
+      expect(ui.addSubAgentRun.mock.calls[1]?.[1].dispatch).toMatchObject({ source: 'spawn_agent', parentRunId: 'parent-turn' })
+
+      const other = new SessionContext('other-session')
+      const release = other.tryReserveSubagentSlot()
+      expect(release).toBeTypeOf('function')
+      release?.()
+
+      const activeIds = [...ctx.subagentRuns.values()].filter(({ running }) => running).map(({ id }) => id)
+      const completed = ctx.waitForSubagents(activeIds, 1_000, new AbortController().signal)
+      gates[0].finish()
+      const statuses = (await completed)?.statuses
+      expect(statuses?.filter(({ status }) => status === 'completed')).toHaveLength(1)
+      expect(statuses?.filter(({ status }) => status === 'running')).toHaveLength(3)
+
+      model.subQueue.push(() => textTurn('retried successfully'))
+      model.mainQueue.push(() => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'retry' }, 'retry'), () => textTurn('done'))
+      await runReactLoop(ports, ctx, [userMsg('retry')], new AbortController())
+      expect(findToolResult(session, 'retry')).toContain('retried successfully')
+    } finally {
+      gates.forEach(({ finish }) => finish())
+      await vi.waitFor(() => expect([...ctx.subagentRuns.values()].every(({ running }) => !running)).toBe(true))
+    }
+  })
+
+  it('主对话调用 wait_agent：返回目标终态、运行中和未知状态并保留通知', async () => {
+    const { ports, session, model, ui } = makePorts({ execute: (name, args, ctx) => toolRegistry.execute(name, args, ctx) })
+    const ctx = new SessionContext(session.id)
+    const first = gatedTurn('first result')
+    const second = gatedTurn('second result')
+    model.subQueue.push(first.turn, second.turn)
+    model.mainQueue.push(
+      () => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'first', run_in_background: true }, 'first-spawn'),
+      () => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'second', run_in_background: true }, 'second-spawn'),
+      () => textTurn('background work started'),
+    )
+    await runReactLoop(ports, ctx, [userMsg('start background work')], new AbortController())
+    const [firstRun, secondRun] = ui.addSubAgentRun.mock.calls.map(([, run]) => run)
+    const parent = new AbortController()
+    try {
+      const waitArgs = { agent_ids: [firstRun.id, secondRun.id, firstRun.id, 'another-session-run'], timeout_ms: 2_000 }
+      model.mainQueue.push(() => toolTurn('wait_agent', waitArgs, 'wait'), () => textTurn('first finished'))
+      const turn = runReactLoop(ports, ctx, [userMsg('wait for a result')], parent)
+      await vi.waitFor(() => expect(ports.tools.execute).toHaveBeenCalledWith('wait_agent', waitArgs, expect.anything()))
+      first.finish()
+      await turn
+      expect(JSON.parse(findToolResult(session, 'wait'))).toEqual({
+        timed_out: false,
+        statuses: [
+          { agent_id: firstRun.id, generation: 0, status: 'completed' },
+          { agent_id: secondRun.id, generation: 0, status: 'running' },
+          { agent_id: 'another-session-run', status: 'not_found' },
+        ],
+      })
+      expect(session.messages.filter((message) => message.isSubAgentNotice && message.content.includes('first result'))).toHaveLength(1)
+      expect(await ctx.waitForSubagents([secondRun.id], 5, parent.signal)).toMatchObject({ timed_out: true })
+      const other = new SessionContext('other-session')
+      expect(await other.waitForSubagents([firstRun.id], 1_000, parent.signal)).toMatchObject({
+        timed_out: false,
+        statuses: [{ agent_id: firstRun.id, status: 'not_found' }],
+      })
+      const waiting = ctx.waitForSubagents([secondRun.id], 2_000, parent.signal)
+      parent.abort()
+      expect(await waiting).toBeUndefined()
+      expect(ctx.subagentRuns.get(secondRun.id)?.running).toBe(true)
+    } finally {
+      first.finish()
+      second.finish()
+      await vi.waitFor(() => expect(ctx.subagentRuns.get(secondRun.id)?.running).toBe(false))
+    }
+  })
+
+  it('顾问收到当前父轮已完成的后台摘要和等待状态', async () => {
+    const { ports, session, model, ui } = makePorts({ execute: (name, args, ctx) => toolRegistry.execute(name, args, ctx) })
+    const ctx = new SessionContext(session.id)
+    const reviewStream = vi.fn(async (_body: unknown) => streamOf(textTurn('reviewed')))
+    ports.advisor = { providerId: 'review', model: 'reviewer', apiCompat: 'openai', stream: reviewStream }
+
+    model.subQueue.push(() => textTurn('PREVIOUS_RUN_FINDING'))
+    await runSubAgentLoop(ports, ctx, 'explorer', 'previous task', new AbortController(), 'previous-worker', {
+      background: true,
+      dispatch: { source: 'spawn_agent', parentRunId: 'previous-parent' },
+    })
+    const current = gatedTurn('CURRENT_RUN_FINDING <think>PRIVATE_REASONING</think>')
+    model.subQueue.push(current.turn)
+    model.mainQueue.push(
+      () => toolTurn('spawn_agent', { agent_type: 'explorer', prompt: 'current task', run_in_background: true }, 'current-spawn'),
+      () => toolTurn('wait_agent', { agent_ids: [ui.addSubAgentRun.mock.calls.at(-1)![1].id], timeout_ms: 2_000 }, 'current-wait'),
+      () => toolTurn('advisor', {}, 'review'),
+      () => textTurn('finished'),
+    )
+    const parent = new AbortController()
+    const turn = runReactLoop(ports, ctx, [userMsg('review this task')], parent)
+    try {
+      await vi.waitFor(() => expect(ports.tools.execute).toHaveBeenCalledWith('wait_agent', expect.anything(), expect.anything()))
+      current.finish()
+      await turn
+      const wire = JSON.stringify(reviewStream.mock.calls[0]?.[0])
+      expect(wire).toContain('Tool excerpt (wait_agent)')
+      expect(wire).toContain('CURRENT_RUN_FINDING')
+      expect(wire).not.toMatch(/PREVIOUS_RUN_FINDING|PRIVATE_REASONING|background-agent-notifications/)
+      expect(findToolResult(session, 'review')).toBe('reviewed')
+    } finally {
+      current.finish()
+      parent.abort()
+      await turn.catch(() => undefined)
+    }
+  })
+
+  it('子 Agent 失败和停止都释放槽位并产生各自的终态', async () => {
+    const { ports, session, model } = makePorts()
+    const ctx = new SessionContext(session.id)
+    const holds = Array.from({ length: 3 }, () => ctx.tryReserveSubagentSlot())
+    try {
+      model.subQueue.push(() => new Error('API Error 400: bad request'))
+      await expect(runSubAgentLoop(ports, ctx, 'explorer', 'fail', new AbortController(), 'failed-agent')).rejects.toThrow('bad request')
+      expect(await ctx.waitForSubagents(['failed-agent'], 1_000, new AbortController().signal)).toMatchObject({
+        statuses: [{ agent_id: 'failed-agent', status: 'failed' }],
+      })
+
+      const gate = gatedTurn('should stop')
+      model.subQueue.push(gate.turn)
+      const stopped = runSubAgentLoop(ports, ctx, 'explorer', 'stop', new AbortController(), 'stopped-agent')
+      await vi.waitFor(() => expect(model.subBodies).toHaveLength(2))
+      expect(abortSubagentLocal(session.id, 'stopped-agent')).toBe(true)
+      gate.finish()
+      await expect(stopped).resolves.toBe('[aborted]')
+      expect(await ctx.waitForSubagents(['stopped-agent'], 1_000, new AbortController().signal)).toMatchObject({
+        statuses: [{ agent_id: 'stopped-agent', status: 'aborted' }],
+      })
+      const release = ctx.tryReserveSubagentSlot()
+      expect(release).toBeTypeOf('function')
+      release?.()
+    } finally {
+      holds.forEach((release) => release?.())
+    }
+  })
+
+  it('管理面板的工作流步骤可取消排队，释放槽后按队列执行并记录归属', async () => {
+    const { ports, session, model, ui } = makePorts()
+    const ctx = new SessionContext(session.id)
+    const reservations = Array.from({ length: 4 }, () => ctx.tryReserveSubagentSlot())
+    const host = createManagedWorkflowHost(ports, ctx, session.workingDir!, 'workflow-panel', () => true)
+    const cancelled = new AbortController()
+    const task = { name: 'Explore', prompt: 'research', agentType: 'explorer', runId: 'wf-1', stepKey: 'step-1' }
+    const first = host.runAgent({ ...task, signal: cancelled.signal })
+    const second = host.runAgent({ ...task, stepKey: 'step-2' })
+    await vi.waitFor(() => expect(ports.tools.findAgent).toHaveBeenCalledTimes(2))
+    expect(ui.addSubAgentRun).not.toHaveBeenCalled()
+    cancelled.abort()
+    await expect(first).resolves.toEqual({ result: '[aborted]', agentId: null })
+    model.subQueue.push(() => textTurn('finished step'))
+    reservations[0]?.()
+    await expect(second).resolves.toMatchObject({ result: 'finished step', agentId: expect.any(String) })
+    expect(ui.addSubAgentRun).toHaveBeenCalledTimes(1)
+    expect(ui.addSubAgentRun).toHaveBeenCalledWith(session.id, expect.objectContaining({
+      dispatch: { source: 'workflow', toolCallId: 'workflow-panel', workflowRunId: 'wf-1', workflowStepKey: 'step-2' },
+    }))
+    reservations.slice(1).forEach((release) => release?.())
+  })
+
+  it('并行工作流失败后，已经在会话中排队的步骤会取消', async () => {
+    const { ports, session, ui } = makePorts()
+    const ctx = new SessionContext(session.id)
+    const reservations = Array.from({ length: 4 }, () => ctx.tryReserveSubagentSlot())
+    const waitForSlot = vi.spyOn(ctx, 'waitForSubagentSlot')
+    const host = createManagedWorkflowHost(ports, ctx, session.workingDir!, 'workflow-panel', () => true)
+    let failStep!: (error: Error) => void
+    const failingStep = new Promise<never>((_resolve, reject) => { failStep = reject })
+    const runAgent = vi.fn((step: Parameters<typeof host.runAgent>[0]) =>
+      step.name === 'Failure' ? failingStep : host.runAgent(step))
+    const runPromise = executeWorkflowScript({
+      sessionId: session.id,
+      name: 'Cancel queued sibling',
+      script: "await parallel([() => agent('Failure', 'fail'), () => agent('Queued', 'wait')])",
+      host: { ...host, runAgent },
+    })
+
+    try {
+      await vi.waitFor(() => expect(waitForSlot).toHaveBeenCalledTimes(1))
+      failStep(new Error('workflow branch failed'))
+      const run = await runPromise
+      expect(run).toMatchObject({ status: 'failed', error: 'workflow branch failed' })
+      expect(run.steps.map(({ status }) => status)).toEqual(['failed', 'failed'])
+    } finally {
+      failStep(new Error('test cleanup'))
+      reservations.forEach((release) => release?.())
+    }
+    await expect(runAgent.mock.results[1]?.value).resolves.toEqual({ result: '[aborted]', agentId: null })
+    expect(ui.addSubAgentRun).not.toHaveBeenCalled()
+  })
+
+  it('从聊天启动的工作流会记录子 Agent 错误', async () => {
+    const { ports, session, model, ui } = makePorts({
+      execute: async (_name, _args, ctx) => {
+        const run = await executeWorkflowScript({
+          sessionId: 's1',
+          name: 'Workflow from chat',
+          script: "await agent('Failing step', 'inspect')",
+          host: buildWorkflowHost(ctx),
+        })
+        return JSON.stringify({ status: run.status, error: run.error, stepStatus: run.steps[0]?.status })
+      },
+    })
+    model.mainQueue.push(() => toolTurn('create_workflow', {}, 'workflow'), () => textTurn('done'))
+    model.subQueue.push(() => new Error('API Error 400: child failed'))
+
+    await runReactLoop(ports, new SessionContext(session.id), [userMsg('start workflow')], new AbortController())
+
+    expect(ui.failSubAgentRun).toHaveBeenCalledOnce()
+    expect(JSON.parse(findToolResult(session, 'workflow'))).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining('child failed'),
+      stepStatus: 'failed',
+    })
+  })
+})
+
 // ═══════════════ 后台运行 + 完成通知 ═══════════════
 
 describe('后台运行与通知注入', () => {
@@ -307,7 +561,7 @@ describe('后台运行与通知注入', () => {
     expect(ctx.pendingSubagentNotifications[0]).toContain('BG RESULT')
     expect(ui.completeSubAgentRun).toHaveBeenCalledWith('s1', expect.any(String), 'BG RESULT')
 
-    // 下一次运行：通知合并注入为 isSubAgentNotice 消息（进模型上下文，UI 渲染成通知条）
+    // 下一次运行：通知合并注入模型上下文。
     model.mainQueue.push(() => textTurn('noticed'))
     await runReactLoop(ports, ctx, [userMsg('next')], new AbortController())
     const notice = session.messages.find((m) => m.isSubAgentNotice)
@@ -512,6 +766,32 @@ describe('send_message_to_agent 三态投递', () => {
     // 记录里持有完整对话（首轮 + 续跑指令 + 新轨迹），供再次续跑
     const record = ctx.subagentRuns.get(capturedAgentId)
     expect(record?.messages.some((m) => m.role === 'user' && m.content === 'follow up please')).toBe(true)
+    expect(record?.dispatch).toMatchObject({ source: 'spawn_agent', toolCallId: 'tc1' })
+    expect(await ctx.waitForSubagents([capturedAgentId], 1_000, new AbortController().signal)).toMatchObject({
+      statuses: [{ agent_id: capturedAgentId, status: 'completed', generation: 1 }],
+    })
+
+    model.subQueue.push(() => textTurn('Other agent result'))
+    await runSubAgentLoop(ports, ctx, 'explorer', 'another task', new AbortController(), 'subagent-other')
+    expect([...ctx.subagentRuns.keys()]).toEqual([capturedAgentId, 'subagent-other'])
+
+    model.mainQueue.push(
+      () => toolTurn('send_message_to_agent', { agent_id: capturedAgentId, message: 'follow up again' }, 'second-resume'),
+      () => textTurn('finished second continuation'),
+    )
+    model.subQueue.push(() => textTurn('SECOND RESUMED RESULT'))
+    await runReactLoop(ports, ctx, [userMsg('new turn')], new AbortController(), undefined, undefined, 'new-parent')
+    expect(await ctx.waitForSubagents([capturedAgentId], 1_000, new AbortController().signal)).toMatchObject({
+      statuses: [{ agent_id: capturedAgentId, status: 'completed', generation: 2 }],
+    })
+    expect(ui.patchSubAgentRun).toHaveBeenCalledWith('s1', capturedAgentId, expect.objectContaining({
+      continuations: 2,
+      latestDispatch: expect.objectContaining({
+        source: 'send_message_to_agent', toolCallId: 'second-resume', parentRunId: 'new-parent',
+      }),
+    }))
+    expect(record?.dispatch).toMatchObject({ source: 'spawn_agent', toolCallId: 'tc1' })
+    expect([...ctx.subagentRuns.keys()]).toEqual(['subagent-other', capturedAgentId])
   }, 10000)
 
   it('运行中 steer：注入的指令在子代理下一轮迭代顶部被消费', async () => {
@@ -575,6 +855,7 @@ describe('子代理 schema 级工具裁剪', () => {
     { name: 'write_file', description: 'write', parameters: { type: 'object', properties: {} } },
     { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
     { name: 'send_message_to_agent', description: 'msg', parameters: { type: 'object', properties: {} } },
+    { name: 'wait_agent', description: 'wait', parameters: { type: 'object', properties: {} } },
     { name: 'question', description: 'ask', parameters: { type: 'object', properties: {} } },
     { name: 'todowrite', description: 'todo', parameters: { type: 'object', properties: {} } },
     { name: 'scheduled_task', description: 'schedule', parameters: { type: 'object', properties: {} } },
@@ -601,7 +882,7 @@ describe('子代理 schema 级工具裁剪', () => {
     const names = bodyToolNames(model.subBodies[0])
     expect(names).toContain('read_file')
     expect(names).toContain('write_file')
-    for (const hidden of ['spawn_agent', 'send_message_to_agent', 'question', 'todowrite', 'scheduled_task', 'browser_type']) {
+    for (const hidden of ['spawn_agent', 'send_message_to_agent', 'wait_agent', 'question', 'todowrite', 'scheduled_task', 'browser_type']) {
       expect(names).not.toContain(hidden)
     }
   })

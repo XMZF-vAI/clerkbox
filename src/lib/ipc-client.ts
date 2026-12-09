@@ -1087,6 +1087,8 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
   workspaceListWslDistros: (): Promise<string[]> =>
     isElectron ? window.clerkbox.workspaceListWslDistros() : Promise.resolve([]),
   workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
+  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
+    isElectron ? window.clerkbox.workspaceIsLocalSession?.(sessionId) ?? Promise.resolve(false) : Promise.resolve(false),
     isElectron ? window.clerkbox.workspaceProbeHostKey(target) : Promise.resolve({ ok: false, code: 'workspace-target-unauthorized' }),
   workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
     isElectron ? window.clerkbox.workspaceAuthorizeTarget(target) : Promise.reject(new Error('Workspace targets are desktop-only')),

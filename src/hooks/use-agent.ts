@@ -6,7 +6,7 @@
  * toolRegistry / QuestionCard 回调接成 AgentPorts，然后驱动 runReactLoop。
  * 受理结果与执行状态分离：动作返回是否受理，运行、停止和压缩状态按会话订阅。
  */
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect } from 'react'
 import { useSettingsStore } from '../stores/settings-store'
 import { useChatStore, getSessionAbortController, setSessionAbortController, prepareCloudSession, type QueuedMessageItem } from '../stores/chat-store'
 import { useTokenUsageStore } from '../stores/token-usage-store'
@@ -30,6 +30,11 @@ import { useShallow } from 'zustand/react/shallow'
 import { notifyIfNotViewing } from '../lib/notify'
 import { openChatStream } from '../lib/api-transport'
 import { requiresApiKey } from '../lib/provider-catalog'
+import { createAdvisorModelPort } from '../lib/advisor-provider'
+import { AdvisorError } from '../agent-core/advisor'
+import { getAdvisorSelection } from '../lib/advisor-selection'
+import { useJouleStore } from '../stores/joule-store'
+import { canSelectJouleModel } from '../lib/joule-models'
 import i18n from '../i18n'
 import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from '../types/agent'
 import { useInteractiveStore, useTodoStore } from '../stores/interactive-store'
@@ -65,8 +70,31 @@ export interface SessionAgentEntry {
   manageWorkflow: (operation: WorkflowManagementOperation) => Promise<WorkflowManagementResult>
   getSettings: () => AgentSettings
 }
-const sessionAgentRegistry = new Map<string, SessionAgentEntry>()
+const sessionAgentRegistry = new Map<string, Set<SessionAgentEntry>>()
+// 普通聊天、侧聊和定时任务宿主共享渲染进程的 per-session 运行态。
+const sessionContexts = new SessionContextStore()
 const queuedSendInFlight = new Set<string>()
+
+useChatStore.subscribe((state, previous) => {
+  if (state.sessions !== previous.sessions &&
+      (state.sessions.length !== previous.sessions.length ||
+        state.sessions.some((session, index) => session.id !== previous.sessions[index]?.id))) {
+    const sessions = new Set(state.sessions.map((session) => session.id))
+    for (const id of sessionContexts.sessionIds()) {
+      if (!sessions.has(id)) sessionContexts.delete(id)
+    }
+  }
+  if (state.rewindRevisions === previous.rewindRevisions) return
+  for (const id of sessionContexts.sessionIds()) {
+    if (state.rewindRevisions[id] === previous.rewindRevisions[id]) continue
+    const ctx = sessionContexts.peek(id)!
+    ctx.tokenTracker.reset()
+    ctx.readFiles.clear()
+    ctx.beginRewindTurn(null)
+    ctx.pendingSubagentNotifications.length = 0
+    ctx.subagentRuns.clear()
+  }
+})
 
 function abortRendererSession(sessionId: string, controller = getSessionAbortController(sessionId)): void {
   controller?.abort()
@@ -78,7 +106,8 @@ function abortRendererSession(sessionId: string, controller = getSessionAbortCon
   useInteractiveStore.getState().cancelQuestion(sessionId)
 }
 export function getSessionAgent(sessionId: string | null | undefined): SessionAgentEntry | undefined {
-  return sessionId ? sessionAgentRegistry.get(sessionId) : undefined
+  const entries = sessionId ? sessionAgentRegistry.get(sessionId) : undefined
+  return entries && [...entries].at(-1)
 }
 
 /** 渲染进程可得的系统环境信息（OS 版本从 userAgent 提取，避免新增 IPC） */
@@ -143,21 +172,6 @@ export function useAgent(sessionId: string) {
       useChatStore.getState().setSessionError(sessionId, message ?? undefined)
     }
   }, [sessionId])
-  // 「本次运行」状态按 sessionId 隔离（per-session 并发）：多会话同时跑 ReAct 循环时，
-  // 后台会话的 run 仍持有自己的 SessionContext（token 锚点/读取快照/任务模式）。
-  const contextsRef = useRef(new SessionContextStore())
-  useEffect(() => useChatStore.subscribe((state, previous) => {
-    if (state.rewindRevisions === previous.rewindRevisions) return
-    for (const id of contextsRef.current.sessionIds()) {
-      if (state.rewindRevisions[id] === previous.rewindRevisions[id]) continue
-      const ctx = contextsRef.current.peek(id)!
-      ctx.tokenTracker.reset()
-      ctx.readFiles.clear()
-      ctx.beginRewindTurn(null)
-      ctx.pendingSubagentNotifications.length = 0
-      ctx.subagentRuns.clear()
-    }
-  }), [])
   /** 手动压缩进行中（/压缩 命令）：输入栏即时反馈 + 锁定，防止压缩期间并发发送 */
   const isCompacting = useChatStore((s) => s.compactingSessionIds.has(sessionId))
   const isStopping = useChatStore((s) => s.stoppingSessionIds.has(sessionId))
@@ -385,6 +399,7 @@ export function useAgent(sessionId: string) {
             skills,
             ...(skipSessionHooks ? { suppressSessionHooks: true } : {}),
             settings,
+            ...(!cloudRemote && !isWebUIMode ? { advisorSelection: getAdvisorSelection(sessionId) ?? null } : {}),
             skillCatalog: catalog,
             skillReminder: buildRelevantSkillReminder(content, catalog) ?? undefined,
             goal: useGoalStore.getState().bySession[sessionId],
@@ -409,7 +424,7 @@ export function useAgent(sessionId: string) {
 
       const controller = new AbortController()
       setSessionAbortController(sessionId, controller)
-      const ctx = contextsRef.current.get(sessionId)
+      const ctx = sessionContexts.get(sessionId)
       const currentSession = useChatStore.getState().sessions.find((s) => s.id === sessionId)
       ctx.requestWorkingDir = currentSession?.workingDir || currentSession?.defaultWorkDir || ''
       // 供电脑操控浮层的副标题显示「哪个对话在动手」
@@ -453,6 +468,25 @@ export function useAgent(sessionId: string) {
       void (async () => {
         try {
           const ports = makePorts()
+          const advisorSelection = !isWebUIMode && !session?.kind ? getAdvisorSelection(sessionId) : undefined
+          if (advisorSelection && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
+            ports.advisor = createAdvisorModelPort(
+              useSettingsStore.getState().providers,
+              advisorSelection,
+              canSelectJouleModel(useJouleStore.getState()),
+              async (provider, body, signal) => {
+                if (!await ipc.workspaceIsLocalSession(sessionId) || getAdvisorSelection(sessionId) !== advisorSelection || signal.aborted) {
+                  throw new AdvisorError('unavailable', 'Advisor is unavailable')
+                }
+                const current = useSettingsStore.getState().providers.find(({ id }) => id === provider.id)
+                if (!current || current.baseUrl !== provider.baseUrl || current.apiCompat !== provider.apiCompat) {
+                  throw new AdvisorError('unavailable', 'Advisor provider changed')
+                }
+                return openChatStream(current, body, signal)
+              },
+              ports.settings.enableThinking,
+            )
+          }
           if (!isWebUIMode && !suppressSessionHooks && !session?.kind) {
             ports.sessionHooks = runSessionHook
             ports.sessionHookBeforeTool = runSessionHookBeforeTool
@@ -561,7 +595,7 @@ export function useAgent(sessionId: string) {
         if (!useChatStore.getState().queuedMessages[sessionId]?.some((queued) => queued.id === item.id)) return false
         const ctrl = getSessionAbortController(sessionId)
         if (ctrl) {
-          contextsRef.current.peek(sessionId)?.promoteForegroundSubagents(ctrl)
+          sessionContexts.peek(sessionId)?.promoteForegroundSubagents(ctrl)
           abortRendererSession(sessionId, ctrl)
           // 等旧 run 收尾释放 controller（abort 后流式立刻抛错，通常 <300ms；5s 兜底）
           for (let i = 0; i < 100; i++) {
@@ -645,7 +679,7 @@ export function useAgent(sessionId: string) {
         return false
       }
 
-      const ctx = contextsRef.current.get(sessionId)
+      const ctx = sessionContexts.get(sessionId)
       setError(null)
       useChatStore.getState().setCompacting(sessionId, true)
 
@@ -724,32 +758,23 @@ export function useAgent(sessionId: string) {
       const apiMessages = getApiVisibleMessages(messages)
       // 空会话（无可发送消息）强制为 0：残留 lastUsage 会让空会话的指示器
       // 凭空显示上一场对话的用量弧
-      const ctx = contextsRef.current.get(sessionId)
+      const ctx = sessionContexts.get(sessionId)
       const total = apiMessages.length === 0 ? 0 : ctx.tokenTracker.getTokenCount(apiMessages)
       return computeContextUsage(apiMessages, total, budget, estimateTokensForText(SYSTEM_PROMPT))
     },
-    [settings, sessionId] // contextsRef 闭包依赖 sessionId
+    [settings, sessionId]
   )
-
-  // per-session context：切换会话无需清空（各会话各自持有锚点）；
-  // 仅顺带清理已删除会话的残留 context，避免 Map 无限增长。
-  useEffect(() => {
-    const { sessions } = useChatStore.getState()
-    for (const id of contextsRef.current.sessionIds()) {
-      if (!sessions.some((s) => s.id === id)) contextsRef.current.delete(id)
-    }
-  }, [sessionId])
 
   // 注册到模块级注册表（切换会话/卸载时清理），供 TitleBar 的上下文用量面板调用
   useEffect(() => {
-    sessionAgentRegistry.set(sessionId, {
+    const entry: SessionAgentEntry = {
       manualCompact,
       getUsage: getContextUsage,
-      listWorkflows: () => readWorkflowManagement(sessionId, getWorkingDir(makePorts(), contextsRef.current.get(sessionId))),
+      listWorkflows: () => readWorkflowManagement(sessionId, getWorkingDir(makePorts(), sessionContexts.get(sessionId))),
       getSettings: () => makePorts().settings,
       manageWorkflow: (operation) => {
         const ports = makePorts()
-        const ctx = contextsRef.current.get(sessionId)
+        const ctx = sessionContexts.get(sessionId)
         const available = () => useChatStore.getState().sessions.some((session) => session.id === sessionId)
         const provider = settings.providers.find((item) => item.id === settings.activeProviderId)
         if ((operation.kind === 'launch' || operation.kind === 'resume' || operation.kind === 'amend') &&
@@ -761,8 +786,14 @@ export function useAgent(sessionId: string) {
           (workingDir, key) => createManagedWorkflowHost(ports, ctx, workingDir, key, available),
           available)
       },
-    })
-    return () => { sessionAgentRegistry.delete(sessionId) }
+    }
+    const entries = sessionAgentRegistry.get(sessionId) ?? new Set<SessionAgentEntry>()
+    entries.add(entry)
+    sessionAgentRegistry.set(sessionId, entries)
+    return () => {
+      entries.delete(entry)
+      if (!entries.size) sessionAgentRegistry.delete(sessionId)
+    }
   }, [sessionId, manualCompact, getContextUsage, makePorts, settings])
 
   // ── v2 后台工作流：空闲唤醒 ──
@@ -771,7 +802,6 @@ export function useAgent(sessionId: string) {
   // 模型向用户总结工作流结果。运行中 settle 的通知不唤醒（活跃 run 的下一轮迭代顶
   // 自然消费）；主进程宿主在 agent-host 的 buildPorts 里装配同语义的 wakeIdleSession，
   // 两种宿主模式都不再出现「跑完没反应」。
-  const wakeFnRef = useRef<(() => void) | null>(null)
   const wakeSession = useCallback(async (): Promise<void> => {
     const state = useChatStore.getState()
     if (!state.sessions.some((s) => s.id === sessionId)) return
@@ -780,7 +810,7 @@ export function useAgent(sessionId: string) {
     if (getSessionAbortController(sessionId)) return
     if (state.compactingSessionIds.has(sessionId)) return
     if (state.rewindingSessionIds.has(sessionId)) return
-    const ctx = contextsRef.current.get(sessionId)
+    const ctx = sessionContexts.get(sessionId)
     if (ctx.pendingSubagentNotifications.length === 0) return
     // 模式与配置守卫与 sendMessage 同口径；任一不满足时通知静留队列，等下条消息
     if ((await agentClient.ensureMode()) !== 'renderer') return
@@ -826,15 +856,14 @@ export function useAgent(sessionId: string) {
       }
     }
   }, [sessionId, settings, makePorts, setStreaming, setSessionStatus, scheduleQueuedFlush])
-  wakeFnRef.current = wakeSession
 
-  // ctx.requestWake 装配：ctx 惰性创建，挂载/切换会话时把唤醒入口接上（经 ref 取最新闭包）
+  // 多个界面可共用会话，卸载时只回收当前界面的唤醒入口。
   useEffect(() => {
-    const ctx = contextsRef.current.get(sessionId)
-    ctx.requestWake = () => wakeFnRef.current?.()
-    if (ctx.pendingSubagentNotifications.length > 0) ctx.requestWake()
-    return () => { ctx.requestWake = undefined }
-  }, [sessionId])
+    const ctx = sessionContexts.get(sessionId)
+    const unregister = ctx.registerWakeListener(() => { void wakeSession() })
+    if (ctx.pendingSubagentNotifications.length > 0) void wakeSession()
+    return unregister
+  }, [sessionId, wakeSession])
 
   // ── v2 工作流 journal 水合 ──
   // 启动时读一次：running 的一律改判 aborted（进程没了工作流就没了，本期不做续跑，

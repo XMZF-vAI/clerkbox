@@ -275,6 +275,10 @@ const memoryTools: ToolDefinition[] = [
   },
 ]
 
+const MAX_WAIT_AGENT_IDS = 20
+const DEFAULT_WAIT_AGENT_TIMEOUT_MS = 30_000
+const MAX_WAIT_AGENT_TIMEOUT_MS = 120_000
+
 const agentTools: ToolDefinition[] = [
   {
     name: 'spawn_agent',
@@ -325,6 +329,32 @@ const agentTools: ToolDefinition[] = [
         },
       },
       required: ['agent_id', 'message'],
+    },
+  },
+  {
+    name: 'wait_agent',
+    description:
+      'Wait for any of the specified sub-agents in this session to reach a terminal state. Use this when you need a background result before continuing. ' +
+      'Use agent IDs from earlier tool results. For a follow-up, wait for send_message_to_agent to acknowledge it before calling wait_agent in a later tool batch. ' +
+      'The tool returns a status for every target and whether it timed out. Completion notifications still deliver the results.',
+    parameters: {
+      type: 'object',
+      properties: {
+        agent_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: MAX_WAIT_AGENT_IDS,
+          description: 'One or more agent IDs returned by a previous spawn_agent or send_message_to_agent call.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_WAIT_AGENT_TIMEOUT_MS,
+          description: `Wait duration in milliseconds. Defaults to ${DEFAULT_WAIT_AGENT_TIMEOUT_MS}.`,
+        },
+      },
+      required: ['agent_ids'],
     },
   },
 ]
@@ -394,6 +424,13 @@ const interactiveTools: ToolDefinition[] = [
 
 // ── Tool registry ──
 
+export interface SubagentSpawnOptions {
+  runInBackground?: boolean
+  signal?: AbortSignal
+  workflowRunId?: string
+  workflowStepKey?: string
+}
+
 export interface ToolContext {
   workingDir?: string
   homeDir?: string
@@ -409,13 +446,11 @@ export interface ToolContext {
    * runInBackground 为 true 时立即返回含 agentId 的确认文本，完成后经通知注回主循环。
    * 仅主对话注入；子代理内没有这个闭包（也不在 schema 里）→ 深度恒为 1。
    */
-  spawnSubAgent?: (agentType: string, prompt: string, opts?: {
-    runInBackground?: boolean
-    /** 外部中止信号（后台工作流用）：abort 时链式掐断这次派生的子代理 */
-    signal?: AbortSignal
-  }) => Promise<string>
+  spawnSubAgent?: (agentType: string, prompt: string, opts?: SubagentSpawnOptions) => Promise<string>
   /** 向已有子代理投递消息（运行中注入 / 终态续跑）。仅主对话注入。 */
   sendMessageToAgent?: (agentId: string, message: string) => Promise<string>
+  waitForAgents?: (agentIds: string[], timeoutMs: number) => Promise<string>
+  consultAdvisor?: () => Promise<string>
   requestUserInput?: (questions: UserQuestion[]) => Promise<Record<string, string[]>>
   updateTodoList?: (items: TodoItem[]) => void
   /**
@@ -1366,6 +1401,22 @@ class ToolRegistry {
         } catch (e) {
           return `Error: send_message_to_agent failed - ${e instanceof Error ? e.message : String(e)}`
         }
+      }
+      case 'advisor':
+        if (Object.keys(args).length) return 'Error: advisor takes no arguments'
+        return ctx?.consultAdvisor ? ctx.consultAdvisor() : 'Error: advisor is not available for this turn'
+      case 'wait_agent': {
+        if (!ctx?.waitForAgents) return 'Error: waiting for sub-agents is only available in the main conversation'
+        const ids = args.agent_ids
+        if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_WAIT_AGENT_IDS ||
+            ids.some((id) => typeof id !== 'string' || !id.trim())) {
+          return `Error: wait_agent requires between 1 and ${MAX_WAIT_AGENT_IDS} non-empty agent IDs`
+        }
+        const timeoutMs = args.timeout_ms === undefined ? DEFAULT_WAIT_AGENT_TIMEOUT_MS : args.timeout_ms
+        if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_WAIT_AGENT_TIMEOUT_MS) {
+          return `Error: wait_agent timeout_ms must be an integer between 1 and ${MAX_WAIT_AGENT_TIMEOUT_MS}`
+        }
+        return ctx.waitForAgents([...new Set(ids.map((id: string) => id.trim()))], timeoutMs)
       }
       case 'question': {
         if (!ctx?.requestUserInput) return 'Error: question tool is not initialized'

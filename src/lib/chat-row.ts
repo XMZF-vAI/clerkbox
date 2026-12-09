@@ -38,6 +38,14 @@ export function parseToolResults(value: string | null | undefined): ToolResult[]
         ? [{
             toolCallId: item.toolCallId,
             content: item.content,
+            ...(isRecord(item.advisor) && typeof item.advisor.providerId === 'string' && typeof item.advisor.modelId === 'string'
+              ? { advisor: {
+                providerId: item.advisor.providerId,
+                modelId: item.advisor.modelId,
+                ...(typeof item.advisor.totalTokens === 'number' && Number.isSafeInteger(item.advisor.totalTokens) && item.advisor.totalTokens >= 0
+                  ? { totalTokens: item.advisor.totalTokens } : {}),
+              } }
+              : {}),
             ...(typeof item.isError === 'boolean' ? { isError: item.isError } : {}),
           }]
         : []

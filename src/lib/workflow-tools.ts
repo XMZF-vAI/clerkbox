@@ -178,10 +178,10 @@ export function buildWorkflowHost(ctx: ToolContext | undefined): WorkflowHostPor
   const bridge = ctx?.workflowHost
   const toolCallId = ctx?.toolCallId
   return {
-    runAgent: async ({ prompt, signal }) => {
+    runAgent: async ({ prompt, signal, runId, stepKey }) => {
       if (!spawn) return { result: '[aborted]', agentId: null }
       // signal 透传：停止工作流时链式掐断在飞的子代理（mainSpawnSubAgent 侧做链接）
-      const raw = await spawn('general', prompt, { signal })
+      const raw = await spawn('general', prompt, { signal, workflowRunId: runId, workflowStepKey: stepKey })
       // mainSpawnSubAgent 中止时返回字面量 [aborted]；透传给 runtime 归档为 aborted
       const clean = raw.startsWith('[aborted]') ? '[aborted]' : raw.split('\n\nagentId:')[0]?.trim() ?? raw
       return { result: clean, agentId: extractAgentId(raw) }

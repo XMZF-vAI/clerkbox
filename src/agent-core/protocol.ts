@@ -25,6 +25,7 @@ import type {
   TodoItem,
 } from '../types/agent'
 import type { AgentSettings, PermissionReason } from './ports'
+import type { AdvisorSelection } from '../lib/advisor-provider'
 
 // ── 渲染层 → 宿主（invoke 'agent:command'）──
 
@@ -38,9 +39,11 @@ export type AgentCommand =
        * 变更以事件回流。消息历史不在此列——宿主直接读 ChatStore。
        */
       settings?: AgentSettings; skillCatalog?: SkillCatalogEntry[];
+      advisorSelection?: AdvisorSelection | null;
       skillReminder?: string; goal?: SessionGoal; todos?: TodoItem[] }
   | { type: 'abort'; sessionId: string }
-  | { type: 'queue.enqueue'; sessionId: string; item: QueuedMessageItem }
+  | { type: 'advisor.configure'; sessionId: string; selection: AdvisorSelection | null }
+  | { type: 'queue.enqueue'; sessionId: string; item: QueuedMessageItem; advisorSelection?: AdvisorSelection | null }
   | { type: 'queue.remove'; sessionId: string; id: string }
   | { type: 'queue.flush'; sessionId: string; id?: string }  // 立即发送队首（给 id 则先把该条提到队首）
   | { type: 'permission.resolve'; sessionId: string; requestId: string; approved: boolean;

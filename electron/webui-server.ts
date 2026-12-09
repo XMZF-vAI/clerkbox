@@ -180,6 +180,7 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'workspaceListWslDistros',
   'workspaceProbeHostKey',
   'workspaceAuthorizeTarget',
+  'workspaceIsLocalSession',
   'workspaceRevokeTarget',
   'workspaceSetSessionTarget',
   // 每任务独立 Git worktree：create/remove 直接在本机磁盘上建目录、删目录并跑 git，

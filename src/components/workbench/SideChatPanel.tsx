@@ -14,6 +14,7 @@ import { useAgent } from '../../hooks/use-agent'
 import { useChatStore } from '../../stores/chat-store'
 import { PermissionApprovalCard } from '../chat/PermissionCard'
 import { MarkdownContent } from '../chat/MarkdownContent'
+import MessageItem from '../chat/MessageItem'
 import { buildSideChatFirstTurn, isQuoteBroken } from '../../lib/selection-quote'
 
 export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: string; vibe?: boolean }) {
@@ -141,7 +142,9 @@ export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: 
           <p className={`text-ui-xs ${muted}`}>{t('chat.selection.empty')}</p>
         ) : (
           <div className="flex flex-col gap-3">
-            {messages.map((message) => (
+            {messages.map((message) => message.isSubAgentNotice ? (
+              <MessageItem key={message.id} message={message} vibe={vibe} />
+            ) : (
               <div key={message.id} className="min-w-0">
                 {message.role === 'user' ? (
                   <div className={`ml-auto max-w-[92%] rounded-md3-md px-3 py-2 text-ui-xs whitespace-pre-wrap break-words ${vibe ? 'liquid-glass text-white' : 'bg-md-primaryContainer text-md-onPrimaryContainer'}`}>

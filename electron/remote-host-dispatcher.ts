@@ -63,7 +63,7 @@ export function assertRemoteActive(principal: RemotePrincipal): void {
  */
 const WORKSPACE_TARGET_METHODS = new Set([
   'workspaceListTargets', 'workspaceAuthorizeTarget', 'workspaceRevokeTarget',
-  'workspaceTargetCapabilities', 'workspaceSetSessionTarget', 'workspaceProbeHostKey',
+  'workspaceTargetCapabilities', 'workspaceSetSessionTarget', 'workspaceProbeHostKey', 'workspaceIsLocalSession',
 ])
 const WORKSPACE_TARGET_ARG_KEYS = new Set(['targetId', 'workspaceTargetId', 'workspaceTarget', 'target'])
 

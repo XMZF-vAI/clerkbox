@@ -8,7 +8,21 @@
  * - 主进程宿主（P3）：AgentSessionManager 直接持有同样的对象。
  */
 import { TokenTracker } from '../lib/token-tracker'
-import type { AgentDefinition, FileCheckpoint, FileMutationGap, Message, ReadFileSnapshot, SubAgentUsage, TaskMode } from '../types/agent'
+import type { AgentDefinition, FileCheckpoint, FileMutationGap, Message, ReadFileSnapshot, SubAgentDispatch, SubAgentRun, SubAgentUsage, TaskMode } from '../types/agent'
+
+export const MAX_CONCURRENT_SUBAGENTS = 4
+
+type ReleaseSubagentSlot = () => void
+
+type SubagentAttempt = {
+  generation: number
+  status: SubAgentRun['status']
+}
+
+interface SubagentWaitResult {
+  timed_out: boolean
+  statuses: Array<{ agent_id: string; generation?: number; status: SubAgentRun['status'] | 'not_found' }>
+}
 
 /**
  * 子代理运行期记录（挂在 SessionContext 上）。
@@ -26,10 +40,13 @@ export interface SubagentRunRecord {
   /** 最近一次循环的完整对话（续跑用；运行中由 wrapper 在收尾时回写） */
   messages: Message[]
   running: boolean
-  /** 续聊代数：send_message_to_agent 唤醒已完成 run 时 +1（0=首轮） */
-  continuations: number
+  /** 每次运行保留独立对象，已开始的等待可读到那一代最终状态。 */
+  attempt: SubagentAttempt
+  dispatch?: SubAgentDispatch
   /** 最近一次运行的用量统计（前台结果回传的 <usage> 块与后台通知共用） */
   usage?: SubAgentUsage
+  /** Latest completed background attempt's final text and dispatch provenance. */
+  backgroundCompletion?: { parentRunId: string; text: string }
   /** 仅直接派发且仍由当前父轮等待的子代理具备转后台入口。 */
   foreground?: { parent: AbortController; promote: () => boolean }
 }
@@ -102,6 +119,77 @@ export class SessionContext {
    * 容量上限：达到后淘汰最早的已完成记录（运行中的永不淘汰）。
    */
   readonly subagentRuns = new Map<string, SubagentRunRecord>()
+  private activeSubagentSlots = 0
+  private readonly subagentSlotQueue: Array<(release: ReleaseSubagentSlot) => void> = []
+  private readonly subagentWaiters = new Set<() => void>()
+
+  tryReserveSubagentSlot(): ReleaseSubagentSlot | undefined {
+    if (this.activeSubagentSlots >= MAX_CONCURRENT_SUBAGENTS) return undefined
+    this.activeSubagentSlots++
+    return () => this.releaseSubagentSlot()
+  }
+
+  waitForSubagentSlot(signal: AbortSignal): Promise<ReleaseSubagentSlot | undefined> {
+    if (signal.aborted) return Promise.resolve(undefined)
+    const release = this.tryReserveSubagentSlot()
+    if (release) return Promise.resolve(release)
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        const index = this.subagentSlotQueue.indexOf(grant)
+        if (index >= 0) this.subagentSlotQueue.splice(index, 1)
+        resolve(undefined)
+      }
+      const grant = (release: ReleaseSubagentSlot) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(release)
+      }
+      this.subagentSlotQueue.push(grant)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private releaseSubagentSlot(): void {
+    const grant = this.subagentSlotQueue.shift()
+    if (grant) grant(() => this.releaseSubagentSlot())
+    else this.activeSubagentSlots--
+  }
+
+  finishSubagent(record: SubagentRunRecord, status: Exclude<SubAgentRun['status'], 'running'>): void {
+    record.running = false
+    record.attempt.status = status
+    for (const settle of this.subagentWaiters) settle()
+  }
+
+  waitForSubagents(ids: string[], timeoutMs: number, signal: AbortSignal): Promise<SubagentWaitResult | undefined> {
+    if (signal.aborted) return Promise.resolve(undefined)
+    const targets = ids.map((id) => ({ id, attempt: this.subagentRuns.get(id)?.attempt }))
+    const snapshot = (timedOut: boolean): SubagentWaitResult => ({
+      timed_out: timedOut,
+      statuses: targets.map(({ id, attempt }) => ({
+        agent_id: id,
+        generation: attempt?.generation,
+        status: attempt?.status ?? 'not_found',
+      })),
+    })
+    const hasTerminal = () => targets.some(({ attempt }) => attempt && attempt.status !== 'running')
+    if (hasTerminal() || targets.every(({ attempt }) => !attempt)) return Promise.resolve(snapshot(false))
+
+    return new Promise((resolve) => {
+      const finish = (result?: SubagentWaitResult) => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        this.subagentWaiters.delete(onChange)
+        resolve(result)
+      }
+      const onAbort = () => finish()
+      const onChange = () => {
+        if (hasTerminal()) finish(snapshot(false))
+      }
+      const timer = setTimeout(() => finish(snapshot(true)), timeoutMs)
+      this.subagentWaiters.add(onChange)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
   /**
    * 已完成后台子代理的待注入通知。主循环在每轮迭代顶部 drain（多条合并为一条
    * isSubAgentNotice 消息）；主循环空闲时留存，随下一条用户消息的新 run 注入。
@@ -115,7 +203,15 @@ export class SessionContext {
    * 的 drain 会把队列里的通知注入模型，模型向用户总结结果。未装配（主进程宿主
    * 本轮未做唤醒）时通知静留队列，行为与后台子代理一致。
    */
-  requestWake?: () => void
+  private readonly wakeListeners = new Set<() => void>()
+  requestWake: (() => void) | undefined = () => {
+    for (const listener of this.wakeListeners) listener()
+  }
+
+  registerWakeListener(listener: () => void): () => void {
+    this.wakeListeners.add(listener)
+    return () => { this.wakeListeners.delete(listener) }
+  }
 
   // ── 消息撤回 / 改动回滚 ──
   /**

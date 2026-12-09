@@ -2,9 +2,10 @@
  * 后台任务空闲唤醒（v2 工作流 + 权限三期子代理）。
  * 源码文本断言：两种宿主都有入口、四条终态都入队并唤醒、唤醒轮守卫齐备。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
+import { SessionContextStore } from '../src/agent-core/session-context'
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8')
 
@@ -28,7 +29,30 @@ describe('两种宿主都装配唤醒', () => {
     expect(useAgent).toContain('const wakeSession = useCallback')
     expect(useAgent).toContain('if (state.streamingSessionIds.has(sessionId)) return')
     expect(useAgent).toContain('if (ctx.pendingSubagentNotifications.length === 0) return')
-    expect(useAgent).toContain('ctx.requestWake = () => wakeFnRef.current?.()')
+    expect(useAgent).toContain('const sessionContexts = new SessionContextStore()')
+    expect(useAgent).toContain('ctx.registerWakeListener(')
+  })
+
+  it('同一会话的多个唤醒入口可以独立卸载', () => {
+    const contexts = new SessionContextStore()
+    const ctx = contexts.get('shared')
+    const scheduledTaskWake = vi.fn()
+    const chatWake = vi.fn()
+    const removeTaskWake = ctx.registerWakeListener(scheduledTaskWake)
+    const removeChatWake = contexts.get('shared').registerWakeListener(chatWake)
+
+    ctx.requestWake?.()
+    expect(scheduledTaskWake).toHaveBeenCalledTimes(1)
+    expect(chatWake).toHaveBeenCalledTimes(1)
+
+    removeTaskWake()
+    ctx.requestWake?.()
+    expect(scheduledTaskWake).toHaveBeenCalledTimes(1)
+    expect(chatWake).toHaveBeenCalledTimes(2)
+
+    removeChatWake()
+    ctx.requestWake?.()
+    expect(chatWake).toHaveBeenCalledTimes(2)
   })
 
   it('主进程宿主：wake 保留原运行来源，不落 user 消息', () => {
@@ -36,7 +60,7 @@ describe('两种宿主都装配唤醒', () => {
     expect(host).toContain('private wakeIdleSession(s: HostSession): void')
     expect(host).toContain('if (s.run || ctx.pendingSubagentNotifications.length === 0) return')
     expect(host).toContain('void this.startRun(s, { ...cmd, content: \'\' }, { ...this.snapshotOrigins.get(s.sessionId), wake: true })')
-    expect(host).toContain('this.snapshotOrigins.set(sessionId, meta)')
+    expect(host).toContain('this.snapshotOrigins.set(sessionId, snapshotOrigin)')
     expect(host).toContain('const userMsg: Message | null = meta.wake ? null : {')
     expect(host).toContain('if (userMsg) this.persistMessage(s, userMsg)')
     expect(host).toContain('!userMsg ? history')

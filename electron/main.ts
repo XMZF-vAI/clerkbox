@@ -1753,6 +1753,10 @@ function registerIpcHandlers(chatStore: ChatStore) {
     if (typeof sessionId !== 'string' || !sessionId) return
     if (targetId !== null && typeof targetId !== 'string') throw new Error('workspace-target-invalid')
     if (typeof targetId === 'string' && targetId && targetId !== 'local') workspaceTargets.require(targetId)
+  ipcMain.handle('workspaceIsLocalSession', (event, sessionId: unknown): boolean => {
+    if (!trustedCommandTaskCaller(event) || typeof sessionId !== 'string' || !sessionId) return false
+    return !workspaceTargets.sessionTarget(sessionId)
+  })
     workspaceTargets.setSessionTarget(sessionId, typeof targetId === 'string' ? targetId : undefined)
     persistWorkspaceTargets()
   })

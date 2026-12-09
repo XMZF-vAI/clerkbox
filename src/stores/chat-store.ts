@@ -22,6 +22,7 @@ import { abortSessionSubagents } from '../agent-core/session-context'
 import { abortWorkflowRunsForSession } from '../lib/workflow-runtime'
 import { cancelLocalPermissions } from './permission-store'
 import { getRemoteBootstrap, getRemoteConnection, getRemoteStorageScope, isCloudRemoteMode } from '../remote/browser'
+import { setAdvisorSelection } from '../lib/advisor-selection'
 
 export type SessionStatus = 'working' | 'error' | 'confirm-danger'
 
@@ -969,6 +970,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (state.rewindingSessionIds.has(id)) return state
       endRendererHookSession(id)
       cancelPendingMessageWrites(id)
+      setAdvisorSelection(id, undefined)
       const filtered = state.sessions.filter((s) => s.id !== id)
       logPersistenceFailure('delete session', ipc.dbDeleteSession(id))
       // 会话没了，它的变更前快照就成了没人引用的孤儿文件 —— 一起回收，不然只增不减地吃磁盘

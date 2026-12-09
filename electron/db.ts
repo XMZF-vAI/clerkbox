@@ -19,10 +19,19 @@ import * as path from 'path'
 import { NEW_SESSION_TITLE, deriveSessionTitle as truncateSessionTitle } from '../src/lib/chat-row'
 import { forkHistoryVersion, forkMessageRows, makeForkMessageId, planSessionFork } from '../src/lib/session-fork'
 import { buildExcerpt, normalizeQuery, type MessageSearchHit } from '../src/lib/chat-search'
+import { parseBackgroundAgentNotices } from '../src/lib/command-task-notices'
 import { isSideSessionRow } from '../src/lib/selection-quote'
 import type { MessageRow } from '../src/types/ipc'
 
 type Row = Record<string, unknown>
+
+function searchableMessageText(row: Row): string {
+  const content = typeof row.content === 'string' ? row.content : ''
+  if (row.is_sub_agent_notice !== 1) return content
+  return parseBackgroundAgentNotices({ content, isSubAgentNotice: true }).workflows
+    .map(({ name, body }) => `${name}\n${body}`)
+    .join('\n')
+}
 
 // sql.js 的最小结构类型与动态加载：
 // - 不用 import 静态引入（该包只有 UMD/CJS，Electron CJS 与 vitest ESM 两种加载环境形态不同）
@@ -990,8 +999,7 @@ class SqliteChatStore implements ChatStore {
         ? this.queryDataRows('SELECT data FROM messages WHERE session_id = ? ORDER BY rowid', [sessionId])
         : this.queryDataRows('SELECT data FROM messages WHERE session_id = ? AND data LIKE ? ESCAPE ? ORDER BY rowid', [sessionId, likePattern, String.fromCharCode(92)])
       for (const row of rows) {
-        const content = typeof row.content === 'string' ? row.content : ''
-        const match = buildExcerpt(content, normalized)
+        const match = buildExcerpt(searchableMessageText(row), normalized)
         if (!match) continue
         hits.push({
           sessionId,
@@ -1355,8 +1363,7 @@ class JsonChatStore implements ChatStore {
       // 划词侧聊不是主对话：正文搜索不该把它当成可跳转的历史
       if (!sessionId || typeof session.archived_at === 'number' || isSideSessionRow(session)) continue
       for (const row of db.messages[sessionId] ?? []) {
-        const content = typeof row.content === 'string' ? row.content : ''
-        const match = buildExcerpt(content, normalized)
+        const match = buildExcerpt(searchableMessageText(row), normalized)
         if (!match) continue
         hits.push({
           sessionId,

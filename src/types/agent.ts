@@ -266,6 +266,7 @@ export interface ToolResult {
   toolCallId: string
   content: string
   isError?: boolean
+  advisor?: { providerId: string; modelId: string; totalTokens?: number }
   /** 视觉观测；协议层按 compat 翻译成 image block（OpenAI 侧展开为紧随其后的 user 图像消息） */
   images?: ToolResultImage[]
 }
@@ -600,9 +601,18 @@ export interface SubAgentUsage {
   durationMs: number
 }
 
+export interface SubAgentDispatch {
+  source: 'spawn_agent' | 'workflow' | 'send_message_to_agent'
+  parentRunId?: string
+  assistantMessageId?: string
+  toolCallId?: string
+  workflowRunId?: string
+  workflowStepKey?: string
+}
+
 // 子 agent 运行时状态
 export interface SubAgentRun {
-  id: string                 // 唯一 ID（spawn_agent 工具调用 ID）
+  id: string                 // 运行 ID，续聊时复用
   agentType: string          // agent 类型
   agentName: string          // 显示名
   prompt: string             // 派生时给子 agent 的任务指令
@@ -618,4 +628,6 @@ export interface SubAgentRun {
   usage?: SubAgentUsage
   /** 续聊代数：send_message_to_agent 唤醒已完成 run 时 +1（0=首轮） */
   continuations?: number
+  dispatch?: SubAgentDispatch
+  latestDispatch?: SubAgentDispatch
 }

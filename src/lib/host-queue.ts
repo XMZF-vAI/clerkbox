@@ -7,6 +7,8 @@
  * 必须成对下发。renderer 模式下这些调用整体跳过，不改本地路径的任何行为。
  */
 import { agentClient } from './agent-client'
+import { getAdvisorSelection } from './advisor-selection'
+import { isWebUIMode } from './ipc-client'
 import type { AgentCommand } from '../agent-core/protocol'
 import type { QueuedMessageItem } from '../stores/chat-store'
 
@@ -30,8 +32,12 @@ async function dispatch(cmd: AgentCommand): Promise<HostQueueResult> {
 }
 
 export const hostQueue = {
-  enqueue: (sessionId: string, item: QueuedMessageItem): Promise<HostQueueResult> =>
-    dispatch({ type: 'queue.enqueue', sessionId, item }),
+  enqueue: (sessionId: string, item: QueuedMessageItem): Promise<HostQueueResult> => {
+    return dispatch({
+      type: 'queue.enqueue', sessionId, item,
+      ...(!isWebUIMode ? { advisorSelection: getAdvisorSelection(sessionId) ?? null } : {}),
+    })
+  },
   remove: (sessionId: string, id: string): Promise<HostQueueResult> => dispatch({ type: 'queue.remove', sessionId, id }),
   /** 立即发送：id 指定要插队的那一条（宿主会先把它提到队首再中断当前轮） */
   flush: (sessionId: string, id?: string): Promise<HostQueueResult> => dispatch({ type: 'queue.flush', sessionId, id }),

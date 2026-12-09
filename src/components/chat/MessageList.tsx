@@ -5,7 +5,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import type { Message } from '../../types/agent'
 import { isRewindableUserMessage, lastRewindableTurnIndex } from '../../lib/rewind'
 import { clearMessageFocus, peekMessageFocus, subscribeMessageFocus } from '../../lib/message-focus'
-import { parseCommandTaskNotices, type CommandTaskNotice } from '../../lib/command-task-notices'
+import { parseBackgroundAgentNotices, type CommandTaskNotice } from '../../lib/command-task-notices'
 import { CommandTaskNoticesContext } from '../../lib/command-tasks'
 import MessageItem from './MessageItem'
 import { AssistantTurnStream } from './AssistantTurnStream'
@@ -96,13 +96,9 @@ export function groupIntoTurns(messages: Message[]): Turn[] {
       turns.push({ userMsg: msg, aiMessages: [], turnId: msg.id })
       continue
     }
-    // 后台子代理完成通知 —— 时间线上的孤立横条：不结束当前轮、不参与折叠，
-    // 后续 AI 消息仍归属原轮（与「正在压缩」占位同一模式）。
-    // 它虽是 user 角色（要进模型上下文），但绝不能按 user 消息切轮——
-    // 否则每条通知都把进行中的工作拦腰截断，折叠头会出现在莫名其妙的位置。
+    // 子 Agent 和命令在各自的卡片更新，只有工作流通知单独占一行。
     if (msg.isSubAgentNotice) {
-      if (parseCommandTaskNotices(msg).inlineOnly) continue
-      turns.push({ userMsg: msg, aiMessages: [], turnId: msg.id })
+      if (parseBackgroundAgentNotices(msg).workflows.length) turns.push({ userMsg: msg, aiMessages: [], turnId: msg.id })
       continue
     }
     if (msg.role === 'user') {
@@ -287,7 +283,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
     const tasks = new Map<string, CommandTaskNotice>()
     for (const message of messages) {
       if (!message.isSubAgentNotice) continue
-      for (const task of parseCommandTaskNotices(message).tasks) tasks.set(task.id, task)
+      for (const task of parseBackgroundAgentNotices(message).tasks) tasks.set(task.id, task)
     }
     return tasks
   }, [messages])

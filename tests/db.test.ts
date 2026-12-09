@@ -516,6 +516,27 @@ describe('对话正文搜索（两种引擎同口径）', () => {
     expect(await store.searchMessages('归档')).toEqual([])
   })
 
+  it.each(['sqlite', 'json'] as const)('%s：后台通知只让界面可见的工作流内容参与搜索', async (kind) => {
+    const store = await seed(kind)
+    await store.addMessage({
+      id: 'mixed-notice',
+      session_id: 's1',
+      role: 'user',
+      is_sub_agent_notice: 1,
+      content: [
+        '<background-agent-notifications>',
+        '<subagent-notification agentId="child" agent="worker" type="explore" status="completed">后台子任务正文</subagent-notification>',
+        '<workflow-notification runId="wf" name="验证" status="completed">工作流验证结束</workflow-notification>',
+        '</background-agent-notifications>',
+      ].join('\n'),
+      timestamp: 14,
+    })
+    expect(await store.searchMessages('后台子任务正文')).toEqual([])
+    const hits = await store.searchMessages('工作流验证结束')
+    expect(hits.map(({ messageId }) => messageId)).toEqual(['mixed-notice'])
+    expect(hits[0]?.excerpt).not.toContain('后台子任务正文')
+  })
+
   it.each(['sqlite', 'json'] as const)('%s：空查询不扫库，limit 生效', async (kind) => {
     const store = await seed(kind)
     expect(await store.searchMessages('   ')).toEqual([])

@@ -563,6 +563,8 @@ contextBridge.exposeInMainWorld('clerkbox', {
   workspaceListWslDistros: (): Promise<string[]> =>
     ipcRenderer.invoke('workspaceListWslDistros'),
   workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
+  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
+    ipcRenderer.invoke('workspaceIsLocalSession', sessionId),
     ipcRenderer.invoke('workspaceProbeHostKey', target),
   workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
     ipcRenderer.invoke('workspaceAuthorizeTarget', target),
