@@ -3,8 +3,8 @@ import { persist } from 'zustand/middleware'
 import { ipc, isWebUIMode } from '../lib/ipc-client'
 import { isCloudRemoteMode } from '../remote/browser'
 import { sharedStorage } from '../lib/shared-storage'
-import { defaultJouleModelId, mergeJouleModels } from '../lib/joule-models'
-import { useSettingsStore } from './settings-store'
+import { canSelectJouleModel, defaultJouleModelId, mergeJouleModels } from '../lib/joule-models'
+import { pendingProviderApiKeyHydration, useSettingsStore } from './settings-store'
 import type { ModelProvider, ProviderModel } from '../types/agent'
 import type {
   JouleDesktop,
@@ -79,8 +79,6 @@ const errMsg = (error: unknown): string => (error instanceof Error ? error.messa
 
 let unsubscribeState: (() => void) | null = null
 let activateWhenReady = false
-let fellBackFromJoule = false
-let fallbackJouleModelId: string | undefined
 let syncingModels = false
 
 function jouleProviderFrom(models: ProviderModel[], key: string): ModelProvider {
@@ -140,7 +138,7 @@ function maybeActivateJoule(): void {
     return
   }
   const account = useJouleStore.getState()
-  if (!account.plan) return
+  if (!canSelectJouleModel(account)) return
   const provider = settings.providers.find((item) => item.id === JOULE_PROVIDER_ID)
   const modelId = defaultJouleModelId(provider?.models ?? [])
   if (!modelId) return
@@ -148,46 +146,31 @@ function maybeActivateJoule(): void {
   activateWhenReady = false
 }
 
-/** 订阅过期：当前若停在 Joule，回落到第一个有模型的自定义供应商，并提示一次。 */
-function handleStatusTransition(previous: JouleStatus, next: JouleStatus): void {
-  if (next === 'expired' && previous !== 'expired') {
-    const settings = useSettingsStore.getState()
-    if (settings.activeProviderId !== JOULE_PROVIDER_ID) return
-    fallbackJouleModelId = settings.activeModelId
-    const fallback = settings.providers.find((p) => p.id !== JOULE_PROVIDER_ID && p.models.length > 0)
-    if (fallback) {
-      settings.activateModel(fallback.id, fallback.models[0].id)
-      fellBackFromJoule = true
-      useJouleStore.setState({ notice: 'joule.noticeExpiredFallback' })
-    } else {
-      useSettingsStore.setState({
-        model: '',
-        baseUrl: '',
-        apiKey: '',
-        activeProviderId: undefined,
-        activeModelId: undefined,
-      })
-      fellBackFromJoule = true
-      useJouleStore.setState({ notice: 'joule.noticeNoModel' })
+function reconcileModelSelection(models?: JouleModel[]): void {
+  const account = useJouleStore.getState()
+  const now = Date.now()
+  const unlocked = canSelectJouleModel(account, now)
+  const settings = useSettingsStore.getState()
+  const expired = account.status === 'expired' || (account.subscription != null && account.subscription.expiresAt <= now)
+  // A stale startup snapshot can arrive before the signed-in account details.
+  const confirmedUnavailable = expired || !account.stale || account.status === 'needs_reauth' || account.status === 'unlinked'
+  if (!unlocked && confirmedUnavailable && settings.activeProviderId === JOULE_PROVIDER_ID) {
+    const pendingKeys = pendingProviderApiKeyHydration()
+    if (pendingKeys) {
+      void pendingKeys.then(() => reconcileModelSelection(useJouleStore.getState() === account ? models : undefined))
+      return
     }
-    return
+    const restored = settings.restoreCustomModel()
+    if (expired) useJouleStore.setState({ notice: restored ? 'joule.noticeExpiredFallback' : 'joule.noticeNoModel' })
   }
 
-  if (previous === 'expired' && next === 'connected' && fellBackFromJoule) {
-    const account = useJouleStore.getState()
-    const provider = useSettingsStore.getState().providers.find((item) => item.id === JOULE_PROVIDER_ID)
-    const modelId = defaultJouleModelId(provider?.models ?? [], fallbackJouleModelId)
-    if (account.plan && modelId) {
-      useSettingsStore.getState().activateModel(JOULE_PROVIDER_ID, modelId)
-      fellBackFromJoule = false
-      fallbackJouleModelId = undefined
-    }
-  }
+  if (models) syncModelsFromSnapshot(models)
+  if (unlocked && account.notice) useJouleStore.setState({ notice: null })
+  maybeActivateJoule()
 }
 
 function applySnapshot(snapshot: JouleStateSnapshot | null | undefined): void {
   if (!snapshot) return
-  const previous = useJouleStore.getState().status
   const login = snapshot.login
   useJouleStore.setState({
     status: snapshot.status,
@@ -205,9 +188,7 @@ function applySnapshot(snapshot: JouleStateSnapshot | null | undefined): void {
     loginExpiresAt: login ? login.expiresAt : null,
     verificationUri: login ? login.verificationUri : null,
   })
-  if (snapshot.models) syncModelsFromSnapshot(snapshot.models)
-  if (previous !== snapshot.status) handleStatusTransition(previous, snapshot.status)
-  maybeActivateJoule()
+  reconcileModelSelection(snapshot.models)
 }
 
 export const useJouleStore = create<JouleStoreState>()(
@@ -253,11 +234,11 @@ export const useJouleStore = create<JouleStoreState>()(
           }
           const settings = useSettingsStore.getState()
           const existingModels = settings.providers.find((item) => item.id === JOULE_PROVIDER_ID)?.models ?? []
-          const models = mergeJouleModels(existingModels, result.models ?? [])
+          const models = !result.account && result.models ? mergeJouleModels(existingModels, result.models) : existingModels
           if (!settings.model) activateWhenReady = true
           settings.upsertProvider({ ...jouleProviderFrom(models, result.key || ''), ...(isCloudRemoteMode() ? { apiKeyConfigured: true } : {}) })
           if (result.account) {
-            applySnapshot(result.account)
+            applySnapshot({ ...result.account, models: result.account.models ?? result.models })
           } else {
             set({ status: 'connected', stale: true })
           }
@@ -283,10 +264,11 @@ export const useJouleStore = create<JouleStoreState>()(
         } catch (error) {
           console.error('[joule-store] logout failed:', error)
         }
-        useSettingsStore.getState().removeProvider(JOULE_PROVIDER_ID)
+        await pendingProviderApiKeyHydration()
+        const settings = useSettingsStore.getState()
+        if (settings.activeProviderId === JOULE_PROVIDER_ID) settings.restoreCustomModel()
+        settings.removeProvider(JOULE_PROVIDER_ID)
         activateWhenReady = false
-        fellBackFromJoule = false
-        fallbackJouleModelId = undefined
         set({ ...emptyAccount, notice: null, loggingIn: false, userCode: null, loginExpiresAt: null, verificationUri: null })
       },
 

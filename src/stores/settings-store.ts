@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { AppSettings, ApiCompat, CustomModel, ModelProvider, ProviderModel } from '../types/agent'
 import { normalizeEffort } from '../types/agent'
-import { guessApiCompat, guessPresetByBaseUrl, fallbackNameFromBaseUrl } from '../lib/provider-catalog'
+import { guessApiCompat, guessPresetByBaseUrl, fallbackNameFromBaseUrl, isUsableCustomProvider } from '../lib/provider-catalog'
 import { ipc } from '../lib/ipc-client'
 import { sharedStorage } from '../lib/shared-storage'
 import { sanitizeShortcutOverrides } from '../lib/shortcuts'
@@ -13,7 +13,13 @@ import {
   type PermissionRule,
 } from '../lib/permission-rules'
 
+interface ModelSelection {
+  providerId: string
+  modelId: string
+}
+
 interface SettingsState extends AppSettings {
+  lastCustomModel?: ModelSelection
   showSettings: boolean
   /** 一次性 transient 标记：侧边栏账户入口等点击后，SettingsPage 挂载时定位到指定 tab（不持久化，消费即清空） */
   pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent'
@@ -28,7 +34,8 @@ interface SettingsState extends AppSettings {
   /** 从提供商移除单个模型 */
   removeProviderModel: (providerId: string, modelId: string) => void
   /** 设为当前生效：把该提供商的连接信息 + 模型写入派生字段 */
-  activateModel: (providerId: string, modelId: string) => void
+  activateModel: (providerId: string, modelId: string, options?: { temporary?: boolean }) => void
+  restoreCustomModel: () => boolean
   /** 新增/覆盖一条项目级权限规则（纯函数 upsert，不 mutate 原数组） */
   upsertPermissionRule: (rule: PermissionRule) => void
   /** 删除一条项目级权限规则 */
@@ -85,6 +92,11 @@ export async function flushProviderApiKeyWrites(): Promise<void> {
 }
 let credentialStorageReady = false
 let credentialHydrationEpoch = 0
+let credentialHydration: Promise<void> | undefined
+
+export function pendingProviderApiKeyHydration(): Promise<void> | undefined {
+  return credentialHydration
+}
 
 /** Serialize credential writes per provider so rapid input cannot persist out of order. */
 function queueApiKeyWrite(providerId: string, apiKey: string): Promise<void> {
@@ -101,7 +113,7 @@ function queueApiKeyWrite(providerId: string, apiKey: string): Promise<void> {
 }
 
 /** 把提供商 + 模型的连接信息写入生效（派生）字段 */
-const applyActive = (p: ModelProvider, modelId: string) => {
+const applyActive = (p: ModelProvider, modelId: string, temporary = false) => {
   const model = p.models.find((m) => m.id === modelId)
   const base = {
     model: modelId,
@@ -111,6 +123,7 @@ const applyActive = (p: ModelProvider, modelId: string) => {
     directFetch: p.directFetch ?? false,
     activeProviderId: p.id,
     activeModelId: modelId,
+    ...(!temporary && p.id !== 'joule' && model ? { lastCustomModel: { providerId: p.id, modelId } } : {}),
     // 模型级高级参数 → 同步到全局生效字段（未配置则保留全局默认）
     temperature: model?.temperature ?? defaultSettings.temperature,
     maxInputTokens: model?.maxInputTokens ?? defaultSettings.maxInputTokens,
@@ -151,13 +164,14 @@ export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
       ...defaultSettings,
+      lastCustomModel: undefined,
       showSettings: false,
       pendingSettingsTab: undefined,
       updateSettings: (partial) => set((state) => ({ ...state, ...partial })),
       resetSettings: () => {
         credentialHydrationEpoch += 1
         const providerIds = get().providers.map((provider) => provider.id)
-        set({ ...defaultSettings, showSettings: false })
+        set({ ...defaultSettings, lastCustomModel: undefined, showSettings: false })
         for (const id of providerIds) {
           void queueApiKeyWrite(id, '').catch((error) => console.error('[settings-store] remove API key failed:', error))
         }
@@ -225,9 +239,30 @@ export const useSettingsStore = create<SettingsState>()(
         if (p) get().upsertProvider({ ...p, models: p.models.filter((m) => m.id !== modelId) })
       },
 
-      activateModel: (providerId, modelId) => {
-        const p = get().providers.find((x) => x.id === providerId)
-        if (p) set(applyActive(p, modelId))
+      activateModel: (providerId, modelId, { temporary } = {}) => {
+        const state = get()
+        const p = state.providers.find((x) => x.id === providerId)
+        if (!p) return
+        const previous = state.providers.find((x) => x.id === state.activeProviderId && x.id !== 'joule')
+        const previousModelId = state.activeModelId
+        const rememberPrevious = !state.lastCustomModel && !temporary && p.id === 'joule' && previousModelId
+          && previous?.models.some((model) => model.id === previousModelId)
+        set({
+          ...(rememberPrevious && previous ? { lastCustomModel: { providerId: previous.id, modelId: previousModelId } } : {}),
+          ...applyActive(p, modelId, temporary),
+        })
+      },
+
+      restoreCustomModel: () => {
+        const state = get()
+        const providers = state.providers.filter(isUsableCustomProvider)
+        const preferred = state.lastCustomModel
+        const provider = providers.find((item) => item.id === preferred?.providerId)
+        const next = provider && preferred && provider.models.some((model) => model.id === preferred.modelId)
+          ? { provider, modelId: preferred.modelId }
+          : firstAvailable(providers)
+        set(next ? applyActive(next.provider, next.modelId) : clearActive())
+        return next !== null
       },
 
       upsertPermissionRule: (rule) => set((state) => ({
@@ -260,11 +295,11 @@ export const useSettingsStore = create<SettingsState>()(
       },
       // 旧版本没有 maxInputTokens 时补默认，避免 undefined 贯穿运行时
       merge: (persisted, current) => {
-        const { permissionMode: _legacyMode, ...pRaw } = (persisted ?? {}) as Partial<AppSettings> & { permissionMode?: string }
-        const p = pRaw as Partial<AppSettings>
+        const { permissionMode: _legacyMode, ...p } = (persisted ?? {}) as Partial<AppSettings & Pick<SettingsState, 'lastCustomModel'>> & { permissionMode?: string }
         return {
           ...current,
           ...p,
+          lastCustomModel: p.lastCustomModel,
           maxInputTokens: p.maxInputTokens ?? defaultSettings.maxInputTokens,
           maxTokens: p.maxTokens ?? defaultSettings.maxTokens,
           temperature: p.temperature ?? defaultSettings.temperature,
@@ -392,7 +427,15 @@ export function migrateProvidersIfNeeded() {
 }
 
 /** Restore encrypted provider credentials after Zustand hydrates non-secret settings. */
-export async function hydrateProviderApiKeys(): Promise<void> {
+export function hydrateProviderApiKeys(): Promise<void> {
+  const pending = loadProviderApiKeys().finally(() => {
+    if (credentialHydration === pending) credentialHydration = undefined
+  })
+  credentialHydration = pending
+  return pending
+}
+
+async function loadProviderApiKeys(): Promise<void> {
   const state = useSettingsStore.getState()
   const revisionSnapshot = new Map(apiKeyRevisions)
   const hydrationEpoch = credentialHydrationEpoch

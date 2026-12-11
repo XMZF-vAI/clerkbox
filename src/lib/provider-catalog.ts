@@ -1,4 +1,4 @@
-import type { ApiCompat, ReasoningEffort, ThinkingStyle } from '../types/agent'
+import type { ApiCompat, ModelProvider, ReasoningEffort, ThinkingStyle } from '../types/agent'
 import { DEFAULT_THINKING_STYLE } from '../types/agent'
 
 /**
@@ -411,6 +411,17 @@ export function requiresApiKey(baseUrl: string, presetId?: string): boolean {
   const preset = getPreset(presetId)
   if (preset?.requiresKey === false) return false
   return !isLocalEndpoint(baseUrl)
+}
+
+export function isUsableCustomProvider(provider: ModelProvider): boolean {
+  if (provider.id === 'joule' || !provider.models.length) return false
+  try {
+    const { protocol } = new URL(provider.baseUrl)
+    return (protocol === 'https:' || protocol === 'http:')
+      && (!!provider.apiKey.trim() || provider.apiKeyConfigured === true || !requiresApiKey(provider.baseUrl, provider.presetId))
+  } catch {
+    return false
+  }
 }
 
 /** 判断 baseUrl 是否指向本机 */

@@ -23,7 +23,7 @@ vi.mock('../src/lib/ipc-client', () => ({
 }))
 
 import { useJouleStore } from '../src/stores/joule-store'
-import { useSettingsStore } from '../src/stores/settings-store'
+import { hydrateProviderApiKeys, useSettingsStore } from '../src/stores/settings-store'
 
 const DEEPSEEK_FLASH = 'deepseek-v4.1-flash'
 const catalog: JouleModel[] = ['other-model', DEEPSEEK_FLASH].map((id) => ({
@@ -105,7 +105,7 @@ describe('Joule default activation', () => {
     expect(useSettingsStore.getState().model).toBe('other-model')
   })
 
-  it('restores the previously selected Joule model after automatic subscription fallback', async () => {
+  it('keeps the custom fallback selected when the Joule subscription renews', async () => {
     useSettingsStore.getState().upsertProvider(provider())
     useSettingsStore.getState().upsertProvider(provider('custom'))
     useSettingsStore.getState().activateModel('joule', 'other-model')
@@ -114,6 +114,76 @@ describe('Joule default activation', () => {
     expect(useSettingsStore.getState().activeProviderId).toBe('custom')
     h.refresh.mockResolvedValue(account())
     await useJouleStore.getState().refresh()
-    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'joule', model: 'other-model' })
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'custom', model: 'other-model' })
+  })
+
+  it.each([
+    { status: 'expired', plan: null, subscription: null, models: [] },
+    { status: 'connected', plan: null, subscription: null, models: [] },
+    { subscription: { tier: 'pro', label: 'Pro', expiresAt: 0 } },
+  ] satisfies Partial<JouleStateSnapshot>[])('restores the previously selected custom model when Joule becomes unavailable (%j)', async (overrides) => {
+    const settings = useSettingsStore.getState()
+    settings.upsertProvider(provider('first-custom'))
+    settings.upsertProvider(provider('preferred-custom'))
+    settings.upsertProvider(provider())
+    settings.activateModel('preferred-custom', DEEPSEEK_FLASH)
+    settings.activateModel('joule', 'other-model')
+    h.refresh.mockResolvedValue(account(overrides))
+    await useJouleStore.getState().refresh()
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'preferred-custom', model: DEEPSEEK_FLASH })
+  })
+
+  it('chooses the first usable custom model if the previous custom model was removed', async () => {
+    const settings = useSettingsStore.getState()
+    settings.upsertProvider({ ...provider('missing-key'), apiKey: '' })
+    settings.upsertProvider({ ...provider('local'), baseUrl: 'http://localhost:11434/v1', apiKey: '' })
+    settings.upsertProvider(provider('previous-custom'))
+    settings.upsertProvider(provider())
+    settings.activateModel('previous-custom', DEEPSEEK_FLASH)
+    settings.activateModel('joule', 'other-model')
+    settings.removeProviderModel('previous-custom', DEEPSEEK_FLASH)
+    h.refresh.mockResolvedValue(account({ status: 'expired', plan: null, subscription: null }))
+    await useJouleStore.getState().refresh()
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'local', model: 'other-model' })
+  })
+
+  it('waits for stored custom credentials before falling back on startup', async () => {
+    const settings = useSettingsStore.getState()
+    settings.upsertProvider({ ...provider('custom'), apiKey: '' })
+    settings.upsertProvider(provider())
+    settings.activateModel('joule', 'other-model')
+    let completeKeyLoad!: (keys: Record<string, string>) => void
+    h.loadKeys.mockReturnValueOnce(new Promise((resolve) => { completeKeyLoad = resolve }))
+    const hydrate = hydrateProviderApiKeys()
+    h.refresh.mockResolvedValue(account({ status: 'expired', plan: null, subscription: null }))
+    await useJouleStore.getState().refresh()
+    expect(useSettingsStore.getState().activeProviderId).toBe('joule')
+    completeKeyLoad({ custom: 'stored-key', joule: 'test-key' })
+    await hydrate
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'custom', apiKey: 'stored-key' })
+  })
+
+  it('clears the active model when an expired Joule subscription has no usable alternative', async () => {
+    const settings = useSettingsStore.getState()
+    settings.upsertProvider({ ...provider('missing-key'), apiKey: '' })
+    settings.upsertProvider(provider())
+    settings.activateModel('joule', 'other-model')
+    h.refresh.mockResolvedValue(account({ status: 'expired', plan: null, subscription: null }))
+    await useJouleStore.getState().refresh()
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: undefined, model: '', baseUrl: '', apiKey: '' })
+    expect(useJouleStore.getState().notice).toBe('joule.noticeNoModel')
+  })
+
+  it('preserves a different model explicitly chosen before renewal', async () => {
+    const settings = useSettingsStore.getState()
+    settings.upsertProvider(provider('custom'))
+    settings.upsertProvider(provider())
+    settings.activateModel('joule', 'other-model')
+    h.refresh.mockResolvedValue(account({ status: 'expired', plan: null, subscription: null }))
+    await useJouleStore.getState().refresh()
+    settings.activateModel('custom', DEEPSEEK_FLASH)
+    h.refresh.mockResolvedValue(account())
+    await useJouleStore.getState().refresh()
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'custom', model: DEEPSEEK_FLASH })
   })
 })

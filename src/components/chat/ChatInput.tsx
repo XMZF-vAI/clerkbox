@@ -8,6 +8,7 @@ import VoiceInputButton from './VoiceInputButton'
 import CommandTaskTray from './CommandTaskTray'
 import { useJouleStore } from '../../stores/joule-store'
 import { canSelectJouleModel } from '../../lib/joule-models'
+import { isUsableCustomProvider } from '../../lib/provider-catalog'
 import { useChatStore, EMPTY_CHAT_DRAFT, hasChatDraft, type QueuedMessageItem } from '../../stores/chat-store'
 import { useSkillsStore } from '../../stores/skills-store'
 import { useMcpStore } from '../../stores/mcp-store'
@@ -17,7 +18,7 @@ import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import JOULE_MARK from '../../assets/joule-mark.png'
 import { HARNESS_MODE_METAS, normalizeHarnessMode } from '../../lib/harness-modes'
 import { isMacPlatform } from '../../lib/commands'
-import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode, HarnessMode } from '../../types/agent'
+import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode, HarnessMode, ModelProvider } from '../../types/agent'
 import type { FileEntry, WebUICapabilities } from '../../types/ipc'
 import ConfirmDialog from '../ui/ConfirmDialog'
 import ClerkBoxMascot, { type ClerkBoxMood } from '../ui/ClerkBoxMascot'
@@ -329,6 +330,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const jouleNotice = useJouleStore((s) => s.notice)
   const dismissJouleNotice = useJouleStore((s) => s.dismissNotice)
   const jouleUnlocked = canSelectJouleModel({ plan: joulePlan, subscription: jouleSubscription, status: jouleStatus })
+  const jouleSignedIn = jouleStatus === 'connected' || jouleStatus === 'expired'
   const { sessions, createSession, updateSessionWorkingDir, setSessionHarnessMode, recentsFolders, pushRecentFolder } = useChatStore(
     useShallow((s) => ({
       sessions: s.sessions,
@@ -1239,6 +1241,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     .sort((a, b) => (a.id === 'joule' ? -1 : b.id === 'joule' ? 1 : 0))
   const jouleProvider = providersWithModels.find((p) => p.id === 'joule')
   const customProviders = providersWithModels.filter((p) => p.id !== 'joule')
+  const availableCustomProviders = customProviders.filter(isUsableCustomProvider)
+  const showCustomModelsFirst = jouleSignedIn && !jouleUnlocked && availableCustomProviders.length > 0
   const menuProvider = customProviders.find((p) => p.id === modelMenuLevel)
   const advisorProviders = showAdvisor ? providersWithModels.filter((provider) => canUseAdvisorProvider(provider, jouleUnlocked)) : []
   const advisorProvider = advisorProviders.find((provider) => provider.id === advisorSelection?.providerId)
@@ -1248,6 +1252,33 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const advisorOptionClass = `md-focus flex min-h-11 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-start text-ui-xs transition-colors ${
     vibe ? 'hover:bg-white/15 aria-pressed:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh aria-pressed:bg-dark-surfaceContainer'
   }`
+
+  const renderModelRows = (provider: ModelProvider) => provider.models.filter((model) => model.id.trim()).map((model) => {
+    const active = provider.id === settings.activeProviderId && model.id === settings.activeModelId
+    return (
+      <button
+        type="button"
+        key={model.id}
+        onClick={() => handleSelectModel(provider.id, model.id)}
+        aria-current={active || undefined}
+        className={`md-focus w-full text-left px-3 py-2 max-md:min-h-11 max-md:py-3 transition-colors ${
+          active
+            ? vibe ? 'text-md-primary bg-md-primary/10' : 'text-md-primary bg-md-primary/5'
+            : vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
+        }`}
+      >
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs max-md:text-[15px] font-medium truncate flex-1">{model.label || model.id}</span>
+          {active && <Check size={12} aria-hidden className="shrink-0" />}
+        </div>
+        {model.label && model.label !== model.id && (
+          <div className={`text-[10px] max-md:text-xs truncate mt-0.5 ${active ? 'text-md-primary/70' : vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/70'}`}>
+            {model.id}
+          </div>
+        )}
+      </button>
+    )
+  })
 
   const isWelcome = variant === 'welcome'
 
@@ -2297,109 +2328,90 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   )}
 
                   {modelMenuLevel === 'root' && (
-                    jouleProvider ? (
-                      <>
-                        <div className={`sticky top-0 z-10 w-full flex items-center gap-1.5 px-3 py-1.5 max-md:py-3 text-[10px] max-md:text-xs font-semibold uppercase tracking-wide backdrop-blur-sm ${
-                          vibe ? 'text-white/60 bg-black/25' : 'text-dark-onSurfaceVariant/70 bg-dark-surfaceContainerHighest/95'
-                        }`}>
-                          <img src={JOULE_MARK} alt="" className="w-4 h-4 rounded-[4px] flex-shrink-0" />
-                          <span className="truncate flex-1 text-left">Joule</span>
-                          <span className={`px-1.5 py-px rounded text-[9px] normal-case font-medium flex-shrink-0 ${
-                            jouleUnlocked
-                              ? 'bg-md-primary/15 text-md-primary'
-                              : 'bg-md-error/15 text-md-error'
+                    <>
+                      {jouleUnlocked && (
+                        <>
+                          <div className={`sticky top-0 z-10 flex items-center gap-1.5 px-3 py-1.5 max-md:py-3 text-ui-xs font-semibold backdrop-blur-sm ${
+                            vibe ? 'text-white/70 bg-black/25' : 'text-dark-onSurfaceVariant bg-dark-surfaceContainerHighest/95'
                           }`}>
-                            {jouleUnlocked ? (joulePlan?.label ?? t('joule.statusConnected')) : t('joule.modelsLocked')}
-                          </span>
-                        </div>
-                        {jouleProvider.models.length === 0 ? (
-                          <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
-                            {t('common.loading')}
+                            <img src={JOULE_MARK} alt="" className="h-4 w-4 shrink-0 rounded-md3-xs" />
+                            <span className="flex-1 truncate">Joule</span>
+                            <span className="shrink-0 text-md-primary">{joulePlan?.label ?? t('joule.statusConnected')}</span>
                           </div>
-                        ) : jouleProvider.models.map((m) => {
-                          const active = settings.activeProviderId === 'joule' && settings.activeModelId === m.id
-                          return (
-                            <button
-                              type="button"
-                              key={m.id}
-                              onClick={() => handleSelectModel('joule', m.id)}
-                              disabled={!jouleUnlocked}
-                              aria-current={active || undefined}
-                              title={jouleUnlocked ? undefined : t('joule.modelsLocked')}
-                              className={`w-full text-left pl-5 pr-3 py-2 max-md:py-3.5 transition-colors ${
-                                !jouleUnlocked
-                                  ? 'opacity-45 cursor-not-allowed'
-                                  : active
-                                    ? vibe ? 'text-md-primary bg-md-primary/10' : 'text-md-primary bg-md-primary/5'
-                                    : vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
-                              }`}
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-xs max-md:text-[15px] font-medium truncate flex-1">{m.label || m.id}</span>
-                                {!jouleUnlocked && <Lock size={11} className="flex-shrink-0 opacity-70" />}
-                                {active && jouleUnlocked && <Check size={12} className="flex-shrink-0" />}
-                              </div>
-                              {m.label && (
-                                <div className={`text-[10px] max-md:text-xs truncate mt-0.5 ${active ? 'text-md-primary/70' : vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/70'}`}>
-                                  {m.id}
-                                </div>
-                              )}
-                            </button>
-                          )
-                        })}
-                        {!jouleUnlocked && (
-                          <button
-                            type="button"
-                            onClick={openJouleSubscribe}
-                            className={`w-full flex items-center gap-2 pl-5 pr-3 py-2 max-md:py-3.5 text-xs max-md:text-sm font-medium transition-colors ${
-                              vibe ? 'text-md-primary hover:bg-white/10' : 'text-md-primary hover:bg-md-primary/10'
-                            }`}
-                          >
-                            <Lock size={12} /> {t('joule.viewSubscription')}
-                          </button>
-                        )}
-                        <div className={`my-1 border-t ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`} />
-                        <button
-                          type="button"
-                          onClick={() => setModelMenuLevel('providers')}
-                          className={`w-full flex items-center gap-2 px-3 py-2 max-md:py-3.5 text-xs max-md:text-sm transition-colors ${
-                            vibe ? 'text-dark-onSurface hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
-                          }`}
-                        >
-                          <Layers size={13} className="opacity-70" />
-                          <span className="flex-1 text-left">{t('joule.customModels')}</span>
-                          <span className={`text-[10px] ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/60'}`}>{customProviders.length}</span>
-                          <ChevronRight size={13} className="opacity-50" />
-                        </button>
-                      </>
-                    ) : (
-                      <>
+                          {jouleProvider ? renderModelRows(jouleProvider) : (
+                            <p className="px-3 py-3 text-ui-xs opacity-70">{t('common.loading')}</p>
+                          )}
+                        </>
+                      )}
+                      {!jouleSignedIn && !jouleUnlocked && (
                         <button
                           type="button"
                           onClick={openJouleAccount}
-                          className={`w-full flex items-center gap-2 px-3 py-2.5 max-md:py-3.5 text-xs max-md:text-sm transition-colors ${
-                            vibe ? 'text-md-primary hover:bg-white/10' : 'text-md-primary hover:bg-md-primary/10'
+                          className={`md-focus flex w-full items-center gap-2 px-3 py-2.5 text-start text-ui-xs text-md-primary transition-colors max-md:min-h-11 max-md:text-ui-sm ${
+                            vibe ? 'hover:bg-white/10' : 'hover:bg-md-primary/10'
                           }`}
                         >
-                          <img src={JOULE_MARK} alt="" className="w-5 h-5 rounded-md3-xs flex-shrink-0" />
-                          <span className="flex-1 text-left">{t('joule.loginToJoule')}</span>
-                          <ChevronRight size={13} className="opacity-50" />
+                          <img src={JOULE_MARK} alt="" className="h-5 w-5 shrink-0 rounded-md3-xs" />
+                          <span className="min-w-0 flex-1">{t('joule.loginToJoule')}</span>
+                          <ChevronRight size={13} aria-hidden className="shrink-0 opacity-50" />
                         </button>
-                        <div className={`my-1 border-t ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`} />
-                        <button
-                          type="button"
-                          onClick={() => setModelMenuLevel('providers')}
-                          className={`w-full flex items-center gap-2 px-3 py-2 max-md:py-3.5 text-xs max-md:text-sm transition-colors ${
-                            vibe ? 'text-dark-onSurface hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
-                          }`}
-                        >
-                          <Layers size={13} className="opacity-70" />
-                          <span className="flex-1 text-left">{t('joule.customModels')}</span>
-                          <span className={`text-[10px] ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/60'}`}>{customProviders.length}</span>
-                          <ChevronRight size={13} className="opacity-50" />
-                        </button>
-                      </>
-                    )
+                      )}
+                      {showCustomModelsFirst && (
+                        <>
+                          {availableCustomProviders.map((provider) => (
+                            <div key={provider.id} role="group" aria-label={provider.name}>
+                              <div className={`truncate px-3 pb-1 pt-2 text-ui-xs font-medium ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`} title={provider.name}>
+                                {provider.name}
+                              </div>
+                              {renderModelRows(provider)}
+                            </div>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={manageProviders}
+                            className={`md-focus flex w-full items-center gap-2 px-3 py-2 text-start text-ui-xs transition-colors max-md:min-h-11 ${
+                              vibe ? 'text-white/75 hover:bg-white/10' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
+                            }`}
+                          >
+                            <Settings2 size={13} aria-hidden className="shrink-0" />
+                            {t('joule.manageProviders')}
+                          </button>
+                        </>
+                      )}
+                      {jouleSignedIn && !jouleUnlocked && (
+                        <div className="p-2">
+                          <button
+                            type="button"
+                            onClick={openJouleSubscribe}
+                            className={`md-focus flex w-full items-center gap-2 rounded-md3-sm border px-2.5 text-start text-ui-xs transition-colors max-md:min-h-11 ${
+                              showCustomModelsFirst ? 'min-h-9 py-1.5' : 'min-h-12 py-2 font-medium'
+                            } ${vibe ? 'border-white/15 bg-white/5 hover:bg-white/10' : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainer hover:bg-md-primary/10'}`}
+                          >
+                            <img src={JOULE_MARK} alt="" className="h-4 w-4 shrink-0 rounded-md3-xs" />
+                            <span className="min-w-0 flex-1">Joule</span>
+                            <span className="min-w-0 text-end text-md-primary">{t('joule.viewSubscription')}</span>
+                            <ChevronRight size={13} aria-hidden className="shrink-0 text-md-primary" />
+                          </button>
+                        </div>
+                      )}
+                      {!showCustomModelsFirst && (
+                        <>
+                          <div className={`my-1 border-t ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`} />
+                          <button
+                            type="button"
+                            onClick={() => setModelMenuLevel('providers')}
+                            className={`md-focus flex w-full items-center gap-2 px-3 py-2 text-start text-ui-xs transition-colors max-md:min-h-11 max-md:text-ui-sm ${
+                              vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
+                            }`}
+                          >
+                            <Layers size={13} aria-hidden className="shrink-0 opacity-70" />
+                            <span className="min-w-0 flex-1">{t('joule.customModels')}</span>
+                            <span className="text-[10px] opacity-60">{customProviders.length}</span>
+                            <ChevronRight size={13} aria-hidden className="shrink-0 opacity-50" />
+                          </button>
+                        </>
+                      )}
+                    </>
                   )}
 
                   {modelMenuLevel === 'providers' && (
@@ -2455,36 +2467,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   )}
 
                   {modelMenuLevel !== 'overview' && modelMenuLevel !== 'root' && modelMenuLevel !== 'providers' && modelMenuLevel !== ADVISOR_MENU && (
-                    !menuProvider ? (
+                    menuProvider ? renderModelRows(menuProvider) : (
                       <div className={`px-3 py-3 text-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'}`}>
                         {t('chat.noModels')}
                       </div>
-                    ) : menuProvider.models.map((m) => {
-                      const active = menuProvider.id === settings.activeProviderId && m.id === settings.activeModelId
-                      return (
-                        <button
-                          type="button"
-                          key={m.id}
-                          onClick={() => handleSelectModel(menuProvider.id, m.id)}
-                          aria-current={active || undefined}
-                          className={`md-focus w-full text-left px-3 py-2 max-md:py-3.5 transition-colors ${
-                            active
-                              ? vibe ? 'text-md-primary bg-md-primary/10' : 'text-md-primary bg-md-primary/5'
-                              : vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainer'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs max-md:text-[15px] font-medium truncate flex-1">{m.label || m.id}</span>
-                            {active && <Check size={12} aria-hidden className="flex-shrink-0" />}
-                          </div>
-                          {m.label && m.label !== m.id && (
-                            <div className={`text-[10px] max-md:text-xs truncate mt-0.5 ${active ? 'text-md-primary/70' : vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/70'}`}>
-                              {m.id}
-                            </div>
-                          )}
-                        </button>
-                      )
-                    })
+                    )
                   )}
                 </div>
               </>

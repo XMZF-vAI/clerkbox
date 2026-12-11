@@ -86,7 +86,7 @@ export default function TaskRunHost({ runId, sessionId, prompt, workingDir, mode
       let snapshot: ActiveModelSnapshot | null = null
       if (model) {
         snapshot = takeActiveModelSnapshot()
-        useSettingsStore.getState().activateModel(model.providerId, model.modelId)
+        useSettingsStore.getState().activateModel(model.providerId, model.modelId, { temporary: true })
       }
 
       let ok = false

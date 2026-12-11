@@ -13,7 +13,8 @@ export function canSelectJouleModel(
   account: { plan: JoulePlan | null; subscription: JouleSubscription | null; status: JouleStatus },
   now = Date.now(),
 ): boolean {
-  return !!account.plan && (account.subscription?.expiresAt ?? 0) > now && account.status !== 'needs_reauth'
+  return !!account.plan && (account.subscription?.expiresAt ?? 0) > now
+    && account.status !== 'unlinked' && account.status !== 'expired' && account.status !== 'needs_reauth'
 }
 
 /**
