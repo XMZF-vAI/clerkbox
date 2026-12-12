@@ -5,7 +5,7 @@ import * as path from 'path'
 // webui-server 顶部 import { app } from 'electron'（仅启动 WebUI 时用），测试里打桩
 vi.mock('electron', () => ({ app: { getPath: () => '' } }))
 
-import { REMOTE_INVOKE_BLOCKLIST, REMOTE_FILE_CHANNELS, safeTokenEquals } from '../electron/webui-server'
+import { REMOTE_INVOKE_BLOCKLIST, REMOTE_FILE_CHANNELS, safeTokenEquals, startWebUI, stopWebUI } from '../electron/webui-server'
 import { BOTS_IPC_CHANNELS } from '../electron/im-bots/types'
 
 /**
@@ -258,4 +258,17 @@ describe('WebUI token 恒定时间比对', () => {
     expect(safeTokenEquals('', '')).toBe(false)
     expect(safeTokenEquals('anything', '')).toBe(false)
   })
+})
+
+it('已下线的会话和附件分享链接返回 404', async () => {
+  const { port } = await startWebUI()
+  try {
+    for (const pathname of ['/share/old-token', '/share/old-token/attachments/file']) {
+      const response = await fetch(`http://127.0.0.1:${port}${pathname}`)
+      expect(response.status, pathname).toBe(404)
+      await expect(response.json()).resolves.toEqual({ error: 'Not found' })
+    }
+  } finally {
+    stopWebUI()
+  }
 })

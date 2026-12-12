@@ -17,8 +17,6 @@ import type {
 } from '../lib/git-worktree'
 import type { DocumentToolActionResult, DocumentToolInfo } from './document-tools'
 import type { WorkspaceTarget, WorkspaceTargetInfo } from './workspace-target'
-import type { ShareAttachmentManifestEntry, ShareCreateResult, ShareSnapshot, ShareSummary } from './share'
-export type { ShareAttachmentManifestEntry, ShareCreateResult, ShareSnapshot, ShareSummary } from './share'
 /**
  * IM 机器人的跨进程类型与主进程共用一份定义（该模块只依赖 zod，且这里全是 type import，
  * 编译后即被擦除，不会把主进程代码或 zod 打进渲染层包）。
@@ -585,31 +583,6 @@ export interface GitWorktreeRemoveResult {
 
 export type VoiceRecognitionLanguage = 'zh' | 'en'
 
-/** 分享创建入参：projection 由渲染层用同一份投影实现算好（预览即发布内容） */
-export interface ShareCreatePayload {
-  projection: unknown
-  ttlMs: number
-  mode: 'view' | 'import'
-}
-
-/** 分享导入入参：confirmed 必须是收件人本人的显式确认；新会话 id 由主进程生成并回传 */
-export interface ShareImportPayload {
-  token: string
-  confirmed: boolean
-}
-
-/** 分享附件读取结果：base64 + 清单项（inert 内容由渲染层按纯静态方式处理） */
-export interface ShareAttachmentReadResult {
-  entry: ShareAttachmentManifestEntry
-  data: string
-}
-
-export interface ShareImportResult {
-  sessionId: string
-  messageCount: number
-  title: string
-}
-
 export interface ClerkBoxAPI {
   selectFolder: () => Promise<string | null>
   selectImageFile: () => Promise<string | null>
@@ -955,18 +928,6 @@ export interface ClerkBoxAPI {
   documentToolsRollback: (toolId: string) => Promise<DocumentToolActionResult>
   /** 禁用 / 启用：禁用后解析路径一律不给，技能脚本必须拒绝使用 */
   documentToolsSetDisabled: (toolId: string, disabled: boolean) => Promise<DocumentToolActionResult>
-  /** 分享：创建不可变选集（仅本机所有者）；原始令牌只在这里返回一次 */
-  shareCreate: (payload: ShareCreatePayload) => Promise<ShareCreateResult>
-  /** 分享：列出本机创建的分享（仅本机所有者） */
-  shareList: () => Promise<ShareSummary[]>
-  /** 分享：撤销（仅本机所有者）；撤销同时关闭正文与附件访问 */
-  shareRevoke: (shareId: string) => Promise<void>
-  /** 分享：凭令牌读取快照（每次都校验有效期与撤销状态） */
-  shareRead: (token: string) => Promise<ShareSnapshot>
-  /** 分享：凭令牌读取附件（同样每次校验有效期与撤销状态） */
-  shareReadAttachment: (token: string, attachmentId: string) => Promise<ShareAttachmentReadResult>
-  /** 分享：import 模式下经收件人确认后创建新会话；失败不留半个会话 */
-  shareImport: (payload: ShareImportPayload) => Promise<ShareImportResult>
 }
 
 /** 模型 API 连接配置（主进程代理入参） */

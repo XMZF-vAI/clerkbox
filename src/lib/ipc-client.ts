@@ -51,13 +51,6 @@ import type {
   VibeMediaCommand,
   WebUICapabilities,
   WebUIUploadResult,
-  ShareAttachmentReadResult,
-  ShareCreatePayload,
-  ShareCreateResult,
-  ShareImportPayload,
-  ShareImportResult,
-  ShareSnapshot,
-  ShareSummary,
 } from '../types/ipc'
 import type { MemoryEntry, MessageAttachment } from '../types/agent'
 import type { DocumentToolActionResult, DocumentToolInfo } from '../types/document-tools'
@@ -1154,22 +1147,6 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron
       ? window.clerkbox.documentToolsSetDisabled(toolId, disabled)
       : Promise.resolve({ ok: false, code: 'desktop-only', message: 'Document tools are desktop-only' }),
-
-  // ── 会话分享：整组通道在 WebUI 的 /api/invoke 黑名单里，浏览器端一律按「仅桌面端」处理 ──
-  shareCreate: (payload: ShareCreatePayload): Promise<ShareCreateResult> =>
-    isElectron ? window.clerkbox.shareCreate(payload) : Promise.reject(new Error('Sharing is desktop-only')),
-  shareList: (): Promise<ShareSummary[]> =>
-    isElectron ? window.clerkbox.shareList() : Promise.resolve([]),
-  shareRevoke: (shareId: string): Promise<void> =>
-    isElectron ? window.clerkbox.shareRevoke(shareId) : Promise.reject(new Error('Sharing is desktop-only')),
-  shareRead: (token: string): Promise<ShareSnapshot> =>
-    isElectron ? window.clerkbox.shareRead(token) : Promise.reject(new Error('Sharing is desktop-only')),
-  shareReadAttachment: (token: string, attachmentId: string): Promise<ShareAttachmentReadResult> =>
-    isElectron
-      ? window.clerkbox.shareReadAttachment(token, attachmentId)
-      : Promise.reject(new Error('Sharing is desktop-only')),
-  shareImport: (payload: ShareImportPayload): Promise<ShareImportResult> =>
-    isElectron ? window.clerkbox.shareImport(payload) : Promise.reject(new Error('Sharing is desktop-only')),
 }
 
 /** WebUI 模式下返回的「不支持更新」状态快照 */

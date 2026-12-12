@@ -13,9 +13,6 @@ import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.mjs?url'
 import { ipc } from '../../lib/ipc-client'
 import { clearFilePreview, peekFilePreview, subscribeFilePreview } from '../../lib/file-preview-focus'
 import FileTree from '../layout/FileTree'
-import ShareEntryButton from '../share/ShareEntryButton'
-import { useShareSelection } from '../share/share-selection-store'
-import { useChatStore } from '../../stores/chat-store'
 
 function base64ToBytes(value: string): Uint8Array {
   const binary = atob(value)
@@ -101,21 +98,6 @@ export default function FilesPanel({ vibe, rootDir }: { vibe?: boolean; rootDir?
   const fileName = previewPath ? previewPath.split(/[\\/]/).filter(Boolean).pop() || previewPath : ''
   const previewRequest = requestIdRef.current
   const viewerTheme: PreviewTheme = vibe ? 'dark' : 'auto'
-  // 分享选集：把当前预览的文件显式加入草稿（只走附件清单，不插消息行）
-  const shareSessionId = useChatStore((state) => state.activeSessionId) || ''
-  const addExtraFile = useShareSelection((state) => state.addExtraFile)
-  const [sharedPath, setSharedPath] = useState<string | null>(null)
-  const handleAddToShare = useCallback(() => {
-    if (!previewPath || !shareSessionId) return
-    addExtraFile(shareSessionId, {
-      id: `file:${previewPath}`,
-      path: previewPath,
-      name: fileName,
-      ...(previewFile?.type ? { mimeType: previewFile.type } : {}),
-      ...(previewFile ? { size: previewFile.size } : {}),
-    })
-    setSharedPath(previewPath)
-  }, [previewPath, previewFile, shareSessionId, addExtraFile, fileName])
 
   return (
     <div className="flex h-full min-h-0">
@@ -140,17 +122,6 @@ export default function FilesPanel({ vibe, rootDir }: { vibe?: boolean; rootDir?
             {fileTreeVisible ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
           </button>
           <span className="min-w-0 flex-1 truncate" title={previewPath ?? undefined}>{fileName}</span>
-          {previewPath && previewFile && (
-            <button
-              type="button"
-              onClick={handleAddToShare}
-              disabled={!shareSessionId}
-              className={`md-focus shrink-0 rounded-md3-sm border px-2 py-1 transition-colors disabled:opacity-50 ${vibe ? 'border-white/20 hover:bg-white/10' : 'border-dark-onSurfaceVariant/20 hover:bg-dark-surfaceContainerHigh'}`}
-            >
-              {t(sharedPath === previewPath ? 'share.files.added' : 'share.files.add')}
-            </button>
-          )}
-          <ShareEntryButton sessionId={shareSessionId} />
           {previewPath && (
             <button
               type="button"

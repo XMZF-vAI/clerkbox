@@ -7,8 +7,6 @@ import * as dgram from 'dgram'
 import { isIPv4 } from 'net'
 import { app } from 'electron'
 import { BOTS_IPC_CHANNELS } from './im-bots/types'
-import { handleShareHttpRequest } from './share-service'
-import type { ShareService } from '../src/lib/share-store'
 
 /**
  * WebUI 服务器：把 ClerkBox 的完整界面通过 HTTP 暴露给浏览器。
@@ -215,16 +213,6 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'documentTools:activate',
   'documentTools:rollback',
   'documentTools:setDisabled',
-  // 会话分享（整组）：创建要写不可变选集并读本机附件字节，读取会把分享正文与附件整份
-  // 交给调用方，导入更会在本机凭空造出一个新会话。远控视图一律不许碰——分享的读取面
-  // 是那条**刻意公开**的只读 HTTP 路由（/share/<token>），它自己校验令牌、有效期与撤销，
-  // 与 /api/invoke 这条「持 WebUI token 即本机」的面完全是两回事。
-  'shareCreate',
-  'shareList',
-  'shareRevoke',
-  'shareRead',
-  'shareReadAttachment',
-  'shareImport',
 ]
 
 /**
@@ -538,24 +526,12 @@ export function stopWebUI(): void {
 }
 
 // ── 请求分发 ──
-/** 由 main.ts 注入；未注入时 /share/* 一律 404（fail-closed，不回落到静态资源） */
-let shareService: ShareService | null = null
-
-export function setShareService(service: ShareService | null): void {
-  shareService = service
-}
-
 function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
   const url = new URL(req.url || '/', `http://localhost:${currentPort}`)
 
-  // 公开只读分享路由：凭据是分享令牌本身，不是 WebUI token。
-  // 有效期与撤销状态由分享服务在每次读取正文与每个附件时重新判定。
+  // 已下线的分享链接直接返回 404，避免回退到 WebUI 首页。
   if (url.pathname.startsWith('/share/')) {
-    if (!shareService) {
-      sendJson(res, 404, { error: 'Not found' })
-      return
-    }
-    void handleShareHttpRequest(shareService, req, res)
+    sendJson(res, 404, { error: 'Not found' })
     return
   }
 

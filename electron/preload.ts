@@ -39,13 +39,6 @@ import type {
   PluginBundleReadResult,
   WorkspaceFileHit,
   SessionRow,
-  ShareAttachmentReadResult,
-  ShareCreatePayload,
-  ShareCreateResult,
-  ShareImportPayload,
-  ShareImportResult,
-  ShareSnapshot,
-  ShareSummary,
   SyncPassphraseStatus,
   SystemMediaState,
   TrayConfig,
@@ -607,12 +600,4 @@ contextBridge.exposeInMainWorld('clerkbox', {
   documentToolsActivate: (toolId: string, version: string): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:activate', toolId, version),
   documentToolsRollback: (toolId: string): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:rollback', toolId),
   documentToolsSetDisabled: (toolId: string, disabled: boolean): Promise<DocumentToolActionResult> => ipcRenderer.invoke('documentTools:setDisabled', toolId, disabled),
-
-  // ── 会话分享：与私有远控配对完全分开；整组在 WebUI 的 /api/invoke 黑名单里，仅本机窗口可用 ──
-  shareCreate: (payload: ShareCreatePayload): Promise<ShareCreateResult> => ipcRenderer.invoke('shareCreate', payload),
-  shareList: (): Promise<ShareSummary[]> => ipcRenderer.invoke('shareList'),
-  shareRevoke: (shareId: string): Promise<void> => ipcRenderer.invoke('shareRevoke', shareId),
-  shareRead: (token: string): Promise<ShareSnapshot> => ipcRenderer.invoke('shareRead', token),
-  shareReadAttachment: (token: string, attachmentId: string): Promise<ShareAttachmentReadResult> => ipcRenderer.invoke('shareReadAttachment', token, attachmentId),
-  shareImport: (payload: ShareImportPayload): Promise<ShareImportResult> => ipcRenderer.invoke('shareImport', payload),
 })

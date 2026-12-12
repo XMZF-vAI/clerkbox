@@ -28,10 +28,7 @@ import * as os from 'os'
 import * as cheerio from 'cheerio'
 import * as yaml from 'js-yaml'
 import { registerApiProxyHandlers, bindApiProxyCleanup, startChatStream, abortChatStream, type ApiConnConfig } from './api-proxy'
-import { handlerRegistry, setStreamHandlers, startWebUI, stopWebUI, getWebUIStatus, getLanAddresses, pushAgentEvent, setAgentEventBridge, setShareService } from './webui-server'
-import { createDesktopShareService } from './share-service'
-import { ShareServiceError } from '../src/lib/share-store'
-import { isShareMode } from '../src/lib/share-projection'
+import { handlerRegistry, setStreamHandlers, startWebUI, stopWebUI, getWebUIStatus, getLanAddresses, pushAgentEvent, setAgentEventBridge } from './webui-server'
 import * as rtAccount from './rt-account'
 import * as jouleAccount from './joule-account'
 import * as agentMemory from './agent-memory'
@@ -2334,102 +2331,6 @@ function registerIpcHandlers(chatStore: ChatStore) {
       console.error('[fork] snapshot copy failed（分叉已成立，仅文件回滚受影响）:', error)
     }
     return { sessionId: result.sessionId, anchorMessageId: result.anchorMessageId }
-  })
-  // ── 会话分享（handoff 第 7 项）──
-  // 所有者授权与只读访问是两套独立判定：
-  //  - 创建 / 列 / 撤销只认本机主窗口（远控视图整组在 REMOTE_INVOKE_BLOCKLIST 里）；
-  //  - 读取面只认分享令牌，且每次读正文、每次读附件都由分享服务重新判有效期与撤销状态。
-  // 收件人的公开只读面是 webui-server 里那条刻意不走 WebUI token 门的 /share/<token> 路由。
-  const shareService = createDesktopShareService({
-    storageDir: path.join(app.getPath('userData'), 'share-store'),
-    baseUrl: () => {
-      const status = getWebUIStatus()
-      if (!status.running || !status.url) return null
-      // 只取 origin：WebUI token 绝不能跟着分享链接一起流出去。
-      try {
-        return new URL(status.url).origin
-      } catch {
-        return null
-      }
-    },
-  })
-  setShareService(shareService)
-  const requireLocalShareCaller = (event: Electron.IpcMainInvokeEvent, channel: string): void => {
-    if (!event || event.sender !== mainWindow?.webContents) throw new Error(`${channel}-local-only`)
-  }
-  const rethrowShareError = (error: unknown): never => {
-    // IPC 只传 message：把稳定 code 与限额 issues 编进消息，渲染层按它出文案，不显示英文原文。
-    if (error instanceof ShareServiceError) {
-      throw new Error(`share-error:${error.code}:${JSON.stringify(error.issues)}`)
-    }
-    throw error
-  }
-  ipcMain.handle('shareCreate', async (event, payload: unknown) => {
-    requireLocalShareCaller(event, 'shareCreate')
-    const request = payload as { projection?: unknown; ttlMs?: unknown; mode?: unknown }
-    if (!isShareMode(request?.mode)) throw new Error('share-error:share-invalid-selection:[]')
-    const ttlMs = typeof request?.ttlMs === 'number' ? request.ttlMs : Number.NaN
-    try {
-      return await shareService.create({ projection: request?.projection, ttlMs, mode: request.mode })
-    } catch (error) {
-      return rethrowShareError(error)
-    }
-  })
-  ipcMain.handle('shareList', async (event) => {
-    requireLocalShareCaller(event, 'shareList')
-    return shareService.list()
-  })
-  ipcMain.handle('shareRevoke', async (event, shareId: unknown) => {
-    requireLocalShareCaller(event, 'shareRevoke')
-    if (typeof shareId !== 'string' || !shareId) throw new Error('share-error:share-not-found:[]')
-    try {
-      await shareService.revoke(shareId)
-    } catch (error) {
-      rethrowShareError(error)
-    }
-  })
-  ipcMain.handle('shareRead', async (event, token: unknown) => {
-    requireLocalShareCaller(event, 'shareRead')
-    if (typeof token !== 'string' || !token) throw new Error('share-error:share-not-found:[]')
-    try {
-      return await shareService.read(token)
-    } catch (error) {
-      return rethrowShareError(error)
-    }
-  })
-  ipcMain.handle('shareReadAttachment', async (event, token: unknown, attachmentId: unknown) => {
-    requireLocalShareCaller(event, 'shareReadAttachment')
-    if (typeof token !== 'string' || !token) throw new Error('share-error:share-not-found:[]')
-    if (typeof attachmentId !== 'string' || !attachmentId) throw new Error('share-error:share-attachment-missing:[]')
-    try {
-      const { entry, bytes } = await shareService.readAttachment(token, attachmentId)
-      return { entry, data: bytes.toString('base64') }
-    } catch (error) {
-      return rethrowShareError(error)
-    }
-  })
-  ipcMain.handle('shareImport', async (event, payload: unknown) => {
-    requireLocalShareCaller(event, 'shareImport')
-    const request = payload as { token?: unknown; confirmed?: unknown }
-    if (typeof request?.token !== 'string' || !request.token) throw new Error('share-error:share-not-found:[]')
-    // 收件人本人的显式确认：缺了它一律不写任何数据（服务侧再判一次）。
-    if (request.confirmed !== true) throw new Error('share-error:share-import-unconfirmed:[]')
-    // 新会话主键由主进程生成：调用方给什么都不能决定落库 id。
-    const sessionId = makeForkSessionId()
-    try {
-      return await shareService.importShare({
-        token: request.token,
-        confirmed: true,
-        sessionId,
-        target: {
-          createSession: (row) => chatStore.createSession(row),
-          writeMessages: (id, rows) => chatStore.compactMessages(id, rows),
-          deleteSession: (id) => chatStore.deleteSession(id),
-        },
-      })
-    } catch (error) {
-      return rethrowShareError(error)
-    }
   })
   // ── 工作区文件内容搜索（命令面板的文件结果）──
   // 会读本机文件正文：远程视图一律 403（见 webui-server.ts 黑名单），且只接受主窗口调用。

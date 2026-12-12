@@ -20,7 +20,6 @@ import { PermissionApprovalCard } from './PermissionCard'
 import { useUIStore } from '../../stores/ui-store'
 import ModelSetupGuidance from './ModelSetupGuidance'
 import { SubAgentDirectoryButton } from './SubAgentDirectory'
-import ShareEntryButton from '../share/ShareEntryButton'
 import { getRemoteConnection, isCloudRemoteMode } from '../../remote/browser'
 
 interface ChatPageProps {
@@ -253,10 +252,6 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
           消息+输入框会作为刚体被一起卷走（看起来像输入框被拖走且停住）。 */}
       <div className="flex flex-1 flex-col min-h-0 min-w-0 overflow-clip">
         {/* 同级组件的 key 必须唯一；各自按会话重挂载，隔离滚动与输入状态。 */}
-        {/* 分享入口：从当前会话的消息里勾选要发布的内容 */}
-        <div className="flex shrink-0 items-center justify-end gap-2 px-3 pt-2">
-          <ShareEntryButton sessionId={sessionId} />
-        </div>
         <MessageList key={`messages:${sessionId}`} sessionId={sessionId} messages={messages} isStreaming={isCurrentSessionStreaming} vibe={vibe} onResend={handleResend} />
         <GoalBanner sessionId={sessionId} vibe={vibe} />
         <TodoListCard sessionId={sessionId} vibe={vibe} />
