@@ -180,9 +180,9 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'workspaceListWslDistros',
   'workspaceProbeHostKey',
   'workspaceAuthorizeTarget',
-  'workspaceIsLocalSession',
   'workspaceRevokeTarget',
   'workspaceSetSessionTarget',
+  'workspaceIsLocalSession',
   // 每任务独立 Git worktree：create/remove 直接在本机磁盘上建目录、删目录并跑 git，
   // 拿到它等于「持 token 即可在任意可写路径拉起工作树 / 删掉工作树」——与 executeCommand
   // 同档。preview/get/checkRemoval 同样封：它们回吐仓库根、分支与本机目录布局。

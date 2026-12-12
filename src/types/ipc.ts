@@ -893,7 +893,6 @@ export interface ClerkBoxAPI {
   /** 订阅系统媒体状态变化（仅 Electron 模式有效，WebUI 需轮询）；返回退订函数 */
   onVibeMediaState: (callback: (state: SystemMediaState) => void) => () => void
   // 热土账号系统（登录 / 登出 / 数据段云同步）
-  workspaceIsLocalSession: (sessionId: string) => Promise<boolean>
   accountLogin: () => Promise<{ ok: true; status: AccountStatus } | { error: string }>
   accountLogout: () => Promise<void>
   accountGetStatus: () => Promise<AccountStatus>
@@ -921,6 +920,7 @@ export interface ClerkBoxAPI {
   workspaceRevokeTarget: (targetId: string) => Promise<void>
   /** 把会话绑定到某个目标（null = 本机） */
   workspaceSetSessionTarget: (sessionId: string, targetId: string | null) => Promise<void>
+  workspaceIsLocalSession: (sessionId: string) => Promise<boolean>
   // ── 内置终端（node-pty 真 TTY，仅桌面端） ──
   ptyCreate: (info: PtyCreateInfo) => Promise<{ ok: boolean }>
   ptyInput: (id: string, data: string) => void

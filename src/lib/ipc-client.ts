@@ -1087,8 +1087,6 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
   workspaceListWslDistros: (): Promise<string[]> =>
     isElectron ? window.clerkbox.workspaceListWslDistros() : Promise.resolve([]),
   workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
-  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
-    isElectron ? window.clerkbox.workspaceIsLocalSession?.(sessionId) ?? Promise.resolve(false) : Promise.resolve(false),
     isElectron ? window.clerkbox.workspaceProbeHostKey(target) : Promise.resolve({ ok: false, code: 'workspace-target-unauthorized' }),
   workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
     isElectron ? window.clerkbox.workspaceAuthorizeTarget(target) : Promise.reject(new Error('Workspace targets are desktop-only')),
@@ -1096,6 +1094,8 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
     isElectron ? window.clerkbox.workspaceRevokeTarget(targetId) : Promise.resolve(),
   workspaceSetSessionTarget: (sessionId: string, targetId: string | null): Promise<void> =>
     isElectron ? window.clerkbox.workspaceSetSessionTarget(sessionId, targetId) : Promise.resolve(),
+  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
+    isElectron ? window.clerkbox.workspaceIsLocalSession?.(sessionId) ?? Promise.resolve(false) : Promise.resolve(false),
 
   // 工作台终端在主机执行；已配对的公网浏览器通过设备隔离的 PTY 使用。
   ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number; targetId?: string }): Promise<{ ok: boolean }> =>

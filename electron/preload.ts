@@ -563,8 +563,6 @@ contextBridge.exposeInMainWorld('clerkbox', {
   workspaceListWslDistros: (): Promise<string[]> =>
     ipcRenderer.invoke('workspaceListWslDistros'),
   workspaceProbeHostKey: (target: WorkspaceTarget): Promise<{ ok: true; fingerprint: string } | { ok: false; code: string }> =>
-  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
-    ipcRenderer.invoke('workspaceIsLocalSession', sessionId),
     ipcRenderer.invoke('workspaceProbeHostKey', target),
   workspaceAuthorizeTarget: (target: WorkspaceTarget): Promise<WorkspaceTargetInfo> =>
     ipcRenderer.invoke('workspaceAuthorizeTarget', target),
@@ -572,6 +570,8 @@ contextBridge.exposeInMainWorld('clerkbox', {
     ipcRenderer.invoke('workspaceRevokeTarget', targetId),
   workspaceSetSessionTarget: (sessionId: string, targetId: string | null): Promise<void> =>
     ipcRenderer.invoke('workspaceSetSessionTarget', sessionId, targetId),
+  workspaceIsLocalSession: (sessionId: string): Promise<boolean> =>
+    ipcRenderer.invoke('workspaceIsLocalSession', sessionId),
 
   // 工作台内置终端（node-pty 真 TTY）
   ptyCreate: (info: { id: string; cwd?: string; cols?: number; rows?: number; targetId?: string }): Promise<{ ok: boolean }> =>
