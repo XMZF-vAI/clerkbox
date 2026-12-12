@@ -40,7 +40,7 @@ import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from 
 import { useInteractiveStore, useTodoStore } from '../stores/interactive-store'
 import { useGoalStore } from '../stores/goal-store'
 import { buildRelevantSkillReminder } from '../lib/skill-matcher'
-import { approveManagedWorkflow, createManagedWorkflowHost, getWorkingDir, makeId, runReactLoop } from '../agent-core/loop'
+import { approveManagedWorkflow, createManagedWorkflowHost, makeId, runReactLoop } from '../agent-core/loop'
 import { saveFileMutation } from '../lib/checkpoint-recorder'
 import { SessionContextStore } from '../agent-core/session-context'
 import type { AgentPorts, AgentSettings } from '../agent-core/ports'
@@ -770,7 +770,10 @@ export function useAgent(sessionId: string) {
     const entry: SessionAgentEntry = {
       manualCompact,
       getUsage: getContextUsage,
-      listWorkflows: () => readWorkflowManagement(sessionId, getWorkingDir(makePorts(), sessionContexts.get(sessionId))),
+      listWorkflows: () => {
+        const session = useChatStore.getState().sessions.find((item) => item.id === sessionId)
+        return readWorkflowManagement(sessionId, session?.workingDir || session?.defaultWorkDir || '')
+      },
       getSettings: () => makePorts().settings,
       manageWorkflow: (operation) => {
         const ports = makePorts()
@@ -781,7 +784,9 @@ export function useAgent(sessionId: string) {
             (!settings.baseUrl || (!settings.apiKey && requiresApiKey(settings.baseUrl, provider?.presetId)))) {
           return Promise.resolve({ ok: false, error: 'run-command-missing-settings' })
         }
-        return manageWorkflow(sessionId, getWorkingDir(ports, ctx), operation,
+        const session = useChatStore.getState().sessions.find((item) => item.id === sessionId)
+        const workingDir = session?.workingDir || session?.defaultWorkDir || ctx.requestWorkingDir || ''
+        return manageWorkflow(sessionId, workingDir, operation,
           (name, script, workingDir, saved) => approveManagedWorkflow(ports, name, script, workingDir, saved),
           (workingDir, key) => createManagedWorkflowHost(ports, ctx, workingDir, key, available),
           available)
