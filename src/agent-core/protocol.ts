@@ -40,6 +40,7 @@ export type AgentCommand =
        */
       settings?: AgentSettings; skillCatalog?: SkillCatalogEntry[];
       advisorSelection?: AdvisorSelection | null;
+      knowledgeBaseIds?: string[];
       skillReminder?: string; goal?: SessionGoal; todos?: TodoItem[] }
   | { type: 'abort'; sessionId: string }
   | { type: 'advisor.configure'; sessionId: string; selection: AdvisorSelection | null }

@@ -28,7 +28,8 @@ export default function TitleBar({ onToggleSidebar, sidebarVisible }: TitleBarPr
   })
   const showSkillStore = useUIStore((s) => s.showSkillStore)
   const showScheduledTasks = useUIStore((s) => s.showScheduledTasks)
-  const pageTitle = showScheduledTasks ? t('scheduledTasks.title') : showSkillStore ? t('sidebar.skills') : sessionTitle || t('sidebar.newChat')
+  const showKnowledge = useUIStore((s) => s.showKnowledge)
+  const pageTitle = showKnowledge ? t('knowledge.title') : showScheduledTasks ? t('scheduledTasks.title') : showSkillStore ? t('sidebar.skills') : sessionTitle || t('sidebar.newChat')
   const workingDirLabel = workingDir?.split(/[\\/]/).filter(Boolean).pop() || workingDir
   // 工作台面板显隐：激活态高亮按钮
   const { visible: workbenchVisible, toggleVisible: toggleWorkbench } = useWorkbench()
@@ -64,7 +65,7 @@ export default function TitleBar({ onToggleSidebar, sidebarVisible }: TitleBarPr
         </button>
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="truncate text-ui-xs font-medium text-dark-onSurface" title={pageTitle}>{pageTitle}</span>
-          {!showSkillStore && !showScheduledTasks && workingDir && (
+          {!showSkillStore && !showScheduledTasks && !showKnowledge && workingDir && (
             <span title={workingDir} className="hidden xl:flex min-w-0 max-w-52 items-center gap-1.5 border-l border-dark-onSurfaceVariant/15 pl-2.5 text-ui-xs text-dark-onSurfaceVariant/60">
               <FolderOpen size={13} className="shrink-0" aria-hidden="true" />
               <span className="truncate">{workingDirLabel}</span>

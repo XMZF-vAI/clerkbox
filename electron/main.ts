@@ -44,6 +44,7 @@ import { initMainLogger, registerLogIpcHandlers } from './logger'
 import { createChatStore, registerDbIpcHandlers, type ChatStore } from './db'
 import { getCheckpointStore, registerCheckpointIpcHandlers } from './checkpoint-store'
 import { searchWorkspaceFiles } from './workspace-search'
+import { registerKnowledgeIpc } from './knowledge-ipc'
 import { makeForkSessionId } from '../src/lib/session-fork'
 import { PluginBundleReadError, readPluginBundle } from '../src/lib/plugin-bundle-fs'
 import { registerWorkflowJournalIpcHandlers, getWorkflowJournal } from './workflow-journal'
@@ -2366,6 +2367,7 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // 运行模式默认 renderer（P6 才切 main），故此处只挂通道，不改变现有渲染层驱动路径；
   // 桥接的 handler 查找是惰性的，放在这里不依赖其它 handler 已注册。
   registerAgentHostIpc(chatStore, isTrustedDesktopFrame)
+  registerKnowledgeIpc(isTrustedDesktopFrame, showOpenDialogSafe)
   const remoteCredentials = createRemoteCredentialStore(app.getPath('userData'))
   remoteAccessService = new RemoteAccessService({
     store: chatStore,

@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import { useId, type ReactNode, type RefObject } from 'react'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 export { useOverlayKeyboardLock } from '../../hooks/use-modal-accessibility'
 import { createPortal } from 'react-dom'
@@ -22,6 +22,7 @@ interface ModalProps {
   title: string
   /** 副标题：有值时挂 aria-describedby，同时显示在标题下方 */
   description?: string
+  initialFocus?: RefObject<HTMLElement | null>
   onClose: () => void
   children: ReactNode
   /** 标题左侧图标（渠道 / 功能标识），纯装饰，不参与无障碍名 */
@@ -39,6 +40,7 @@ interface ModalProps {
 export default function Modal({
   title,
   description,
+  initialFocus,
   onClose,
   children,
   titleIcon,
@@ -51,7 +53,7 @@ export default function Modal({
   const isVibeMode = useVibeStore((s) => s.isVibeMode)
   const titleId = useId()
   const descId = useId()
-  const panelRef = useModalAccessibility(onClose, undefined, { respectOverlayLock: true })
+  const panelRef = useModalAccessibility(onClose, initialFocus, { respectOverlayLock: true })
 
   const panel = (
     <div

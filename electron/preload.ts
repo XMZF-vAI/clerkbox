@@ -1,5 +1,6 @@
 ﻿import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { RemoteAccessStatus, RemoteEnableOptions } from '../src/remote/protocol'
+import type { KnowledgeAPI } from '../src/types/knowledge'
 import type { CommandTaskCall, CommandTaskRequest, CommandTaskSnapshot, CommandTaskStartResult } from '../src/types/command-task'
 import type { SessionHookAuditRecord, SessionHookDefinition } from '../src/types/session-hooks'
 import type {
@@ -75,6 +76,20 @@ contextBridge.exposeInMainWorld('clerkbox', {
   readImageFileBase64: (filePath: string): Promise<string> => ipcRenderer.invoke('readImageFileBase64', filePath),
   readFileBase64: (filePath: string): Promise<{ data: string; mimeType: string; size: number }> =>
     ipcRenderer.invoke('readFileBase64', filePath),
+  knowledge: {
+    listBases: () => ipcRenderer.invoke('knowledge:list-bases'),
+    createBase: (name) => ipcRenderer.invoke('knowledge:create-base', name),
+    listDocuments: (baseId) => ipcRenderer.invoke('knowledge:list-documents', baseId),
+    importDocuments: (baseId) => ipcRenderer.invoke('knowledge:import-documents', baseId),
+    onImportProgress: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof callback>[0]) => callback(progress)
+      ipcRenderer.on('knowledge:import-progress', listener)
+      return () => ipcRenderer.removeListener('knowledge:import-progress', listener)
+    },
+    removeDocument: (baseId, documentId) => ipcRenderer.invoke('knowledge:remove-document', baseId, documentId),
+    preview: (documentId) => ipcRenderer.invoke('knowledge:preview', documentId),
+    search: (baseIds, query) => ipcRenderer.invoke('knowledge:search', baseIds, query),
+  } satisfies KnowledgeAPI,
   selectAudioFile: (): Promise<string | null> => ipcRenderer.invoke('selectAudioFile'),
   selectMusicFolder: (): Promise<string | null> => ipcRenderer.invoke('selectMusicFolder'),
   selectSkillFile: (): Promise<string | null> => ipcRenderer.invoke('selectSkillFile'),

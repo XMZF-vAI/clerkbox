@@ -90,4 +90,12 @@ describe('shared overlay keyboard ownership', () => {
     key('Tab', { shiftKey: true })
     expect(documentState.activeElement).toBe(last)
   })
+
+  it('focuses the requested control when a dialog opens', () => {
+    const panel = harness.panel as FocusTarget
+    const input = new FocusTarget()
+    panel.controls = [input]
+    useModalAccessibility(vi.fn(), { current: input as unknown as HTMLElement })
+    expect(documentState.activeElement).toBe(input)
+  })
 })

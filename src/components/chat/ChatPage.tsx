@@ -109,10 +109,11 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
     content: string,
     attachments?: MessageAttachment[],
     taskMode?: TaskMode,
-    skills?: MessageSkillSnapshot[]
+    skills?: MessageSkillSnapshot[],
+    knowledgeBaseIds?: string[],
   ) => {
     if (!sessionId) return false
-    return sendMessage(content, attachments, taskMode, skills)
+    return sendMessage(content, attachments, taskMode, skills, false, knowledgeBaseIds)
   }
 
   // 重试：先按 ZCode 的 retryTurn 语义「截断这一轮再原样重发」，而不是在原地叠一份重复提问。
@@ -132,7 +133,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
     if (!sessionId || !lastUserMessage || !canRetry) return
     if (isWebUIMode && !cloudRemote) {
       // 远程视图不做截断（撤回是本地专属动作），退化成原来的原地重发
-      void sendMessage(lastUserMessage.content, lastUserMessage.attachments, lastUserMessage.taskMode, lastUserMessage.skills)
+      void sendMessage(lastUserMessage.content, lastUserMessage.attachments, lastUserMessage.taskMode, lastUserMessage.skills, false, lastUserMessage.knowledgeBaseIds)
       return
     }
     setRewindRetry({ sessionId, messageId: lastUserMessage.id })
@@ -140,7 +141,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
 
   /** 编辑重发：撤回成功后用既有的发送路径发出新文本（附件/任务档/技能沿用原那条） */
   const handleResend = useCallback((content: string, anchor: Message) => {
-    void sendMessage(content, anchor.attachments, anchor.taskMode, anchor.skills)
+    void sendMessage(content, anchor.attachments, anchor.taskMode, anchor.skills, false, anchor.knowledgeBaseIds)
   }, [sendMessage])
 
   const errorBanner = error ? (

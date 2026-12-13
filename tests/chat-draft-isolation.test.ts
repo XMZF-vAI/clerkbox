@@ -90,9 +90,9 @@ describe('本地错误按来源会话隔离', () => {
 
 describe('输入区发送契约', () => {
   it('发送只在受理成功后清草稿，未受理保留原文', () => {
-    expect(chatInputSource).toContain('if (await onSend(text, files, mode, skills))')
+    expect(chatInputSource).toContain('if (await onSend(text, files, mode, skills, sentDraft.knowledgeBaseIds))')
     expect(chatInputSource).toContain('useChatStore.getState().clearDraft(sessionId, sentDraft)')
-    expect(chatInputSource).toContain('onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[]) => Promise<boolean>')
+    expect(chatInputSource).toContain('onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], knowledgeBaseIds?: string[]) => Promise<boolean>')
   })
 
   it('排队消息编辑整份覆盖草稿（含空附件），并且先问过用户', () => {

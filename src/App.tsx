@@ -33,6 +33,7 @@ import { loadSharedWorkbenchHydrationStores, startWorkbenchHydrationRecovery, ty
 // 非首屏模块按需加载，避免普通聊天启动时加载设置、技能商店和 VIBE 资源。
 const SkillStore = lazy(() => import('./components/chat/SkillStore'))
 const ScheduledTasksPage = lazy(() => import('./components/scheduled/ScheduledTasksPage'))
+const KnowledgePage = lazy(() => import('./components/knowledge/KnowledgePage'))
 const SettingsPage = lazy(() => import('./components/settings/SettingsPage'))
 // 移动端 WebUI：仿 Android 设置的列表/详情页（手机/窄屏使用，电脑仍走 SettingsPage）
 const MSettingsPage = lazy(() => import('./components/settings/MSettingsPage'))
@@ -108,6 +109,7 @@ export default function App() {
   const requestedScheduledTasks = useUIStore((s) => s.showScheduledTasks)
   const showSkillStore = requestedSkillStore
   const showScheduledTasks = requestedScheduledTasks
+  const showKnowledge = useUIStore((s) => s.showKnowledge)
   // 定时任务执行队列：队首任务由不可见的 TaskRunHost 承载
   const headTaskRun = useScheduledTasksStore((s) => s.queue[0])
   const isVibeMode = useVibeStore((s) => s.isVibeMode)
@@ -235,7 +237,7 @@ export default function App() {
       </div>
     )
   } else {
-    const auxiliaryPageOpen = showSkillStore || showScheduledTasks
+    const auxiliaryPageOpen = showSkillStore || showScheduledTasks || showKnowledge
     content = (
       <div
         className={`app-window relative flex h-screen max-md:h-dvh w-screen max-md:w-full overflow-hidden ${isVibeMode ? 'vibe-shell text-white' : 'bg-dark-surface text-dark-onSurface'} ${windowShape} ${isWebUIMode || isMaximized ? '' : 'border border-dark-onSurfaceVariant/20'}`}
@@ -276,7 +278,7 @@ export default function App() {
             </div>
             {auxiliaryPageOpen && (
               <div className="absolute inset-0 z-20 overflow-hidden bg-dark-surface text-dark-onSurface">
-                <Suspense fallback={null}>{showScheduledTasks ? <ScheduledTasksPage /> : <SkillStore />}</Suspense>
+                <Suspense fallback={null}>{showKnowledge ? <KnowledgePage /> : showScheduledTasks ? <ScheduledTasksPage /> : <SkillStore />}</Suspense>
               </div>
             )}
           </main>

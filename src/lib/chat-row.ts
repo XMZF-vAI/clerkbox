@@ -7,6 +7,7 @@
  */
 import type { FileCheckpoint, FileMutationGap, Message, MessageAttachment, ToolCall, ToolResult } from '../types/agent'
 import type { MessageRow } from '../types/ipc'
+import { isKnowledgeId, parseKnowledgeBaseIds, type KnowledgeSource } from '../types/knowledge'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -38,6 +39,7 @@ export function parseToolResults(value: string | null | undefined): ToolResult[]
             toolCallId: item.toolCallId,
             content: item.content,
             ...(typeof item.isError === 'boolean' ? { isError: item.isError } : {}),
+            ...(Array.isArray(item.knowledgeSources) ? { knowledgeSources: item.knowledgeSources.filter(isKnowledgeSource) } : {}),
             ...(isRecord(item.advisor) && typeof item.advisor.providerId === 'string' && typeof item.advisor.modelId === 'string'
               ? { advisor: {
                 providerId: item.advisor.providerId,
@@ -55,6 +57,13 @@ export function parseToolResults(value: string | null | undefined): ToolResult[]
 }
 
 /** 解析 DB 行的 attachments JSON 列（MessageAttachment[] 序列化）；可选字段缺失时容忍 */
+function isKnowledgeSource(value: unknown): value is KnowledgeSource {
+  return isRecord(value) && isKnowledgeId(value.baseId) && isKnowledgeId(value.documentId)
+    && typeof value.chunkId === 'number' && Number.isSafeInteger(value.chunkId) && value.chunkId > 0
+    && typeof value.name === 'string' && typeof value.excerpt === 'string'
+    && (value.page === undefined || (typeof value.page === 'number' && Number.isSafeInteger(value.page) && value.page > 0))
+}
+
 export function parseAttachments(value: string | null | undefined): MessageAttachment[] | undefined {
   if (!value) return undefined
   try {
@@ -179,6 +188,7 @@ export function mapMessageRows(msgRows: MessageRow[]): Message[] {
     toolResults: parseToolResults(m.tool_results),
     attachments: parseAttachments(m.attachments),
     skills: parseMessageSkills(m.skills),
+    ...(m.knowledge_base_ids ? { knowledgeBaseIds: parseKnowledgeBaseIds(m.knowledge_base_ids) } : {}),
     finishReason: m.finish_reason || undefined,
     isCompactSummary: m.is_compact === 1 ? true : undefined,
     isCompactAttachment: m.is_compact_attachment === 1 ? true : undefined,
@@ -215,6 +225,7 @@ export function messageToRow(message: Message, sessionId: string): MessageRow {
     sub_agent_id: message.subAgentId || null,
     task_mode: message.taskMode || null,
     skills: message.skills ? JSON.stringify(message.skills) : null,
+    ...(message.knowledgeBaseIds?.length ? { knowledge_base_ids: message.knowledgeBaseIds } : {}),
     file_checkpoints: message.fileCheckpoints ? JSON.stringify(message.fileCheckpoints) : null,
     mutation_gaps: message.mutationGaps ? JSON.stringify(message.mutationGaps) : null,
     files_reverted: message.filesReverted ? 1 : 0,
