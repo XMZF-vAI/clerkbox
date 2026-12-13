@@ -56,6 +56,7 @@ export default function OnboardingFlow() {
   const [step, setStep] = useState(0)
   const [leaving, setLeaving] = useState(false)
   const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const stepHeading = useRef<HTMLHeadingElement>(null)
   const theme = useSettingsStore((s) => s.theme)
   const colorScheme = useSettingsStore((s) => s.colorScheme)
   const customSeedColor = useSettingsStore((s) => s.customSeedColor)
@@ -80,6 +81,8 @@ export default function OnboardingFlow() {
   useEffect(() => () => {
     if (completionTimerRef.current) clearTimeout(completionTimerRef.current)
   }, [])
+
+  useEffect(() => { stepHeading.current?.focus() }, [step])
 
   return (
     <div
@@ -119,7 +122,7 @@ export default function OnboardingFlow() {
             <div className="relative mb-8">
               <img src={APP_ICON} alt="ClerkBox" className="relative h-24 w-24 rounded-[28px] shadow-xl" />
             </div>
-            <h1 className="text-4xl font-bold tracking-wide">{t('onboarding.welcome.title')}</h1>
+            <h1 ref={stepHeading} tabIndex={-1} className="text-4xl font-bold tracking-wide">{t('onboarding.welcome.title')}</h1>
             <p className="mt-3 text-sm text-dark-onSurfaceVariant/70">{t('onboarding.welcome.subtitle')}</p>
 
             {/* 语言选择 - 仅首屏 */}
@@ -157,7 +160,7 @@ export default function OnboardingFlow() {
 
         {step === 1 && (
           <div className="flex w-full max-w-lg flex-col animate-slide-up">
-            <h2 className="text-center text-2xl font-semibold">{t('onboarding.mode.title')}</h2>
+            <h2 ref={stepHeading} tabIndex={-1} className="text-center text-2xl font-semibold">{t('onboarding.mode.title')}</h2>
             <p className="mt-2 text-center text-xs text-dark-onSurfaceVariant/60">{t('onboarding.mode.subtitle')}</p>
             <div className="mt-8 grid gap-3 sm:grid-cols-2">
               {MODE_OPTIONS.map(({ value, icon: Icon }) => {
@@ -193,7 +196,7 @@ export default function OnboardingFlow() {
 
         {step === 2 && (
           <div className="flex w-full max-w-sm flex-col animate-slide-up">
-            <h2 className="text-center text-2xl font-semibold">{t('onboarding.theme.title')}</h2>
+            <h2 ref={stepHeading} tabIndex={-1} className="text-center text-2xl font-semibold">{t('onboarding.theme.title')}</h2>
             <p className="mt-2 text-center text-xs text-dark-onSurfaceVariant/60">{t('onboarding.theme.subtitle')}</p>
 
             {/* 亮暗模式 */}
@@ -301,7 +304,7 @@ export default function OnboardingFlow() {
               <div className="relative flex h-16 w-16 items-center justify-center rounded-2xl bg-md-primary/15 ring-1 ring-md-primary/30">
                 <Sparkles size={30} className="text-md-primary" />
               </div>
-              <h2 className="mt-6 text-2xl font-semibold">{t('onboarding.joule.title')}</h2>
+              <h2 ref={stepHeading} tabIndex={-1} className="mt-6 text-2xl font-semibold">{t('onboarding.joule.title')}</h2>
               <p className="mt-2 text-center text-xs leading-relaxed text-dark-onSurfaceVariant/70">{t('onboarding.joule.subtitle')}</p>
             </div>
             <div className="mt-7"><JouleAccountCard /></div>

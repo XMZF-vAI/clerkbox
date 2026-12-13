@@ -315,7 +315,9 @@ describe('real-crypto paired remote connector', () => {
     await send(socket, 'restored-device', credential.key, { kind: 'hello', challenge })
     await vi.waitFor(() => expect(service.getStatus().devices[0].online).toBe(true))
     expect(service.getStatus().pending).toEqual([])
-    expect((await decrypted(socket, 'restored-device', credential.key)).some(message => message.kind === 'connected')).toBe(true)
+    await vi.waitFor(async () => {
+      expect((await decrypted(socket, 'restored-device', credential.key)).some(message => message.kind === 'connected')).toBe(true)
+    })
   })
 
   it('coalesces concurrent invitation refreshes and keeps paired browsers active', async () => {

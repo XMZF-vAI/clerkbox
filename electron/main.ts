@@ -1668,8 +1668,11 @@ function registerIpcHandlers(chatStore: ChatStore) {
   })
   ipcMain.handle('listCommandTasks', (_event, sessionId: string) => commandTasks.list(sessionId))
   ipcMain.handle('waitForCommandTask', (_event, sessionId: string, taskId: string) => commandTasks.waitForTask(sessionId, taskId))
-  ipcMain.handle('stopCommandTask', (event, sessionId: string, taskId: string) =>
-    trustedCommandTaskCaller(event) && validCommandTaskId(sessionId) && validCommandTaskId(taskId) && commandTasks.stopTask(sessionId, taskId))
+  ipcMain.handle('stopCommandTask', async (event, sessionId: string, taskId: string) => {
+    if (!trustedCommandTaskCaller(event) || !validCommandTaskId(sessionId) || !validCommandTaskId(taskId)) return false
+    if (!commandTasks.stopTask(sessionId, taskId)) return false
+    return (await commandTasks.waitForTask(sessionId, taskId))?.status === 'stopped'
+  })
   ipcMain.handle('cancelCommandTaskCall', (event, call: CommandTaskCall) =>
     trustedCommandTaskCaller(event) && validCommandTaskCall(call) && commandTasks.cancelCall(call))
 

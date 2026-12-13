@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   MessageSquare,
   Settings,
@@ -26,8 +26,6 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useChatStore } from '../../stores/chat-store'
 import ConfirmDialog from '../ui/ConfirmDialog'
-import RemoteAccessDialog from '../remote/RemoteAccessDialog'
-import BotsDialog from '../bots/BotsDialog'
 import ModeToggle from './ModeToggle'
 import SessionDetailsCard from './SessionDetailsCard'
 import { isWebUIMode } from '../../lib/ipc-client'
@@ -44,6 +42,9 @@ import { formatShortcut } from '../../lib/commands'
 import { filterArchivedSessions } from '../../lib/session-archive'
 import { usePermissionStore } from '../../stores/permission-store'
 import { useInteractiveStore } from '../../stores/interactive-store'
+
+const RemoteAccessDialog = lazy(() => import('../remote/RemoteAccessDialog'))
+const BotsDialog = lazy(() => import('../bots/BotsDialog'))
 
 interface SidebarProps {
   collapsed: boolean
@@ -321,8 +322,10 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
             <User size={18} />
           )}
         </button>
-        {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
-        {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+        <Suspense fallback={null}>
+          {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
+          {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+        </Suspense>
       </aside>
     )
   }
@@ -683,8 +686,10 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
       )}
 
       {/* 远程访问弹窗：WebUI 的启动/停止/二维码与 IM 机器人管理都搬进了弹窗，侧栏只留开关 */}
-      {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
-      {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+      <Suspense fallback={null}>
+        {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
+        {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+      </Suspense>
     </aside>
   )
 }

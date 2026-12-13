@@ -2496,7 +2496,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             onClick={isStreaming ? onStop : handleSend}
             disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
             aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
-            title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : t('chat.sendMessageAria')}
+                    title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
             className={`chat-toolbar-send md-focus h-9 w-9 max-md:h-11 max-md:w-11 flex-shrink-0 flex items-center justify-center rounded-md3-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
               isStreaming
                 ? 'bg-md-error text-md-onError hover:bg-md-error/90'

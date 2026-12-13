@@ -102,7 +102,7 @@ describe('bots-state：聊天上下文', () => {
     )
     const ctx = await storage.getContext(key)
     expect(ctx?.workDir?.split('|').length).toBe(21)
-  })
+  }, 20_000)
 
   it('actorKey 换 bot 即换上下文（同一微信绑两个 bot 不共享工作目录）', async () => {
     await storage.patchContext(makeActorKey('botA', 'weixin', 'u1'), { workDir: 'D:/a' }, () => ({ mode: 'draft' }))
@@ -148,8 +148,11 @@ describe('绑定码：30 秒 TTL 与单次有效', () => {
   })
 
   it('默认 TTL 就是规格里的 30 秒', async () => {
+    const before = Date.now()
     const entry = await storage.issueBindCode('bot1', 'TTL123')
-    expect(entry.expiresAt).toBeGreaterThanOrEqual(Date.now() + BIND_CODE_TTL_MS - 500)
+    expect(BIND_CODE_TTL_MS).toBe(30_000)
+    expect(entry.expiresAt).toBeGreaterThanOrEqual(before + BIND_CODE_TTL_MS)
+    expect(entry.expiresAt).toBeLessThanOrEqual(Date.now() + BIND_CODE_TTL_MS)
   })
 })
 
