@@ -486,6 +486,7 @@ async function requestAgentResync(sessionId: string | undefined, sinceSeq: numbe
 const BOTS_DESKTOP_ONLY = { ok: false, error: 'desktop-only' } as const
 
 export const ipc = {
+  knowledge: isElectron ? window.clerkbox.knowledge : undefined,
   supportsCommandTasks: (): boolean =>
     isHostMode() || (isElectron && typeof window.clerkbox.startCommandTask === 'function'),
   getWebUICapabilities: (): Promise<WebUICapabilities> => {

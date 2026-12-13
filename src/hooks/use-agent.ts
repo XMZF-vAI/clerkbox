@@ -37,6 +37,7 @@ import { useJouleStore } from '../stores/joule-store'
 import { canSelectJouleModel } from '../lib/joule-models'
 import i18n from '../i18n'
 import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from '../types/agent'
+import { parseKnowledgeBaseIds } from '../types/knowledge'
 import { useInteractiveStore, useTodoStore } from '../stores/interactive-store'
 import { useGoalStore } from '../stores/goal-store'
 import { buildRelevantSkillReminder } from '../lib/skill-matcher'
@@ -325,7 +326,8 @@ export function useAgent(sessionId: string) {
   /** Main send message function with full ReAct loop.
    *  返回 true 表示运行真正开始（排队消息 flush 据此决定是否放回队首）。 */
   const sendMessage = useCallback(
-    async (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], suppressSessionHooks = false): Promise<boolean> => {
+    async (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], suppressSessionHooks = false, selectedKnowledgeBaseIds?: string[]): Promise<boolean> => {
+      const knowledgeBaseIds = isWebUIMode || isCloudRemoteMode() ? [] : parseKnowledgeBaseIds(selectedKnowledgeBaseIds)
       if (isCloudRemoteMode() && getRemoteConnection().state !== 'connected') {
         setError(i18n.t('remoteAccess.cloudDisconnected'))
         return false
@@ -397,6 +399,7 @@ export function useAgent(sessionId: string) {
             attachments,
             taskMode,
             skills,
+            ...(knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
             ...(skipSessionHooks ? { suppressSessionHooks: true } : {}),
             settings,
             ...(!cloudRemote && !isWebUIMode ? { advisorSelection: getAdvisorSelection(sessionId) ?? null } : {}),
@@ -450,6 +453,7 @@ export function useAgent(sessionId: string) {
         // 任务工作流随消息记录（气泡内展示 + 重启后可见）
         ...(taskMode ? { taskMode } : {}),
         ...(skills && skills.length > 0 ? { skills } : {}),
+        ...(knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
       }
       addMessage(sessionId, userMsg)
 
@@ -468,6 +472,12 @@ export function useAgent(sessionId: string) {
       void (async () => {
         try {
           const ports = makePorts()
+          if (knowledgeBaseIds.length && !session?.kind && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
+            ports.searchKnowledge = async (query) => {
+              if (!await ipc.workspaceIsLocalSession(sessionId) || !ipc.knowledge) return []
+              return ipc.knowledge.search(knowledgeBaseIds, query)
+            }
+          }
           const advisorSelection = !isWebUIMode && !session?.kind ? getAdvisorSelection(sessionId) : undefined
           if (advisorSelection && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
             ports.advisor = createAdvisorModelPort(
@@ -565,7 +575,7 @@ export function useAgent(sessionId: string) {
       if (agentClient.getState().mode === 'main') return
       const next = state.dequeueQueuedMessage(sessionId)
       if (!next) return
-      void sendMessage(next.content, next.attachments, next.taskMode ?? undefined, next.skills).then((ok) => {
+      void sendMessage(next.content, next.attachments, next.taskMode ?? undefined, next.skills, false, next.knowledgeBaseIds).then((ok) => {
         // 发送未真正开始（配置缺失等入口守卫拦截）：放回队首等下次触发，不丢消息
         if (!ok) useChatStore.getState().requeueQueuedMessage(sessionId, next)
       }).catch(() => useChatStore.getState().requeueQueuedMessage(sessionId, next))
@@ -614,7 +624,7 @@ export function useAgent(sessionId: string) {
           setError(i18n.t('agent.queueSendFailed'))
           return false
         }
-        const accepted = await sendMessage(item.content, item.attachments, item.taskMode ?? undefined, item.skills)
+        const accepted = await sendMessage(item.content, item.attachments, item.taskMode ?? undefined, item.skills, false, item.knowledgeBaseIds)
         if (accepted) useChatStore.getState().removeQueuedMessage(sessionId, item.id)
         return accepted
       } catch {

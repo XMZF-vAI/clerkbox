@@ -483,6 +483,48 @@
     background-color: rgb(var(--dark-surface-rgb));
   }
 
+  .webui-mode .remote-entry {
+    height: 100dvh;
+    overflow-y: auto;
+    padding-bottom: max(24px, env(safe-area-inset-bottom));
+  }
+
+  @media (prefers-color-scheme: light) {
+    .webui-mode .remote-entry {
+      color-scheme: light;
+      background: #f6f7fa;
+      color: #22232b;
+    }
+    .remote-entry .remote-entry-card {
+      background: #fff;
+      border-color: #dadbe3;
+    }
+    .remote-entry :is(.remote-language, .remote-secondary, .remote-invite-input, .remote-known-device > button:first-child) {
+      background: #f5f4f8;
+      border-color: #c3bfcd;
+      color: #40394c;
+    }
+    .remote-entry :is(.remote-invite-input input, .remote-invite-form label, .remote-known-devices h2) {
+      color: #302a38;
+    }
+    .remote-entry :is(.remote-entry-intro, .remote-entry-steps p, .remote-entry-footer, .remote-wordmark span, .remote-known-device small, .remote-pair-state > span, .remote-pair-state > p, .remote-forget) {
+      color: #575161;
+    }
+    .remote-entry :is(.remote-entry-mark, .remote-eyebrow, .remote-pair-code, .remote-known-icon, .remote-spinner, .remote-entry-steps svg, .remote-entry-steps p > span) {
+      color: #654497;
+    }
+    .remote-entry .remote-entry-steps {
+      border-color: #dedbe4;
+    }
+    .remote-entry .remote-error {
+      color: #862c40;
+      background: #fff0f3;
+    }
+    .remote-entry button:focus-visible {
+      outline-color: #654497;
+    }
+  }
+
   /* DOM 全屏（VIBE 全屏模式）时取消窗口圆角 */
   :root:fullscreen .app-window {
     border-radius: 0 !important;

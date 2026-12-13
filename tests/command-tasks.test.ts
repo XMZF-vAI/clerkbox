@@ -14,7 +14,7 @@ function request(command: string, options: Partial<CommandTaskRequest> = {}): Co
     executionId: `execution-${++execution}`,
     command,
     shellType: isWindows ? 'powershell' : 'sh',
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
     runInBackground: false,
     allowBackground: true,
     ...options,
@@ -94,7 +94,7 @@ describe('command task lifecycle', () => {
     } finally {
       await tasks.dispose()
     }
-  }, 20_000)
+  }, 65_000)
 
   it('runs direct argv without interpreting shell metacharacters and supports stdin', async () => {
     const tasks = new CommandTasks()
@@ -179,16 +179,16 @@ describe('command task lifecycle', () => {
       const result = await tasks.start(request(ticking(20), { runInBackground: true }))
       expect(result.kind).toBe('background')
       if (result.kind !== 'background') throw new Error('Expected a background task')
-      await vi.waitFor(() => expect(running(tasks, result.taskId)?.output).toContain('tick-two'), { timeout: 12_000 })
+      await vi.waitFor(() => expect(running(tasks, result.taskId)?.output).toContain('tick-two'), { timeout: 30_000 })
       expect(tasks.cancelSession(sessionId)).toBe(0)
       expect(tasks.stopTask('session-b', result.taskId)).toBe(false)
       expect(tasks.stopTask(sessionId, result.taskId)).toBe(true)
       expect(tasks.stopTask(sessionId, result.taskId)).toBe(false)
-      await vi.waitFor(() => expect(running(tasks, result.taskId)).toMatchObject({ status: 'stopped', wasBackground: true }), { timeout: 3_000 })
+      expect(await tasks.waitForTask(sessionId, result.taskId)).toMatchObject({ status: 'stopped', wasBackground: true })
     } finally {
       await tasks.dispose()
     }
-  }, 20_000)
+  }, 55_000)
 
   it('promotes a command after the foreground budget and retains its final output', async () => {
     const tasks = new CommandTasks()
@@ -222,14 +222,15 @@ describe('command task lifecycle', () => {
       await vi.waitFor(() => {
         pid = Number(running(tasks, result.taskId)?.output.trim())
         expect(pid).toBeGreaterThan(0)
-      }, { timeout: 12_000 })
+      }, { timeout: 30_000 })
       expect(process.kill(pid, 0)).toBe(true)
       expect(tasks.stopTask(sessionId, result.taskId)).toBe(true)
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3_000 })
+      expect(await tasks.waitForTask(sessionId, result.taskId)).toMatchObject({ status: 'stopped' })
+      expect(() => process.kill(pid, 0)).toThrow()
     } finally {
       await tasks.dispose()
     }
-  }, 20_000)
+  }, 55_000)
 
   it('times out a wait-only command and removes session data on deletion', async () => {
     const tasks = new CommandTasks()

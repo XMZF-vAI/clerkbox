@@ -157,6 +157,7 @@ export function setSessionAbortController(sessionId: string, controller: AbortCo
 }
 
 export interface ChatDraft {
+  knowledgeBaseIds?: string[]
   content: string
   attachments: MessageAttachment[]
   taskMode: TaskMode | null
@@ -166,7 +167,7 @@ export interface ChatDraft {
 export const EMPTY_CHAT_DRAFT: ChatDraft = { content: '', attachments: [], taskMode: null, compactMode: false }
 
 export function hasChatDraft(draft?: ChatDraft): boolean {
-  return !!draft && (!!draft.content || draft.attachments.length > 0 || !!draft.taskMode || draft.compactMode)
+  return !!draft && (!!draft.content || draft.attachments.length > 0 || !!draft.taskMode || draft.compactMode || !!draft.knowledgeBaseIds?.length)
 }
 
 interface ChatState {
@@ -249,6 +250,7 @@ interface ChatState {
 
 /** 排队消息条目：字段与 sendMessage 入参对齐，自动发出时原样透传 */
 export interface QueuedMessageItem {
+  knowledgeBaseIds?: string[]
   id: string
   content: string
   attachments?: MessageAttachment[]

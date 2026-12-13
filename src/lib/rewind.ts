@@ -43,6 +43,7 @@ export const MISSING_FINGERPRINT = 'missing'
  * 判定取白名单而不是黑名单：新加工具时默认落到「不可回滚」一侧，不会因为漏登记而骗人。
  */
 const READ_ONLY_TOOLS = new Set([
+  'search_knowledge',
   'read_file', 'read_image', 'list_dir', 'search_files', 'search_content',
   'web_search', 'web_fetch', 'search_memory', 'question', 'todowrite',
   'scheduled_task', 'spawn_agent', 'wait_agent', 'advisor', 'goal_set', 'goal_update', 'memory_read', 'memory_search',

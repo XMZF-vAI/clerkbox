@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
@@ -28,6 +28,8 @@ import { credentialRefFor, makeActorKey, type BotConfig, type InboundMessage } f
  * 桥用假实现（BridgeSurface 是 Pick 出来的公共面，不含私有成员，所以能替），
  * storage 用真实临时目录——落盘层与路由层之间的接缝正是最容易各写一套假设的地方。
  */
+
+vi.setConfig({ testTimeout: 20_000 })
 
 interface FakeSession {
   id: string

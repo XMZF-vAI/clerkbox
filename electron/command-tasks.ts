@@ -22,6 +22,7 @@ const MAX_EARLY_CANCELLATIONS = 256
 const EARLY_CANCELLATION_TTL_MS = 60_000
 const PREVIEW_INTERVAL_MS = 150
 const PROCESS_CLEANUP_MS = 2_000
+const WINDOWS_TREE_CLEANUP_MS = 15_000
 const MAX_DIRECT_ARGV_LENGTH = 128
 const MAX_DIRECT_ARG_LENGTH = 8_192
 const MAX_EXECUTABLE_LENGTH = 4_096
@@ -72,6 +73,7 @@ interface CommandTask {
   publishTimer?: NodeJS.Timeout
   finishTimer?: NodeJS.Timeout
   stopStatus?: StopStatus
+  stopping?: Promise<boolean>
   error?: string
   exited: boolean
   /** 远端目标的输出恒按严格 UTF-8 解码（GBK 兜底会把 Linux 上的中文读成乱码）。 */
@@ -86,28 +88,39 @@ function commandCallKey({ sessionId, toolCallId, executionId }: CommandTaskCall)
   return JSON.stringify([sessionId, toolCallId, executionId])
 }
 
-function killCommandTree(child: ChildProcess): Promise<void> {
+function killCommandTree(child: ChildProcess): Promise<boolean> {
   const pid = child.pid
-  if (!pid) return Promise.resolve()
+  if (!pid) return Promise.resolve(true)
 
   const killShell = () => {
-    if (child.exitCode !== null || child.signalCode !== null) return
-    try { child.kill('SIGKILL') } catch { /* 进程已退出 */ }
+    if (child.exitCode !== null || child.signalCode !== null) return true
+    try { return child.kill('SIGKILL') } catch { return false }
   }
   if (process.platform !== 'win32') {
-    try { process.kill(-pid, 'SIGKILL') } catch { killShell() }
-    return Promise.resolve()
+    try {
+      process.kill(-pid, 'SIGKILL')
+      return Promise.resolve(true)
+    } catch {
+      return Promise.resolve(killShell())
+    }
   }
 
   return new Promise((resolve) => {
     const killer = spawn('taskkill.exe', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-    killer.once('error', () => {
+    const deadline = setTimeout(() => {
+      killer.kill()
       killShell()
-      resolve()
+      resolve(false)
+    }, WINDOWS_TREE_CLEANUP_MS)
+    killer.once('error', () => {
+      clearTimeout(deadline)
+      killShell()
+      resolve(false)
     })
     killer.once('close', (code) => {
+      clearTimeout(deadline)
       if (code !== 0) killShell()
-      resolve()
+      resolve(code === 0)
     })
   })
 }
@@ -118,7 +131,7 @@ export class CommandTasks {
   private readonly earlyCancellations = new Map<string, number>()
   private readonly deletedSessions = new Set<string>()
   private readonly listeners = new Set<TaskListener>()
-  private readonly processCleanup = new Set<Promise<void>>()
+  private readonly processCleanup = new Set<Promise<boolean>>()
   private closed = false
 
   subscribe(listener: TaskListener): () => void {
@@ -335,17 +348,33 @@ export class CommandTasks {
   }
 
   private stop(task: CommandTask, status: StopStatus): boolean {
-    if (task.stopStatus) return false
+    if (task.stopStatus || task.exited) return false
     task.stopStatus = status
     clearTimeout(task.deadline)
     const cleanup = killCommandTree(task.child)
+    task.stopping = cleanup
     this.processCleanup.add(cleanup)
-    void cleanup.finally(() => this.processCleanup.delete(cleanup))
-    task.finishTimer ??= setTimeout(() => this.finish(task, null), PROCESS_CLEANUP_MS)
+    void cleanup.then((stopped) => {
+      this.processCleanup.delete(cleanup)
+      task.stopping = undefined
+      if (!stopped) {
+        task.stopStatus = 'failed'
+        task.error = 'Could not confirm command process tree stopped'
+      }
+      if (task.exited || !stopped) this.finish(task, null)
+      else task.finishTimer ??= setTimeout(() => {
+        if (!task.exited) {
+          task.stopStatus = 'failed'
+          task.error = 'Command process did not report exit'
+        }
+        this.finish(task, null)
+      }, PROCESS_CLEANUP_MS)
+    })
     return true
   }
 
   private finish(task: CommandTask, code: number | null, retain = true): void {
+    if (retain && task.stopping) return
     if (!this.active.delete(task.snapshot.id)) return
     clearTimeout(task.deadline)
     clearTimeout(task.finishTimer)

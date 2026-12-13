@@ -12,7 +12,9 @@
  *
  * electron 的 app 只在函数内取（require）：本模块要能被 vitest 在 node 环境下加载。
  */
-import { ipcMain } from 'electron'
+import { app, ipcMain } from 'electron'
+import { callKnowledge } from './knowledge-client'
+import { parseKnowledgeBaseIds } from '../src/types/knowledge'
 import type { BrowserWindow } from 'electron'
 import os from 'os'
 import fs from 'fs/promises'
@@ -447,12 +449,19 @@ export class AgentSessionManager {
     const sessionId = s.sessionId
     const ctx = this.contexts.get(sessionId)
     const workspace = this.workspacePort(sessionId)
+    const knowledgeBaseIds = origin?.localDesktop && !origin.remote && !origin.pairedRemote && !origin.wake
+      && workspace.target.kind === 'local' && !sessionCache.get(sessionId)?.kind
+      ? parseKnowledgeBaseIds(cmd.knowledgeBaseIds) : []
     // 唤醒入口常驻：ctx 是会话级单例，后台任务可能在两轮 run 之间 settle
     ctx.requestWake = () => this.wakeIdleSession(s)
 
     return {
       sessionId,
       settings,
+      ...(knowledgeBaseIds.length ? { searchKnowledge: async (query: string) => {
+        if (this.workspacePort(sessionId).target.kind !== 'local') return []
+        return callKnowledge(app.getPath('userData'), 'search', knowledgeBaseIds, query)
+      } } : {}),
       model: {
         stream: (body, signal) => hostModelStream(
           {
@@ -1240,6 +1249,7 @@ export class AgentSessionManager {
         attachments: cmd.attachments,
         taskMode: cmd.taskMode,
         skills: cmd.skills,
+        knowledgeBaseIds: meta.localDesktop && !meta.remote && !meta.pairedRemote ? parseKnowledgeBaseIds(cmd.knowledgeBaseIds) : undefined,
         queuedAt: Date.now(),
       }])
       return { ok: true }
@@ -1287,6 +1297,8 @@ export class AgentSessionManager {
         ...(cmd.attachments && cmd.attachments.length > 0 ? { attachments: cmd.attachments } : {}),
         ...(cmd.taskMode ? { taskMode: cmd.taskMode } : {}),
         ...(cmd.skills && cmd.skills.length > 0 ? { skills: cmd.skills } : {}),
+        ...(meta.localDesktop && !meta.remote && !meta.pairedRemote && cmd.knowledgeBaseIds?.length
+          ? { knowledgeBaseIds: parseKnowledgeBaseIds(cmd.knowledgeBaseIds) } : {}),
       }
       if (userMsg) this.persistMessage(s, userMsg)
 
@@ -1385,6 +1397,7 @@ export class AgentSessionManager {
         attachments: next.attachments,
         taskMode: next.taskMode ?? undefined,
         skills: next.skills,
+        knowledgeBaseIds: next.knowledgeBaseIds,
       }, origin, next.id)
       // Keep the original queue ID visible until admission finishes. Another device
       // can remove it during validation, and retries still refer to the same item.

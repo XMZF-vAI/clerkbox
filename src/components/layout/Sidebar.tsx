@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   MessageSquare,
   Settings,
@@ -7,6 +7,7 @@ import {
   FolderClosed,
   FolderOpen,
   Store,
+  Library,
   Loader2,
   AlertTriangle,
   ShieldAlert,
@@ -26,11 +27,9 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useChatStore } from '../../stores/chat-store'
 import ConfirmDialog from '../ui/ConfirmDialog'
-import RemoteAccessDialog from '../remote/RemoteAccessDialog'
-import BotsDialog from '../bots/BotsDialog'
 import ModeToggle from './ModeToggle'
 import SessionDetailsCard from './SessionDetailsCard'
-import { isWebUIMode } from '../../lib/ipc-client'
+import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import { isCloudRemoteMode } from '../../remote/browser'
 
 import APP_ICON from '../../assets/icon.png'
@@ -44,6 +43,9 @@ import { formatShortcut } from '../../lib/commands'
 import { filterArchivedSessions } from '../../lib/session-archive'
 import { usePermissionStore } from '../../stores/permission-store'
 import { useInteractiveStore } from '../../stores/interactive-store'
+
+const RemoteAccessDialog = lazy(() => import('../remote/RemoteAccessDialog'))
+const BotsDialog = lazy(() => import('../bots/BotsDialog'))
 
 interface SidebarProps {
   collapsed: boolean
@@ -73,7 +75,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
   const hostPermissions = usePermissionStore((s) => s.bySession)
   const localPermissions = usePermissionStore((s) => s.localBySession)
   const pendingQuestions = useInteractiveStore((s) => s.pendingQuestions)
-  const { showSkillStore, setShowSkillStore, showScheduledTasks, setShowScheduledTasks } = useUIStore()
+  const { showSkillStore, setShowSkillStore, showScheduledTasks, setShowScheduledTasks, showKnowledge, setShowKnowledge, closeAuxiliaryPages } = useUIStore()
   // 账户入口：登录态与用户信息（用于头像/文案切换）
   const accountLoggedIn = useAccountStore((s) => s.loggedIn)
   const accountUser = useAccountStore((s) => s.user)
@@ -217,7 +219,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
         />
         <button
           type="button"
-          onClick={() => { setShowSkillStore(false); setShowScheduledTasks(false); createSession() }}
+          onClick={() => { closeAuxiliaryPages(); createSession() }}
           className="md-focus w-9 h-9 flex items-center justify-center rounded-md3-md bg-md-primary text-md-onPrimary hover:bg-md-primary/90 transition-colors"
           title={t('sidebar.newChatAria')}
           aria-label={t('sidebar.newChatAria')}
@@ -245,6 +247,14 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
         >
           <Store size={18} />
         </button>
+        {ipc.knowledge && (
+          <button type="button" onClick={() => setShowKnowledge(!showKnowledge)} aria-pressed={showKnowledge}
+            title={t('knowledge.title')} aria-label={t('knowledge.title')}
+            className={'md-focus flex h-9 w-9 items-center justify-center rounded-md3-sm transition-colors ' + (showKnowledge ? 'bg-md-primary/15 text-md-primary' : 'hover:bg-dark-surfaceContainerHigh')}
+          >
+            <Library size={18} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => { setShowSkillStore(false); setShowScheduledTasks(!showScheduledTasks) }}
@@ -321,8 +331,10 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
             <User size={18} />
           )}
         </button>
-        {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
-        {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+        <Suspense fallback={null}>
+          {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
+          {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+        </Suspense>
       </aside>
     )
   }
@@ -357,7 +369,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
       <nav aria-label={t('shell.workspace')} className="shrink-0 px-3 pb-4 flex flex-col gap-1">
         <button
           type="button"
-          onClick={() => { setShowSkillStore(false); setShowScheduledTasks(false); createSession(); onNavigate?.() }}
+          onClick={() => { closeAuxiliaryPages(); createSession(); onNavigate?.() }}
           className="md-focus w-full flex min-h-10 items-center gap-2.5 px-3 py-2 max-md:min-h-11 rounded-md3-md bg-md-primary text-md-onPrimary hover:bg-md-primary/90 transition-colors text-ui-sm font-medium"
         >
           <Plus size={16} />
@@ -387,6 +399,14 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
           <Store size={16} />
           <span>{t('sidebar.skills')}</span>
         </button>
+        {ipc.knowledge && (
+          <button type="button" onClick={() => { setShowKnowledge(!showKnowledge); onNavigate?.() }} aria-pressed={showKnowledge}
+            className={'md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-3 py-2 text-ui-sm transition-colors max-md:min-h-11 ' + (showKnowledge ? 'bg-md-primary/10 font-medium text-md-primary' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh')}
+          >
+            <Library size={16} />
+            <span>{t('knowledge.title')}</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => { setShowSkillStore(false); setShowScheduledTasks(!showScheduledTasks); onNavigate?.() }}
@@ -485,15 +505,15 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
                       <div
                         key={s.id}
                         className={`sidebar-session-row relative flex items-center gap-1 rounded-md3-sm border transition-colors ${
-                          activeSessionId === s.id && !showSkillStore && !showScheduledTasks
+                          activeSessionId === s.id && !showSkillStore && !showScheduledTasks && !showKnowledge
                             ? 'border-dark-onSurfaceVariant/10 bg-dark-surfaceBright text-dark-onSurface'
                             : 'border-transparent text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
                         }`}
                       >
                         <button
                           type="button"
-                          onClick={() => { dismissSessionDetails(); setShowSkillStore(false); setShowScheduledTasks(false); setActiveSession(s.id); onNavigate?.() }}
-                          aria-current={activeSessionId === s.id && !showSkillStore && !showScheduledTasks ? 'page' : undefined}
+                          onClick={() => { dismissSessionDetails(); closeAuxiliaryPages(); setActiveSession(s.id); onNavigate?.() }}
+                          aria-current={activeSessionId === s.id && !showSkillStore && !showScheduledTasks && !showKnowledge ? 'page' : undefined}
                           aria-describedby={showDetails ? sessionDetailsId : undefined}
                           title={sessionDetailsEnabled ? undefined : statusLabel ? `${title} · ${statusLabel}` : title}
                           onPointerEnter={(event) => { if (event.pointerType === 'mouse') showSessionDetails(s.id, event.currentTarget) }}
@@ -683,8 +703,10 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
       )}
 
       {/* 远程访问弹窗：WebUI 的启动/停止/二维码与 IM 机器人管理都搬进了弹窗，侧栏只留开关 */}
-      {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
-      {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+      <Suspense fallback={null}>
+        {remoteAccessOpen && <RemoteAccessDialog onClose={() => setRemoteAccessOpen(false)} />}
+        {botsOpen && <BotsDialog onClose={() => setBotsOpen(false)} />}
+      </Suspense>
     </aside>
   )
 }

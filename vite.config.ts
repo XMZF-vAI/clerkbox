@@ -1,6 +1,8 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'fs'
+import { tmpdir } from 'node:os'
 import { resolve } from 'path'
 
 // 版本号唯一来源是 package.json：渲染层以 __APP_VERSION__ 常量注入（About 页显示用），
@@ -9,6 +11,7 @@ import { resolve } from 'path'
 // 故用 transform 插件统一覆盖 dev 与 build 两端。
 const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string }
 const webuiBuild = process.env.CLERKBOX_BUILD_TARGET === 'webui'
+const viteCacheDir = resolve(tmpdir(), 'clerkbox-vite-cache', createHash('sha256').update(__dirname).digest('hex').slice(0, 16))
 
 const injectAppVersion = (): Plugin => ({
   name: 'inject-app-version',
@@ -41,10 +44,11 @@ const injectCsp = (): Plugin => ({
   },
 })
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [react(), injectCsp(), injectAppVersion()],
   base: './',
-  root: webuiBuild ? resolve(__dirname, 'webui') : '.',
+  cacheDir: viteCacheDir,
+  root: webuiBuild && command === 'build' ? resolve(__dirname, 'webui') : '.',
   publicDir: resolve(__dirname, 'public'),
   build: {
     outDir: resolve(__dirname, webuiBuild ? 'dist-webui' : 'dist'),
@@ -52,6 +56,18 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: resolve(__dirname, webuiBuild ? 'webui/index.html' : 'index.html'),
+      },
+      output: {
+        manualChunks(id) {
+          if (id.includes('/node_modules/react-dom/')) return 'react-dom'
+          if (id.includes('/node_modules/i18next/') || id.includes('/node_modules/react-i18next/')) return 'i18n'
+          if (id.includes('/src/i18n/locales/')) return 'locales'
+          if (id.includes('/src/agent-core/')) return 'agent-core'
+          if (id.includes('/src/components/chat/ChatInput.tsx')) return 'chat-input'
+          if (id.includes('/src/lib/tool-registry.ts')) return 'tool-registry'
+          if (id.includes('/node_modules/@tanstack/virtual-core/')) return 'virtual-list'
+          if (id.includes('/node_modules/@material/material-color-utilities/')) return 'material-color'
+        },
       },
     },
   },
@@ -74,4 +90,4 @@ export default defineConfig({
       ignored: ['**/release-out/**'],
     },
   },
-})
+}))

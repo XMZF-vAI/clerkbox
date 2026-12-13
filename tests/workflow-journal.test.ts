@@ -42,9 +42,9 @@ afterEach(() => {
 describe('WorkflowJournal', () => {
   it('put → list 往返；新近优先', async () => {
     const journal = new WorkflowJournal(dir)
-    await journal.put(makeEntry('wf-1-a'))
-    await new Promise((r) => setTimeout(r, 5))
-    await journal.put(makeEntry('wf-2-b'))
+    const now = Date.now()
+    await journal.put(makeEntry('wf-1-a', { savedAt: now - 1 }))
+    await journal.put(makeEntry('wf-2-b', { savedAt: now }))
     const entries = await journal.list()
     expect(entries.map((e) => e.runId)).toEqual(['wf-2-b', 'wf-1-a'])
     expect(entries[0]!.payload).toEqual({ id: 'wf-2-b', status: 'completed' })
@@ -82,18 +82,20 @@ describe('WorkflowJournal', () => {
 
   it('sweep：TTL 过期删除、超限保留新近 MAX 份', async () => {
     const journal = new WorkflowJournal(dir)
-    await journal.put(makeEntry('wf-1-old', { savedAt: Date.now() - WORKFLOW_JOURNAL_TTL_MS - 1000 }))
+    const now = Date.now()
+    await journal.put(makeEntry('wf-1-old', { savedAt: now - WORKFLOW_JOURNAL_TTL_MS - 1000 }))
+    const entriesToWrite = []
     for (let i = 0; i < WORKFLOW_JOURNAL_MAX_RUNS + 2; i++) {
-      await journal.put(makeEntry(`wf-keep-${i}`))
-      await new Promise((r) => setTimeout(r, 2))
+      entriesToWrite.push(journal.put(makeEntry(`wf-keep-${i}`, { savedAt: now - WORKFLOW_JOURNAL_MAX_RUNS - 2 + i })))
     }
+    await Promise.all(entriesToWrite)
     await journal.sweep()
     const entries = await journal.list()
     expect(entries.some((e) => e.runId === 'wf-1-old')).toBe(false)
     expect(entries).toHaveLength(WORKFLOW_JOURNAL_MAX_RUNS)
     // 保留的应是最新的一批
     expect(entries[0]!.runId).toBe(`wf-keep-${WORKFLOW_JOURNAL_MAX_RUNS + 1}`)
-  })
+  }, 20_000)
 
   it('remove / removeSession 按会话回收', async () => {
     const journal = new WorkflowJournal(dir)

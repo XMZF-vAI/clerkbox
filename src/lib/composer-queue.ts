@@ -36,6 +36,7 @@ function restoreItemDraft(sessionId: string, item: QueuedMessageItem) {
     content: item.content,
     attachments: item.attachments ?? [],
     taskMode: item.taskMode ?? null,
+    knowledgeBaseIds: item.knowledgeBaseIds,
     compactMode: false,
   })
 }

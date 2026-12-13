@@ -94,6 +94,7 @@ export interface WorkspaceFileHit {
 }
 
 export interface MessageRow {
+  knowledge_base_ids?: string[]
   id: string
   session_id: string
   role: string
@@ -584,6 +585,7 @@ export interface GitWorktreeRemoveResult {
 export type VoiceRecognitionLanguage = 'zh' | 'en'
 
 export interface ClerkBoxAPI {
+  knowledge: import('./knowledge').KnowledgeAPI
   selectFolder: () => Promise<string | null>
   selectImageFile: () => Promise<string | null>
   selectChatFiles: () => Promise<string[] | null>

@@ -232,6 +232,7 @@ export interface AgentPorts {
   settings: AgentSettings
   model: AgentModelPort
   advisor?: AdvisorModelPort
+  searchKnowledge?(query: string): Promise<import('../types/knowledge').KnowledgeSource[]>
   tools: AgentToolPort
   store: AgentStorePort
   permission: AgentPermissionPort

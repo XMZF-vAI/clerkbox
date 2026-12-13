@@ -185,6 +185,7 @@ export interface RewindOutcome {
 }
 
 export interface Message {
+  knowledgeBaseIds?: string[]
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
@@ -263,6 +264,7 @@ export interface ToolResultImage {
 }
 
 export interface ToolResult {
+  knowledgeSources?: import('./knowledge').KnowledgeSource[]
   toolCallId: string
   content: string
   isError?: boolean

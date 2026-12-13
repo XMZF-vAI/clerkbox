@@ -20,6 +20,7 @@ import { ToolGroupRow } from './ToolGroupRow'
 import { buildStreamRows } from './stream-rows'
 import { parseEditDiff, type EditDiffMetaView } from './tool-renderers/shared'
 import Modal from '../ui/Modal'
+import KnowledgeSources from '../knowledge/KnowledgeSources'
 
 const fileBase = (p: string) => p.split(/[\\/]/).pop() || p
 
@@ -150,6 +151,10 @@ interface AssistantTurnStreamProps {
 export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurnStreamProps) {
   const { t } = useTranslation()
   const rows = useMemo(() => buildStreamRows(messages), [messages])
+  const sources = useMemo(() => {
+    const entries = messages.flatMap((message) => message.toolResults?.flatMap((result) => result.knowledgeSources ?? []) ?? [])
+    return [...new Map(entries.map((source) => [source.chunkId, source])).values()]
+  }, [messages])
 
   // 轮尾元信息锚定最后一条「正常助手消息」（特殊卡片不算最终回复）
   const finalAssistant = useMemo(() => {
@@ -227,6 +232,7 @@ export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurn
       })}
 
       {/* 轮尾：文件差异（中止轮）+ 截断警告 + 缓存统计 + 整轮复制 */}
+      {sources.length > 0 && <KnowledgeSources sources={sources} />}
       {diffMetas.length > 0 && <DiffChips metas={diffMetas} vibe={vibe} />}
       {isTruncated && (
         <div className="flex items-center gap-1.5 pl-0.5 text-ui-xs text-md-warning">

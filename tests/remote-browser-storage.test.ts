@@ -12,7 +12,7 @@ const h = vi.hoisted(() => ({
 }))
 vi.mock('../src/lib/ipc-client', () => ({ isWebUIMode: true, ipc: { kvGet: h.kvGet, kvPatch: h.kvPatch, kvSet: h.kvSet, kvRemove: h.kvRemove } }))
 vi.mock('../src/remote/browser', () => ({ isCloudRemoteMode: () => h.cloud, getRemoteStorageScope: () => h.scope }))
-import { flushSharedStorage, refreshSharedState, sharedStorage, subscribeSharedState } from '../src/lib/shared-storage'
+import { flushSharedStorage, refreshSharedState, reloadSharedState, sharedStorage, subscribeSharedState } from '../src/lib/shared-storage'
 let local: Map<string, string>
 let events: unknown[]
 const saved = (state: Record<string, unknown>) => JSON.stringify({ state, version: 0 })
@@ -87,7 +87,7 @@ describe('shared paired workbench persistence', () => {
     await refreshSharedState(); off()
     expect(changed).toHaveBeenCalledWith('clerkbox-settings')
   })
-  it('reports conflicting edits and reloads host state instead of overwriting it', async () => {
+  it('reports conflicting edits and retains them until the user reloads the host state', async () => {
     h.host.set('clerkbox-settings', saved({ model: 'before' }))
     await sharedStorage!.getItem('clerkbox-settings')
     h.host.set('clerkbox-settings', saved({ model: 'other-device' }))
@@ -96,6 +96,9 @@ describe('shared paired workbench persistence', () => {
     expect(events).toHaveLength(1)
     expect(JSON.parse(h.host.get('clerkbox-settings')!).state.model).toBe('other-device')
     await refreshSharedState()
+    expect((await sharedStorage!.getItem('clerkbox-settings'))?.state).toEqual({ model: 'this-device' })
+    await reloadSharedState('clerkbox-settings')
+    expect((await sharedStorage!.getItem('clerkbox-settings'))?.state).toEqual({ model: 'other-device' })
     await expect(flushSharedStorage()).resolves.toBeUndefined()
   })
   it('keeps the previous merge base until the changed host state reaches the store', async () => {

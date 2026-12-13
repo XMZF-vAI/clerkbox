@@ -24,6 +24,7 @@ import ConfirmDialog from '../ui/ConfirmDialog'
 import ClerkBoxMascot, { type ClerkBoxMood } from '../ui/ClerkBoxMascot'
 import BranchSwitcher from '../git/BranchSwitcher'
 import WorkSkillSwitcher from './WorkSkillSwitcher'
+import KnowledgePicker from '../knowledge/KnowledgePicker'
 import { resolveAgentPhase, useAgentActivity } from './AgentStatusIndicator'
 import { useIsMobile } from '../../hooks/use-mobile'
 import { useShallow } from 'zustand/react/shallow'
@@ -195,7 +196,7 @@ function ComposerMascot({ sessionId, messages, isStreaming }: {
 
 interface ChatInputProps {
   sessionId: string
-  onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[]) => Promise<boolean>
+  onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], knowledgeBaseIds?: string[]) => Promise<boolean>
   onManualCompact?: (instructions?: string) => Promise<boolean>
   isCompacting?: boolean
   isStopping?: boolean
@@ -542,7 +543,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     const sentDraft = state.drafts[sessionId] ?? EMPTY_CHAT_DRAFT
     state.setDraftSubmitting(sessionId, true)
     try {
-      if (await onSend(text, files, mode, skills)) {
+      if (await onSend(text, files, mode, skills, sentDraft.knowledgeBaseIds)) {
         useChatStore.getState().clearDraft(sessionId, sentDraft)
       }
     } catch (error) {
@@ -596,6 +597,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         content: trimmed,
         ...(attachments.length ? { attachments } : {}),
         ...(taskMode ? { taskMode } : {}),
+        ...(draft.knowledgeBaseIds?.length ? { knowledgeBaseIds: draft.knowledgeBaseIds } : {}),
         ...(activeSkills.length
           ? { skills: activeSkills.map(({ id, name, icon, slug }) => ({ id, name, icon, slug })) }
           : {}),
@@ -1902,6 +1904,16 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             <Slash size={15} />
           </button>
 
+          {ipc.knowledge && !cloudRemote && !currentSession?.kind && (
+            <KnowledgePicker
+              sessionId={sessionId}
+              selected={draft.knowledgeBaseIds}
+              onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
+              disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
+              vibe={vibe}
+            />
+          )}
+
           {/* Working folder button + popover */}
           <div className="relative" ref={folderPopoverRef}>
             <button
@@ -2496,7 +2508,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             onClick={isStreaming ? onStop : handleSend}
             disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
             aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
-            title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : t('chat.sendMessageAria')}
+                    title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
             className={`chat-toolbar-send md-focus h-9 w-9 max-md:h-11 max-md:w-11 flex-shrink-0 flex items-center justify-center rounded-md3-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
               isStreaming
                 ? 'bg-md-error text-md-onError hover:bg-md-error/90'
