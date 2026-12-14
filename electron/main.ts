@@ -25,7 +25,6 @@ import * as http from 'http'
 import * as net from 'net'
 import * as dns from 'dns'
 import * as os from 'os'
-import * as cheerio from 'cheerio'
 import * as yaml from 'js-yaml'
 import { registerApiProxyHandlers, bindApiProxyCleanup, startChatStream, abortChatStream, type ApiConnConfig } from './api-proxy'
 import { handlerRegistry, setStreamHandlers, startWebUI, stopWebUI, getWebUIStatus, getLanAddresses, pushAgentEvent, setAgentEventBridge } from './webui-server'
@@ -3912,7 +3911,8 @@ async function searchWithBingHtml(query: string, count: number): Promise<SearchR
   const url = `https://cn.bing.com/search?q=${encodeURIComponent(query)}&count=${count}&setlang=zh-CN`
   const html = await fetchUrl(url, 200000)
 
-  const $ = cheerio.load(html)
+  const { load } = await import('cheerio')
+  const $ = load(html)
   const results: SearchResult[] = []
 
   // DOM parsing tolerates small markup changes better than regular expressions.
