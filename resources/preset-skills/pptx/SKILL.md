@@ -1,34 +1,31 @@
 ---
 name: pptx
-version: 2.0.0
-description: "Use this skill any time a .pptx file is involved in any way — as input, output, or both. This includes: creating slide decks, pitch decks, or presentations; reading, parsing, or extracting text from any .pptx file (even if the extracted content will be used elsewhere, like in an email or summary); editing, modifying, or updating existing presentations; combining or splitting slide files; working with templates, layouts, speaker notes, or comments. Trigger whenever the user mentions \"deck,\" \"slides,\" \"presentation,\" or references a .pptx filename, regardless of what they plan to do with the content afterward. If a .pptx file needs to be opened, created, or touched, use this skill."
-description_zh: "当 .pptx 文件以任何方式涉及时使用此技能——无论是作为输入、输出还是两者兼有。包括：创建幻灯片、演示文稿或路演材料；读取、解析或提取任何 .pptx 文件中的文本（即使提取的内容将用于其他地方，如邮件或摘要）；编辑、修改或更新现有演示文稿；合并或拆分幻灯片文件；使用模板、布局、演讲者备注或批注。当用户提及\"幻灯片\"、\"演示文稿\"、\"PPT\"或引用 .pptx 文件名时触发，无论他们计划如何使用内容。只要需要打开、创建或操作 .pptx 文件，就使用此技能。"
-icon: 📽️
+version: 2.0.1
+description: "Create, read, edit, or extract content from PowerPoint presentations (.pptx). Use for slide decks, presentation templates, slide layouts, and speaker notes when a deck is an input or the requested output."
+description_zh: "创建、读取、编辑 PowerPoint 演示文稿（.pptx），或从中提取内容。涉及幻灯片文件、PPT 模板、页面布局、演讲者备注，或要求交付演示文稿时使用。"
 category: document
 author: ClerkBox
-trigger_keywords: [PPT, pptx, 幻灯片, 演示文稿, slides, deck, 路演, 汇报, 演讲]
+trigger_keywords: [PPT, pptx, PowerPoint, 幻灯片, 演示文稿, slide deck, pitch deck, speaker notes, 演讲者备注]
 ---
 
-# PPTX Pro 2.0 — Fast Path
+# PowerPoint presentations
 
-## Core principle
+## Workflow
 
-Generate a polished, professional `.pptx` in 6–10 minutes by following a single five-step fast path:
+For a new presentation, use this five-step workflow:
 
 1. **Gather material** — collect the topic, audience, deck length, and any user-supplied source content.
 2. **Ensure environment** — verify Python + `python-pptx`; install if missing.
 3. **Write generator** — produce a single `generate.py` script with inline overflow safeguards.
-4. **Execute & self-correct** — run, fix any P0 issues in place, rerun.
-5. **Deliver** — output the `.pptx` to the current working directory with a one-paragraph QA note.
-
-This skill uses Python + python-pptx as the unified engine for all PPTX operations. Quality bars stay the same; the delivery path is faster and more predictable.
+4. **Verify** — reopen the saved deck, check its contents and layout, then regenerate any slides that need fixes.
+5. **Deliver** — save the `.pptx` to the requested location and link to it.
 
 ## When to use
 
 Use this skill for any task involving `.pptx` files:
 
-- **From scratch generation** — follow the five-step fast path in this file.
-- **Editing an existing .pptx** — follow the three-step path in `references/editing.md` (read structure → write modify script → markitdown verify). Same python-pptx engine, no XML unpacking.
+- **Creating a new deck** — follow the five steps below.
+- **Editing an existing .pptx** — follow [references/editing.md](references/editing.md). Inspect the original, edit a copy with python-pptx, then verify the saved deck against the requested changes.
 - **Read-only inspection / text extraction** — run `python -m markitdown deck.pptx` directly, or use the structured-read snippet at the top of `references/editing.md`.
 
 ## Step 1 — Gather material
@@ -44,31 +41,32 @@ If the user already gave clear instructions, skip the question round and proceed
 
 ## Step 2 — Ensure environment
 
-Run probes. If they succeed, skip install:
+Check that Python can import `pptx`:
 
 ```bash
 python -c "import pptx; print(pptx.__version__)"
-python -m markitdown --help >NUL 2>&1
 ```
 
-If they fail:
+If `pptx` is missing:
 
 ```bash
-python -m pip install --quiet python-pptx "markitdown[pptx]"
+python -m pip install --quiet python-pptx
 ```
 
 If Python itself is unavailable, note this to the user and suggest installing Python first. Do not attempt to silently install Python.
 
-If `markitdown` cannot be installed, fall back to the pure python-pptx inspection snippet from `references/editing.md` Step 1.
+Use `python -m markitdown --help` to check whether MarkItDown is available for
+text extraction. The structure inspection in [references/editing.md](references/editing.md)
+works with python-pptx alone.
 
-### Optional visual QA tools
+### Visual review tools
 
-For the optional visual check in Step 4:
+For the visual check in Step 4:
 
 - **LibreOffice** (`soffice`) — for PPTX → PDF conversion
 - **Poppler** (`pdftoppm`) — for PDF → image rendering
 
-If these are not available, skip the visual check and state this explicitly in the QA note at delivery.
+When a renderer is unavailable, complete the structural checks and mention the missing visual review at delivery.
 
 ## Step 3 — Write the generator
 
@@ -77,12 +75,13 @@ Produce a single self-contained `generate.py` in the workspace. The script must:
 - Use `python-pptx` exclusively.
 - Define a small palette object (one dominant, one or two supporting, one accent) chosen for the topic. Never default to generic blue unless the topic is genuinely blue-coded.
 - Use a recurring visual motif across slides (e.g., side accent bar, numbered chip, soft card with subtle border).
-- Set `text_frame.word_wrap = True` and `MSO_AUTO_SIZE.NONE` on every text box, then check `len(text)` against a per-box character budget. If a string would clearly overflow, truncate or rebalance before render — do not rely on a post-process script.
+- Set `text_frame.word_wrap = True` and `MSO_AUTO_SIZE.NONE` on text boxes, and use a per-box text budget to flag likely overflow. Preserve required content by rephrasing, resizing the box, or splitting the material across slides.
+- Use editable PowerPoint charts and tables when their native features fit the data. Keep source values and labels available for verification.
 - Use `Inches`, `Pt`, and `RGBColor` for measurements.
 - For CJK content, set both `font.name` and the `<a:ea>` East Asian font (see `references/python_pptx_recipes.md`) and prefer Source Han Sans / Microsoft YaHei / PingFang SC.
 - After building all slides, call `save_pptx(prs, path)` (defined in `references/python_pptx_skeleton.py`) instead of `prs.save(path)`. This wrapper saves the file and automatically strips the blank placeholder thumbnail that python-pptx inherits from its built-in template. **Never call `prs.save()` directly** — if you do, the file preview will show a white image instead of a text summary.
 
-Name the output file descriptively based on the topic and save it in the current working directory (e.g., `AI趋势分析.pptx`, `Q3-Sales-Review.pptx`). Do not use generic names like `output.pptx`. On delivery, report the final file's absolute path to the user.
+Use a descriptive filename and save it to the requested location, or to the current working directory when no location is specified.
 
 A ready-to-adapt template lives at `references/python_pptx_skeleton.py`. Common patterns (cover, two-column, stat callout, comparison, timeline, closing) live at `references/python_pptx_recipes.md`.
 
@@ -94,20 +93,22 @@ Run the generator:
 python generate.py
 ```
 
-Then run a tight inline QA pass — no separate gate scripts:
-
-- **Open check** — confirm the file exists and is non-empty.
-- **Content check** — `python -m markitdown <output>.pptx` and scan for the topic's key terms, leftover `xxxx`/`Lorem`, and obvious typos.
-- **Overflow check** — re-read the script's per-box character budgets; if any string exceeded the budget, fix and rerun.
-- **Visual check (when worth the cost)** — for ≥8 slide decks or when the deck is high-stakes, convert via `soffice` + `pdftoppm` and spot-check the cover, one dense slide, and the closer. Skip for short, low-risk decks.
-
-P0 issues (overflow, file corruption, missing user content, invented numbers, typos, orphan CJK breaks) block delivery. Fix and rerun. P1 (weak hierarchy, repeated layouts, generic icons) should be fixed unless explicitly out of scope. P2 (minor alignment, spacing drift) is polish.
-
-Never claim the deck is done while a P0 remains.
+1. **Open the saved file** with `pptx.Presentation(output_path)`. Confirm the
+   slide count and order. Check that text, charts, and tables intended to be
+   visible fit within the slide boundary.
+2. **Check content** with MarkItDown or the inspection snippet in
+   [references/editing.md](references/editing.md). Verify required text, source
+   figures, and speaker notes where requested. Remove leftover placeholders.
+3. **Inspect rendered slides** when LibreOffice and Poppler are available.
+   Review the cover and each layout used, with particular attention to dense
+   slides and changed slides. Review every slide for short, external-facing,
+   or high-stakes decks. Check overflow, unintended overlaps, font substitution,
+   contrast, and readability, then re-render slides you fix. If rendering is
+   unavailable, report the limitation after completing the structural checks.
 
 ## Step 5 — Deliver
 
-Deliver the generated `.pptx` by reporting its absolute path in the reply. Then write a one-paragraph QA note listing which checks ran and any non-blocking caveats (e.g., "visual spot-check skipped for a 6-slide internal deck"). Do not write a long postamble.
+Link to the final `.pptx`. Mention any required check that could not be completed.
 
 ## Design quick reference
 
@@ -157,8 +158,4 @@ The correct import for `RGBColor` is `from pptx.dml.color import RGBColor`. Use 
 
 - `references/python_pptx_skeleton.py` — a working starter generator with palette, motif, cover, content, stat-callout, and closing slides.
 - `references/python_pptx_recipes.md` — copy-paste recipes: two-column, comparison, timeline, stat grid, chart, CJK typography.
-- `references/editing.md` — the three-step path for editing existing `.pptx` files: read structure → write modify script → markitdown verify.
-
-## Delivery standard
-
-Report the final `.pptx` path to the user, then write a one-paragraph QA note. Never deliver a deck with P0 issues. State explicitly which inline QA checks ran and which were skipped.
+- `references/editing.md` — inspect, modify, and verify existing `.pptx` files.

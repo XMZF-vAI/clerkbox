@@ -12,6 +12,7 @@ import { isRenderedByUnifiedEntry } from './tool-renderers/resolveRenderer'
 import { ToolCallRow } from './ToolCallRow'
 import { SubAgentCard } from './SubAgentCard'
 import PathImageAttachment from './PathImageAttachment'
+import SkillIcon from './SkillIcon'
 
 interface MessageItemProps {
   message: Message
@@ -390,7 +391,7 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
                     vibe ? 'bg-white/15 text-white/90' : 'bg-dark-surface/10 text-md-onPrimaryContainer'
                   }`}
                 >
-                  {skill.icon && <span aria-hidden="true">{skill.icon}</span>}
+                  <SkillIcon skillId={skill.id} icon={skill.icon} size={11} />
                   <span className="max-w-[180px] truncate">{skill.name}</span>
                 </span>
               ))}

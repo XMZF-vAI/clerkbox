@@ -1,13 +1,12 @@
 ---
 name: xlsx
-version: 1.0.1
-description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .csv, or .tsv file (e.g., adding columns, computing formulas, formatting, charting, cleaning messy data); create a new spreadsheet from scratch or from other data sources; or convert between tabular file formats. Trigger especially when the user references a spreadsheet file by name or path — even casually (like \"the xlsx in my downloads\") — and wants something done to it or produced from it. Also trigger for cleaning or restructuring messy tabular data files (malformed rows, misplaced headers, junk data) into proper spreadsheets. The deliverable must be a spreadsheet file. Do NOT trigger when the primary deliverable is a Word document, HTML report, standalone Python script, database pipeline, or Google Sheets API integration, even if tabular data is involved."
-description_zh: "当电子表格文件是主要输入或输出时使用此技能。包括：打开、读取、编辑或修复现有的 .xlsx、.xlsm、.csv 或 .tsv 文件（如添加列、计算公式、格式化、图表、清洗数据）；从零或其他数据源创建新电子表格；在表格文件格式之间转换。当用户提及电子表格文件名或路径时触发——即使是随意提及（如\"下载文件夹里的 xlsx\"）——并希望对其进行操作或生成电子表格。也适用于将混乱的表格数据文件（格式错误的行、错位的表头、垃圾数据）清理重组为规范的电子表格。交付物必须是电子表格文件。当主要交付物是 Word 文档、HTML 报告、独立 Python 脚本、数据库管道或 Google Sheets API 集成时，即使涉及表格数据也不要触发。"
+version: 1.0.2
+description: Read, create, edit, or validate spreadsheet files such as XLSX, XLSM, CSV, and TSV. Use the skill for workbook formulas, formatting, charts, data cleaning, or analysis of an existing spreadsheet. For a table embedded in another deliverable, use that deliverable's skill unless the user also requests a spreadsheet file.
+description_zh: 读取、创建、编辑或校验 XLSX、XLSM、CSV、TSV 等电子表格文件。适用于工作簿公式、格式、图表、数据清洗和现有电子表格的分析。嵌入其他交付物的表格按该格式处理，单独需要电子表格文件时再用此技能。
 license: Proprietary. LICENSE.txt has complete terms
-icon: 📊
 category: document
 author: ClerkBox
-trigger_keywords: [Excel, xlsx, xlsm, csv, tsv, 电子表格, 表格, 公式, 图表, 数据透视表, 数据分析]
+trigger_keywords: [Excel, xlsx, xlsm, csv, tsv, 电子表格, 工作簿, 数据透视表, 电子工作表]
 ---
 
 # Spreadsheet Creation, Editing, and Analysis
@@ -18,16 +17,14 @@ You have access to multiple tools and workflows for working with `.xlsx` files �
 
 | Library | Best for |
 |---------|----------|
-| **pandas** | Bulk data manipulation, statistical analysis, quick CSV↔XLSX conversion |
+| **pandas** | Bulk data manipulation, statistical analysis, and conversion between CSV and XLSX |
 | **openpyxl** | Cell-level formatting, Excel formulas, charts, conditional formatting |
 
-## ⛔ CRITICAL — Use Formulas, Never Hardcode Calculations
+For CSV and TSV, verify delimiter, encoding, headers, and types for values such as leading-zero identifiers. These formats store data only. Use a workbook when the result needs formulas, charts, or more than one sheet.
 
-> **🚨 MANDATORY RULE — ZERO EXCEPTIONS 🚨**
->
-> **Every computed value must be an Excel formula, not a Python-calculated literal.**
-> This keeps the workbook dynamic and self-updating.
-> Violations will produce stale, non-updating spreadsheets.
+## Use formulas for values that should update
+
+Use workbook formulas for totals, ratios, and other results that should update when inputs change. Normalize or clean raw inputs in Python where necessary. A static export requested by the user can contain final values.
 
 ```python
 # ── WRONG — baking Python results into cells ──
@@ -48,20 +45,19 @@ ws['C5']  = '=(C4-C2)/C2'
 ws['D20'] = '=AVERAGE(D2:D19)'
 ```
 
-This rule applies to **all** calculations — sums, ratios, percentages, differences, etc.
-
 ## Step-by-Step Workflow
 
 1. **Pick a library** — pandas for data; openpyxl for formatting / formulas.
-2. **Open or create** the workbook.
-3. **Modify** — add/edit data, formulas, and styles.
-4. **Save** to disk.
+2. **Inspect the source** before editing. Identify target sheets, input cells, formulas, styles, and workbook features that must survive the edit.
+3. **Modify** the requested range. Keep the user's sheet names, headers, and formula requirements. For a new workbook users must fill in, identify editable cells.
+4. **Save** to a new file unless the user requests overwriting the source.
 5. **Recalculate** (mandatory when formulas are present):
    ```bash
-   python scripts/recalc.py output.xlsx
+   python "<xlsx-skill-dir>/scripts/recalc.py" "<output.xlsx>"
    ```
 6. **Inspect the JSON output** and fix any errors:
    - `status: "errors_found"` → see `error_summary` for types and locations.
+   - `error` → recalculation could not be verified. Report the cause and which checks remain unverified.
    - Common errors: `#REF!` (bad reference), `#DIV/0!` (zero denominator), `#VALUE!` (type mismatch), `#NAME?` (unknown function).
 
 ## Reading & Analysing Data
@@ -86,9 +82,10 @@ from openpyxl.styles import Font, PatternFill, Alignment
 wb = Workbook()
 ws = wb.active
 
-ws['A1'] = 'Header'
-ws.append(['Row', 'of', 'data'])
-ws['B2'] = '=SUM(A1:A10)'
+ws.append(['Sales', 'Units'])
+ws.append([100, 4])
+ws.append([150, 6])
+ws.append(['Total', '=SUM(B2:B3)'])
 
 ws['A1'].font = Font(bold=True, color='FF0000')
 ws['A1'].fill = PatternFill('solid', start_color='FFFF00')
@@ -110,21 +107,15 @@ for name in wb.sheetnames:
     print("Sheet: {}".format(name))
 
 ws['A1'] = 'Updated'
-ws.insert_rows(2)
-ws.delete_cols(3)
-
-extra = wb.create_sheet('Extra')
-extra['A1'] = 'New data'
-
 wb.save('modified.xlsx')
 ```
 
 ## Formula Recalculation
 
-Workbooks produced by openpyxl contain formula *strings* but no cached results.  Use the bundled helper to populate those values:
+Workbooks saved by openpyxl store formula definitions without computed values. Use the bundled helper on an output copy because LibreOffice can rewrite workbook parts in place. If the file depends on macros, external links, or Excel-only features, preserve the original and use an engine that supports those features for final verification.
 
 ```bash
-python scripts/recalc.py <excel_file> [timeout_seconds]
+python "<xlsx-skill-dir>/scripts/recalc.py" "<excel_file>" [timeout_seconds]
 ```
 
 **What it does:**
@@ -133,7 +124,7 @@ python scripts/recalc.py <excel_file> [timeout_seconds]
 - Scans all cells for Excel error markers
 - Emits structured JSON
 
-**Prerequisite:** LibreOffice must be installed.  The helper handles first-run configuration automatically, including sandboxed environments where Unix sockets are restricted (via `scripts/office/soffice.py`).
+The helper requires `openpyxl` and LibreOffice. It respects the ClerkBox Document Tools configuration through `scripts/office/soffice.py`, using an active managed path before `PATH` and reporting a disabled installation without trying another LibreOffice executable.
 
 ### Interpreting the Output
 
@@ -146,7 +137,7 @@ python scripts/recalc.py <excel_file> [timeout_seconds]
 }
 ```
 
-When `status` is `"errors_found"`, `error_summary` lists each error type with count and cell locations (up to 20 per type).
+When `status` is `"errors_found"`, `error_summary` lists each error type with count and cell locations (up to 20 per type). Read the JSON even if the process exits successfully. Check that key formulas remained intact and their cached values match known inputs. An error-free scan cannot detect a valid formula that references the wrong cells.
 
 ---
 
@@ -199,7 +190,7 @@ When `status` is `"errors_found"`, `error_summary` lists each error type with co
 
 - Spot-check 2–3 references before building the full model.
 - Confirm column mapping (column 64 → BL, not BK).
-- Remember row offsets (DataFrame row 5 = Excel row 6).
+- Check row and column offsets against actual workbook coordinates. With the normal `header=0` and no skipped rows, DataFrame index 0 maps to Excel row 2.
 - Guard against `NaN` — use `pd.notna()`.
 - Test far-right columns (FY data often sits in column 50+).
 - Handle multiple matches — search all occurrences, not just the first.
@@ -227,6 +218,8 @@ For the workbook itself:
 
 - Indices are **1-based** — `(row=1, column=1)` is cell A1.
 - `data_only=True` reads cached values; **warning:** saving afterward strips all formulas permanently.
+- Load `.xlsm` with `keep_vba=True` and save with the same extension. Check for unsupported objects such as shapes or slicers before using openpyxl to write an existing workbook.
+- Write merged cells through their top-left anchor. Verify dependent formulas and ranges after inserting or deleting rows or columns.
 - For large files: `read_only=True` (reading) or `write_only=True` (writing).
 - Formulas are stored as strings and require `scripts/recalc.py` to populate values.
 

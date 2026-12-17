@@ -829,8 +829,7 @@ class ToolRegistry {
 
   /**
    * 按会话锁定的 harness 模式取工具定义：兼容模式对内置工具做过滤/描述覆盖
-   * （见 harness-modes.ts，工具名与实现不变）。MCP 工具默认保留；仅
-   * dsh-minimal 例外——官方 minimal 组合不挂任何 MCP 插件，故一并裁剪。
+   * （见 harness-modes.ts，工具名与实现不变）。MCP 工具默认保留。
    *
    * Agent 动作工具（browser_/computer_）在这里统一按开关裁剪。
    * 放在这一层而不是模型请求前另做一遍，是因为兼容模式的 transformTools 也是
@@ -838,6 +837,9 @@ class ToolRegistry {
    */
   getDefinitionsForMode(mode: HarnessMode, allowBackgroundCommands = true): ToolDefinition[] {
     const visible = this.builtinDefinitions.filter((t) => this.isAgentActionDefinitionVisible(t.name))
+    const platform = typeof ipc.platform === 'function'
+      ? ipc.platform()
+      : typeof process !== 'undefined' ? process.platform : ''
     const addCommandOptions = (tools: ToolDefinition[]) => allowBackgroundCommands && ipc.supportsCommandTasks?.()
       ? tools.map((t) => t.name === 'execute_command' ? withCommandTaskOptions(t) : t)
       : tools
@@ -848,9 +850,8 @@ class ToolRegistry {
       return this.mcpDefinitions.length === 0 ? guided : [...guided, ...this.mcpDefinitions]
     }
     const content = HARNESS_MODE_CONTENT[mode]
-    const transform = content.transformTools
-    const builtins = addCommandOptions(transform ? transform(visible) : visible)
-    return content.includeMcpTools === false ? builtins : [...builtins, ...this.mcpDefinitions]
+    const builtins = addCommandOptions(content.transformTools ? content.transformTools(visible, platform) : visible)
+    return [...builtins, ...this.mcpDefinitions]
   }
 
   private isAgentActionDefinitionVisible(name: string): boolean {
@@ -862,6 +863,14 @@ class ToolRegistry {
 
   /** Execute a tool by name */
   async execute(name: string, args: Record<string, unknown>, ctx?: ToolContext): Promise<string> {
+    const actionFamily = agentActionFamily(name)
+    if (actionFamily === 'browser' && !this.agentActionsEnabled.browser) {
+      return `Error: ${name} is not available. Turn on "Browser use" in Settings to let the agent control the built-in browser.`
+    }
+    if (actionFamily === 'computer' && !this.agentActionsEnabled.computer) {
+      return `Error: ${name} is not available. Turn on "Computer use" in Settings to let the agent control this computer.`
+    }
+
     switch (name) {
       case 'read_file': {
         const path = String(args.path)
@@ -1468,20 +1477,11 @@ class ToolRegistry {
       default: {
         // Agent 动作工具（browser_* / computer_*）：同样不占 switch case 位，实现分别在
         // browser-tools.ts / computer-tools.ts，未命中返回 null 继续往下走。
-        // 执行侧再查一次开关：可见性只挡住「模型主动调用」，挡不住重放旧会话里
-        // 已写好的调用、兼容模式漏网等情况。用户关了就是关了，fail-closed。
-        const family = agentActionFamily(name)
-        if (family === 'browser' && !this.agentActionsEnabled.browser) {
-          return `Error: ${name} is not available. Turn on "Browser use" in Settings to let the agent control the built-in browser.`
-        }
-        if (family === 'computer' && !this.agentActionsEnabled.computer) {
-          return `Error: ${name} is not available. Turn on "Computer use" in Settings to let the agent control this computer.`
-        }
-        if (family === 'browser') {
+        if (actionFamily === 'browser') {
           const browserResult = await executeBrowserTool(name, args ?? {}, ctx)
           if (browserResult !== null) return browserResult
         }
-        if (family === 'computer') {
+        if (actionFamily === 'computer') {
           const computerResult = await executeComputerTool(name, args ?? {}, ctx)
           if (computerResult !== null) return computerResult
         }

@@ -1,29 +1,26 @@
 ---
 name: docx
-version: 2.0.0
-description: "Comprehensive Word (.docx) skill: create, read, edit, and manipulate Word documents end-to-end. Covers turning Markdown or structured text into polished Word output, filling reusable templates ({{token}} or reference-doc), applying correct Chinese (CJK) typography defaults, generating bespoke docs from scratch with docx-js, and low-level OOXML patching including tracked changes and comments. Triggers include any mention of 'Word doc', 'word document', '.docx', '报告', '备忘录', '信函', '合同', '会议纪要', 'Markdown 转 Word', 'md 转 docx', '套模板生成 Word', '中文 Word 报告', 'tracked changes', '修订标记', 'Word 批注', 'OOXML', or requests to insert/replace images, perform find-and-replace, or convert content into a polished Word document. Do NOT use for PDFs, spreadsheets, Google Docs, or general coding tasks unrelated to document generation."
-description_zh: "全功能 Word(.docx) 技能：端到端创建、读取、编辑和操作 Word 文档。覆盖 Markdown/结构化文本转 Word、模板套用（{{token}} 或 reference-doc 两种）、正确的中文排版默认值、用 docx-js 从零定制文档、以及 OOXML 底层修补（含修订标记、批注）。触发词：'Word 文档'、'.docx'、'报告/备忘录/信函/合同/会议纪要'、'Markdown 转 Word'、'md 转 docx'、'套模板生成 Word'、'中文 Word 报告'、'修订标记'、'Word 批注'、'OOXML'，以及插入/替换图片、查找替换、把内容转为精美 Word 文档等请求。不适用于 PDF、电子表格、Google Docs 或与文档生成无关的编程任务。"
+version: 2.0.1
+description: "Create, read, edit, or convert Word documents (.docx). Use for Markdown-to-Word conversion, Word templates, Chinese typography, and Word-specific tracked changes or comments. Use for reports, memos, contracts, and meeting minutes when Word is an input or the requested output."
+description_zh: "创建、读取、编辑或转换 Word 文档（.docx）。支持 Markdown 转 Word、套用 Word 模板、中文排版、修订和批注。报告、备忘录、合同、会议纪要涉及 Word 文件或要求交付 Word 时使用。"
 license: Proprietary
-icon: 📄
 category: document
 author: ClerkBox
-trigger_keywords: [Word, word文档, docx, 报告, 备忘录, 信函, 合同, 会议纪要, Markdown转Word, 中文排版, 修订, 批注, tracked changes, OOXML]
+trigger_keywords: [Word 文档, Word文档, docx, Markdown 转 Word, 转 Word, Word 模板, Word 修订, Word 批注, Word template]
 ---
 
-# docx-pro: Complete Word document skill
+# Word documents
 
-Single self-contained skill for everything related to `.docx` files —
-high-frequency Markdown/template workflows on top, full docx-js generation in
-the middle, and low-level OOXML patching at the bottom.
-
-A `.docx` file is a ZIP container holding a tree of XML files conforming to the
-OOXML standard. This skill works at every layer: composing Markdown and
-rendering with pandoc, generating from scratch with docx-js, and unpacking the
-archive to edit XML directly.
+Choose the workflow by the requested operation. For a new document, use the
+Markdown pipeline for ordinary prose and `docx-js` for custom layout. When
+revising an existing document, preserve its structure and formatting through
+targeted edits. For read-only tasks, go directly to **Common operations**.
+Resolve `scripts/` and `reference/` relative to this skill's directory, and
+resolve input and output paths in the user's workspace.
 
 ---
 
-## ⚠️ Golden Rule: Compose first, render second
+## Compose first, render second
 
 **The user's request/spec is NOT your Markdown input.** You must:
 
@@ -34,13 +31,13 @@ archive to edit XML directly.
 3. **Then** feed that composed Markdown to the renderer.
 
 ```
-❌ WRONG — piping the spec file directly:
+Wrong — piping the spec file directly:
 
    # The user gave you "需求.md" describing what doc to produce;
    # you must NOT render it directly:
    python scripts/md_to_docx.py 需求.md output.docx        # BAD!
 
-✅ CORRECT — compose then render:
+Correct — compose then render:
 
    # 1. Write a NEW .md with clean business content only
    #    (organize headings, tables, prose based on the spec)
@@ -82,8 +79,9 @@ finished Markdown file they want converted as-is — follow these steps in order
    required content (specific data, tables, lists), and formatting preferences
    (Chinese/English, font, layout).
 
-2. **Choose a template** — pick the closest match from `templates/`. If none
-   fits, use `report-standard.docx` as a general-purpose default.
+2. **Choose styling** — use an existing reference `.docx` when the user supplies
+   one or the workspace has a suitable template. Otherwise use Pandoc's default
+   styling or the Node renderer's CJK preset for a primarily Chinese document.
 
 3. **Compose the Markdown** — write a NEW `.md` file that contains ONLY the
    final document content a reader would see:
@@ -106,8 +104,7 @@ finished Markdown file they want converted as-is — follow these steps in order
 
 ## First step: environment check
 
-Always run the doctor once per task before generating, so you pick the right
-engine:
+Run the doctor once before generating when engine availability is unknown:
 
 ```bash
 python scripts/doctor.py
@@ -117,7 +114,7 @@ It reports availability of `pandoc`, `node` + `docx`, `soffice` (LibreOffice),
 and `pdftoppm`. Choose the engine based on results:
 
 - **pandoc available** → preferred for Markdown→docx (fastest, template-aware).
-- **pandoc missing, node available** → use the Node fallback renderer
+- **pandoc missing, Node with `docx` available** → use the Node fallback renderer
   `scripts/md_to_docx.mjs` (covers headings, lists, tables, bold/italic, code,
   images, blockquotes).
 - **soffice available** → enables `scripts/preview.py` self-check screenshots.
@@ -138,15 +135,14 @@ Convert a Markdown file (or content you wrote to a temp `.md`) into `.docx`.
 ### Preferred: pandoc
 
 ```bash
-python scripts/md_to_docx.py input.md output.docx \
-  --reference templates/report-standard.docx \
-  --toc
+python scripts/md_to_docx.py input.md output.docx
 ```
 
 `md_to_docx.py` wraps pandoc and automatically:
 - resolves relative image paths against the Markdown file's directory,
 - inserts a Table of Contents field when `--toc` is passed,
-- applies a reference document for styling (defaults to a clean A4 style),
+- applies a reference document for styling when `--reference` points to an
+  existing `.docx`, or uses Pandoc's default styles otherwise,
 - preserves fenced code blocks and tables.
 
 ### Fallback: Node renderer (no pandoc required)
@@ -164,40 +160,33 @@ fenced code blocks, blockquotes, images, horizontal rules, and links.
 
 ```bash
 python scripts/office/validate.py output.docx
-python scripts/preview.py output.docx --pages 1,2,last  # if soffice present
+python scripts/preview.py output.docx --pages 1 --outdir preview
 ```
 
-`validate.py` passing does NOT mean the layout is visually correct. For any
-multi-page or table-heavy document, render at least pages 1–2 and inspect them
-for margin overflow, squeezed tables, missing fonts, or empty TOC.
+Check the delivered document's headings, text, and required content. When
+LibreOffice and Poppler are available, render the first page and inspect it.
+For longer or table-heavy documents, add the page numbers of dense tables,
+section breaks, and the last page. Look for overflow, missing glyphs, awkward
+page breaks, and an empty table of contents. Report when visual verification
+was unavailable.
 
 ---
 
 # Part B: Template fill
 
-Generate a standard document by filling a template instead of building from
-scratch. Templates live in `templates/`:
-
-| File | Use for |
-|------|---------|
-| `report-standard.docx` | A4 report: cover, TOC, H1–H3, header/footer, page numbers |
-| `memo.docx` | Memo with To / From / Subject / Date header block |
-| `letter.docx` | Business letter with letterhead and signature block |
-| `contract.docx` | Contract skeleton with numbered clauses and signature area |
-| `meeting-minutes.docx` | Meeting minutes: attendees, agenda, decisions table |
-
-> The shipped templates are minimal style references. If a template file is
-> missing or you need a richer one, build it once with §Generating from scratch
-> and drop it into `templates/` for reuse.
+Use an existing `.docx` supplied by the user or found in the workspace. Use it
+as a styling reference for new prose, or fill its placeholders to retain the
+fixed layout and text. See [reference/templates.md](reference/templates.md)
+for template authoring.
 
 ### Reference-document workflow
 
-1. Pick the closest template from the table above.
-2. Write the body content as Markdown (per the Golden Rule).
+1. Verify that the chosen reference document exists.
+2. Compose the Markdown body before rendering.
 3. Render with the template as the reference doc:
 
 ```bash
-python scripts/md_to_docx.py body.md output.docx --reference templates/memo.docx
+python scripts/md_to_docx.py body.md output.docx --reference path/to/reference.docx
 ```
 
 ### Placeholder workflow
@@ -206,13 +195,11 @@ For templates with literal tokens like `{{title}}`, `{{date}}` in the docx,
 use the token replacer:
 
 ```bash
-python scripts/fill_template.py templates/contract.docx output.docx \
-  --set title="服务采购合同" --set party_a="甲方公司" --set date="2026-06-17"
+python scripts/fill_template.py path/to/contract.docx output.docx --set title="服务采购合同" --set party_a="甲方公司" --set date="2026-06-17"
 ```
 
-`fill_template.py` performs safe text-run replacement (handles tokens split
-across runs) without breaking document structure. It backs up nothing because
-it never edits the template in place — it always writes a new `output.docx`.
+`fill_template.py` handles tokens split across Word runs and writes a separate
+output file. Confirm all expected placeholders were filled before delivering.
 
 ---
 
@@ -335,11 +322,11 @@ const doc = new Document({
 ### Lists (NEVER use Unicode bullet characters)
 
 ```javascript
-// ❌ WRONG — literal bullet glyphs produce broken output
+// Wrong — literal bullet glyphs produce broken output
 new Paragraph({ children: [new TextRun("• Item")] })   // BAD
 new Paragraph({ children: [new TextRun("\u2022 Item")] })  // BAD
 
-// ✅ CORRECT — use LevelFormat.BULLET via numbering configuration
+// Correct — use LevelFormat.BULLET via numbering configuration
 const doc = new Document({
   numbering: {
     config: [
@@ -361,7 +348,7 @@ const doc = new Document({
   }]
 });
 
-// ⚠️ Same reference → continuous (1,2,3…4,5,6); different references → restart (1,2,3…1,2,3)
+// Same reference → continuous (1,2,3…4,5,6); different references → restart (1,2,3…1,2,3)
 ```
 
 ### Tables
@@ -622,8 +609,14 @@ Then wire markers into document.xml (see §XML Patterns → Comments).
 python scripts/office/pack.py unpacked/ output.docx --original document.docx
 ```
 
-Validates with automatic repair, condenses XML, produces the final DOCX. Pass
-`--validate false` to bypass.
+Repack to a separate output file and keep the original for comparison. Validate
+the result after repacking. For tracked changes, supply the same author used in
+the edits so the validator can check that rejecting the revisions recovers the
+original text.
+
+```bash
+python scripts/office/validate.py output.docx --original document.docx --author ClerkBox
+```
 
 **Auto-repair corrects:**
 - `durableId` values ≥ 0x7FFFFFFF (replaced with fresh IDs)
@@ -850,6 +843,8 @@ OOXML / patching / comments:
 - `LibreOffice` (`soffice`) — headless conversion, accepting tracked changes,
   preview rendering.
 - `pdftoppm` (Poppler) — required by `preview.py` to rasterize PDFs.
+- Python packages `defusedxml` and `lxml` — required by the Office schema
+  validator. Check that the same Python interpreter can import both.
 
 ## Additional resources
 

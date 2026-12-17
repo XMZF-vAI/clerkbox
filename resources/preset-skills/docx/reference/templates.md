@@ -12,7 +12,7 @@ content into them. The reference doc's *body text is ignored* — only its style
 and section setup are used.
 
 ```bash
-python scripts/md_to_docx.py body.md out.docx --reference templates/report-standard.docx
+python scripts/md_to_docx.py body.md out.docx --reference path/to/reference.docx
 ```
 
 Best for: reports, memos, letters where the structure comes from your Markdown
@@ -24,9 +24,7 @@ For documents with a fixed layout and a few variable fields (contracts, cover
 pages), put literal `{{token}}` placeholders in the template and fill them:
 
 ```bash
-python scripts/fill_template.py templates/contract.docx out.docx \
-    --set title="服务采购合同" --set party_a="甲方公司" \
-    --set party_b="乙方公司" --set date="2026-06-17"
+python scripts/fill_template.py path/to/contract.docx out.docx --set title="服务采购合同" --set party_a="甲方公司" --set party_b="乙方公司" --set date="2026-06-17"
 ```
 
 `fill_template.py` merges runs within each paragraph before replacing, so it
@@ -42,7 +40,7 @@ edits the template in place.
 - After filling, the script reports any **unfilled** tokens still present —
   treat that as a checklist, not a silent pass.
 
-## Shipped templates
+## Example template layouts
 
 | File | Layout | Typical tokens |
 |------|--------|----------------|
@@ -52,10 +50,9 @@ edits the template in place.
 | `contract.docx` | numbered clauses + signature area | `{{title}}`, `{{party_a}}`, `{{party_b}}`, `{{date}}` |
 | `meeting-minutes.docx` | attendees + agenda + decisions table | `{{meeting_title}}`, `{{date}}`, `{{attendees}}` |
 
-> The repository ships these as lightweight style references. If a template is
-> absent or you need a richer design, generate one **once** with the base
-> `docx` skill (docx-js), then save it into `templates/` so future runs reuse
-> it. This is the intended way to grow the template library.
+These filenames are examples for templates you create or receive. For a new
+document without a reference file, omit `--reference` to use Pandoc's default
+styling. If a reusable template is part of the request, create it with `docx-js`.
 
 ## Creating a new template
 
@@ -63,8 +60,8 @@ edits the template in place.
    header/footer, tables).
 2. Where a field should be variable, insert a literal `{{token}}` as plain
    text in its own run.
-3. Save the `.docx` into `templates/`.
-4. Document its tokens in the table above (or in your own notes).
+3. Save the `.docx` in the user's chosen location.
+4. Document its tokens alongside the template if the user needs a reusable copy.
 5. Use it via `fill_template.py` (tokens) or `--reference` (styling).
 
 ## CJK templates

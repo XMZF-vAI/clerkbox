@@ -251,6 +251,9 @@ async function runAppListSessions(args: Record<string, unknown>, ctx: ToolContex
   for (let i = 0; i < page.length; i++) {
     const row = page[i]!
     const marker = row.id === ctx?.sessionId ? ' <- current session' : ''
+    const harnessMode = row.harness_mode === 'codex' || row.harness_mode === 'dsh'
+      ? row.harness_mode
+      : 'default'
     let counts = ''
     if (wantCounts) {
       if (i < countLimit) {
@@ -265,7 +268,7 @@ async function runAppListSessions(args: Record<string, unknown>, ctx: ToolContex
       }
     }
     lines.push(
-      `${row.id} | ${truncateEnd(row.title || '(untitled)', 80)} | cwd=${row.working_dir || row.default_work_dir || '(none)'} | harness=${row.harness_mode || 'default'} | updated=${formatTime(row.updated_at)}${counts}${marker}`,
+      `${row.id} | ${truncateEnd(row.title || '(untitled)', 80)} | cwd=${row.working_dir || row.default_work_dir || '(none)'} | harness=${harnessMode} | updated=${formatTime(row.updated_at)}${counts}${marker}`,
     )
   }
   if (sorted.length > limit) {
@@ -446,7 +449,7 @@ export const APP_TOOLS: ToolDefinition[] = appTools
 
 /**
  * 7 个工具名的单一来源。
- * harness 兼容模式的裁剪名单（codex / grok-build / dsh 的 HIDDEN 集合）与
+ * harness 兼容模式的裁剪名单（Codex / dsh 的 HIDDEN 集合）与
  * tests/app-tools.test.ts 的权限白名单防回归断言都从这里取，避免两处各抄一份名字。
  */
 export const APP_TOOL_NAMES: readonly string[] = appTools.map((t) => t.name)

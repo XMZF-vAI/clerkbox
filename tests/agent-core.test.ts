@@ -28,7 +28,7 @@ import {
   getWorkingDir,
 } from '../src/agent-core/loop'
 import { createSeqCounter } from '../src/agent-core/protocol'
-import { ZCODE_SYSTEM_PROMPT } from '../src/lib/harness-prompts/zcode'
+import { DSH_SYSTEM_PROMPT } from '../src/lib/harness-prompts/dsh'
 import { SessionContext, SessionContextStore } from '../src/agent-core/session-context'
 import type { AgentPorts, AgentSettings, AgentStorePort, PermissionApproval } from '../src/agent-core/ports'
 import type { SkillCatalogEntry } from '../src/lib/skill-catalog'
@@ -727,23 +727,113 @@ describe('runReactLoop · harness 兼容模式', () => {
       .filter((m) => m.role === 'system')
       .map((m) => String(m.content))
 
-  it('zcode 档：静态段整体换成 ZCode prompt，动态段照常注入', async () => {
+  it('dsh 档使用官方 prompt 和独立 runtime context，过滤 ClerkBox 专属上下文', async () => {
     const { ports, model, session, tools } = makePorts({ turns: [textTurn('done')] })
-    session.harnessMode = 'zcode'
+    session.harnessMode = 'dsh'
     await runLoop(ports)
-    const systems = systemTexts(model.bodies[0])
-    expect(systems).toContain(ZCODE_SYSTEM_PROMPT)
-    // full 策略：兼容模式只替换静态段，工作目录/环境等动态段照旧注入
-    expect(systems.join('\n')).toContain('## Current Working Directory')
-    expect(systems.join('\n')).toContain('## Environment')
-    // 工具定义按模式取（注册表里做描述覆盖，工具名与实现不变）
-    expect(tools.definitions).toHaveBeenCalledWith('zcode', true)
+    const messages = (model.bodies[0] as { messages: Array<{ role: string; content: unknown }>; tools: Array<{ function: { name: string } }> }).messages
+    expect(messages.find((message) => message.role === 'system')?.content).toBe(DSH_SYSTEM_PROMPT.replaceAll('{{model}}', 'test-model'))
+    const runtimeContext = messages.find((message) => message.role === 'user')?.content
+    expect(String(runtimeContext)).toContain('<system-reminder>')
+    expect(String(runtimeContext)).toContain('Current working directory: "D:\\\\proj')
+    expect(String(runtimeContext)).not.toContain('## .clerkbox Working Directory')
+    expect(String(runtimeContext)).not.toContain('### 🧩 Skill Catalog')
+    expect((model.bodies[0] as { tools: Array<{ function: { name: string } }> }).tools.map((tool) => tool.function.name)).toContain('read')
+    expect(tools.definitions).toHaveBeenCalledWith('default', true)
+  })
+
+  it('Codex official tool names map to matching local core handlers', async () => {
+    const { ports, model, session } = makePorts({
+      toolDefs: [
+        ...DEFAULT_TOOLS,
+        { name: 'execute_command', description: 'Execute a command', parameters: { type: 'object' } },
+        { name: 'todowrite', description: 'Update todos', parameters: { type: 'object' } },
+      ],
+      turns: [
+        toolTurn('exec_command', { cmd: 'Get-Location', workdir: 'D:\\project' }),
+        toolTurn('update_plan', { plan: [{ step: 'Inspect the project', status: 'in_progress' }] }),
+        textTurn('done'),
+      ],
+    })
+    session.harnessMode = 'codex'
+
+    await runLoop(ports)
+
+    expect((model.bodies[0] as { tools: Array<{ function: { name: string } }> }).tools.map((tool) => tool.function.name))
+      .toEqual(['exec_command', 'update_plan'])
+    expect(ports.tools.execute).toHaveBeenNthCalledWith(
+      1,
+      'execute_command',
+      expect.objectContaining({ command: 'Get-Location', cwd: 'D:\\project', shell: 'powershell' }),
+      expect.any(Object),
+    )
+    expect(ports.tools.execute).toHaveBeenNthCalledWith(
+      2,
+      'todowrite',
+      { items: [{ text: 'Inspect the project', status: 'in_progress' }] },
+      expect.any(Object),
+    )
+    expect(session.messages.flatMap((message) => message.toolCalls ?? []).map((call) => call.name))
+      .toEqual(['exec_command', 'update_plan'])
+  })
+
+  it('serializes a batch of writes under their official dsh tool names', async () => {
+    const events: string[] = []
+    const { ports, session } = makePorts({
+      toolDefs: [{ name: 'write_file', description: 'Write a file', parameters: { type: 'object' } }],
+      turns: [[
+        sse(toolCallDelta(0, 'first', 'write', '{"file_path":"example.txt","content":"first"}')),
+        sse(toolCallDelta(1, 'last', 'write', '{"file_path":"example.txt","content":"last"}')),
+        sse(finishChunk('stop')),
+      ], textTurn('done')],
+      execute: async (_name, { content }) => {
+        events.push(`start ${content}`)
+        if (content === 'first') await Promise.resolve()
+        events.push(`finish ${content}`)
+        return 'OK'
+      },
+    })
+    session.harnessMode = 'dsh'
+    await runLoop(ports)
+    expect(events).toEqual(['start first', 'finish first', 'start last', 'finish last'])
+  })
+
+  it('dsh read tool maps official file_path arguments to the workspace file reader', async () => {
+    const { ports, session, workingDir } = makePorts({ turns: [toolTurn('read', { file_path: 'src\\main.ts', offset: 3, limit: 5 }), textTurn('done')] })
+    session.harnessMode = 'dsh'
+
+    await runLoop(ports)
+
+    expect(ports.tools.execute).toHaveBeenCalledWith(
+      'read_file',
+      { path: `${workingDir}\\src\\main.ts`, offset: 3, limit: 5 },
+      expect.any(Object),
+    )
+  })
+
+  it('compat mode gives a direct unsupported result for advisor and knowledge tools', async () => {
+    const { ports, session } = makePorts({
+      turns: [
+        toolTurn('advisor', {}),
+        toolTurn('search_knowledge', { query: 'test' }),
+        textTurn('done'),
+      ],
+    })
+    session.harnessMode = 'dsh'
+    await runLoop(ports)
+    const results = session.messages.flatMap((message) => message.toolResults ?? [])
+    expect(results.every((result) => result.isError)).toBe(true)
+    expect(results.map((result) => result.content)).toEqual(expect.arrayContaining([
+      'Error: "advisor" is not supported in DSH compatibility mode.',
+      'Error: "search_knowledge" is not supported in DSH compatibility mode.',
+    ]))
+    expect(ports.tools.execute).not.toHaveBeenCalled()
   })
 
   it('default 档：不出现任何兼容模式的静态段', async () => {
     const { ports, model } = makePorts({ turns: [textTurn('done')] })
     await runLoop(ports)
-    expect(systemTexts(model.bodies[0])).not.toContain(ZCODE_SYSTEM_PROMPT)
+    expect(systemTexts(model.bodies[0])).not.toContain(DSH_SYSTEM_PROMPT)
   })
 })
 

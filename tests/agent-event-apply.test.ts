@@ -263,7 +263,7 @@ describe('其余通道', () => {
       { id: 'db1', session_id: sid, role: 'user', content: 'DB 里的', timestamp: 5 },
     ] as never)
     vi.spyOn(ipc, 'dbGetAllSessions').mockResolvedValue([
-      { id: sid, title: '新会话', created_at: 1, updated_at: 9, harness_mode: 'code' },
+      { id: sid, title: '新会话', created_at: 1, updated_at: 9, harness_mode: 'zcode' },
     ] as never)
     useChatStore.getState().remoteUpsertMessage(sid, msg({ id: 'local-only', content: '本地才有' }))
     useChatStore.getState().setStreaming(true, sid)

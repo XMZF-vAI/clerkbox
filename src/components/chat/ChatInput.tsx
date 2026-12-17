@@ -1,6 +1,6 @@
-import { useState, useRef, useId, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, useEffect, useLayoutEffect } from 'react'
+import { useState, useRef, useId, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, type CompositionEvent as ReactCompositionEvent, type SyntheticEvent, useEffect, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Plug, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, MessageSquareQuote, type LucideIcon } from 'lucide-react'
+import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Package, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, MessageSquareQuote, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
 import ReasoningEffortSlider from './ReasoningEffortSlider'
@@ -11,19 +11,20 @@ import { canSelectJouleModel } from '../../lib/joule-models'
 import { isUsableCustomProvider } from '../../lib/provider-catalog'
 import { useChatStore, EMPTY_CHAT_DRAFT, hasChatDraft, type QueuedMessageItem } from '../../stores/chat-store'
 import { useSkillsStore } from '../../stores/skills-store'
-import { useMcpStore } from '../../stores/mcp-store'
 import { useGoalStore } from '../../stores/goal-store'
 import { useUIStore } from '../../stores/ui-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import JOULE_MARK from '../../assets/joule-mark.png'
 import { HARNESS_MODE_METAS, normalizeHarnessMode } from '../../lib/harness-modes'
 import { isMacPlatform } from '../../lib/commands'
+import { getComposerCommandToken, removeComposerCommandToken, searchComposerCommands, type ComposerCommandToken, type ComposerCommandTrigger } from '../../lib/composer-commands'
 import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode, HarnessMode, ModelProvider } from '../../types/agent'
 import type { FileEntry, WebUICapabilities } from '../../types/ipc'
 import ConfirmDialog from '../ui/ConfirmDialog'
 import ClerkBoxMascot, { type ClerkBoxMood } from '../ui/ClerkBoxMascot'
 import BranchSwitcher from '../git/BranchSwitcher'
-import WorkSkillSwitcher from './WorkSkillSwitcher'
+import ComposerPicker from './ComposerPicker'
+import SkillIcon from './SkillIcon'
 import KnowledgePicker from '../knowledge/KnowledgePicker'
 import { resolveAgentPhase, useAgentActivity } from './AgentStatusIndicator'
 import { useIsMobile } from '../../hooks/use-mobile'
@@ -47,6 +48,13 @@ const TASK_COMMANDS: Array<{ id: TaskMode | 'compact'; name: string; nameKey: st
   { id: 'goal', name: 'Goal', nameKey: 'chat.cmdGoalName', icon: Target, descKey: 'chat.cmdGoalDesc' },
   COMPACT_COMMAND,
 ]
+
+interface CommandPickerState {
+  trigger: ComposerCommandTrigger
+  token: ComposerCommandToken | null
+  openedFromToolbar: boolean
+  search?: string
+}
 
 // 取路径的最后一节作为显示名（兼容 Windows/Unix 两种分隔符）
 const basename = (p: string) => p.split(/[/\\]/).filter(Boolean).pop() || p
@@ -343,8 +351,23 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     }))
   )
   const currentSession = sessions.find((s) => s.id === activeSessionId)
+  const harnessMode = normalizeHarnessMode(currentSession?.harnessMode)
+  const harnessLocked = (currentSession?.messages.length ?? 0) > 0
+  const harnessMeta = HARNESS_MODE_METAS.find((mode) => mode.id === harnessMode) ?? HARNESS_MODE_METAS[0]
+  const harnessLabel = t(harnessMeta.nameKey)
   const defaultWorkDir = currentSession?.defaultWorkDir
   const effectiveWorkDir = currentSession?.workingDir || defaultWorkDir
+  const selectHarnessMode = (mode: HarnessMode, keyboard: boolean) => {
+    if (!activeSessionId || harnessLocked || submitting) return
+    setSessionHarnessMode(activeSessionId, mode)
+    if (mode !== 'default') {
+      useChatStore.getState().updateDraft(sessionId, { taskMode: null, knowledgeBaseIds: [] })
+    }
+    setShowHarnessMenu(false)
+    const restoreTrigger = keyboard || isMobile || window.matchMedia('(pointer: coarse)').matches
+    const focusTarget = restoreTrigger ? harnessTriggerRef : textareaRef
+    focusTarget.current?.focus({ preventScroll: true })
+  }
 
   // 排队消息：仅订阅当前会话的队列（数组引用只在入队/移除时变化，流式高频 set 不经过它）
   const queuedMessages = useChatStore((s) => (activeSessionId ? s.queuedMessages[activeSessionId] : undefined))
@@ -383,7 +406,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const [advisorWorkspaceSessionId, setAdvisorWorkspaceSessionId] = useState<string>()
   const [savingAdvisorSelection, setSavingAdvisorSelection] = useState(false)
   const advisorSelection = useAdvisorSelection(sessionId)
-  const showAdvisor = !isWebUIMode && !cloudRemote && advisorWorkspaceSessionId === sessionId && Boolean(currentSession)
+  const showAdvisor = harnessMode === 'default' && !isWebUIMode && !cloudRemote && advisorWorkspaceSessionId === sessionId && Boolean(currentSession)
   const modelMenuId = useId()
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
@@ -409,16 +432,48 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     return () => { current = false }
   }, [cloudRemote, sessionId, showModelMenu])
 
-  // Harness 模式下拉（新对话可选一次，开始后锁定为标识）
   const [showHarnessMenu, setShowHarnessMenu] = useState(false)
+  const [showAddMenu, setShowAddMenu] = useState(false)
+  const addMenuId = useId()
+  const addMenuRef = useRef<HTMLDivElement>(null)
+  const addMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const harnessMenuId = useId()
   const harnessMenuRef = useRef<HTMLDivElement>(null)
   const harnessTriggerRef = useRef<HTMLButtonElement>(null)
-  // 展开/收起动画：测量面板实际高度，max-height 0↔实高平滑过渡
-  const harnessPanelRef = useRef<HTMLDivElement>(null)
-  const [harnessPanelHeight, setHarnessPanelHeight] = useState(0)
+  const harnessSelectedRef = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
-    if (showHarnessMenu) setHarnessPanelHeight(harnessPanelRef.current?.offsetHeight ?? 0)
+    if (showHarnessMenu) harnessSelectedRef.current?.focus()
   }, [showHarnessMenu])
+  useEffect(() => {
+    if (harnessLocked || submitting) setShowHarnessMenu(false)
+  }, [harnessLocked, submitting])
+
+  const openHarnessMenu = () => {
+    setShowAddMenu(false)
+    closeCommandMenu()
+    setShowModelMenu(false)
+    setShowApprovalMenu(false)
+    setShowFolderPopover(false)
+    setShowHarnessMenu(true)
+  }
+
+  const handleHarnessMenuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'))
+    const current = options.findIndex((option) => option === event.target)
+    if (current < 0) return
+
+    const positions: Record<string, number> = {
+      ArrowDown: (current + 1) % options.length,
+      ArrowUp: (current + options.length - 1) % options.length,
+      Home: 0,
+      End: options.length - 1,
+    }
+    const next = options[positions[event.key]]
+    if (!next) return
+    event.preventDefault()
+    next.focus()
+  }
 
   // 工作目录 popover 状态
   const [showFolderPopover, setShowFolderPopover] = useState(false)
@@ -439,10 +494,13 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const approvalMenuRef = useRef<HTMLDivElement>(null)
   const approvalTriggerRef = useRef<HTMLButtonElement>(null)
 
-  // "/" 命令菜单状态（任务工作流 + 技能；输入框即过滤框，"/" 后文本为过滤词）
-  const [showCommandMenu, setShowCommandMenu] = useState(false)
+  const [commandPicker, setCommandPicker] = useState<CommandPickerState | null>(null)
+  const showCommandMenu = commandPicker !== null
   const commandMenuRef = useRef<HTMLDivElement>(null)
+  const commandListRef = useRef<HTMLDivElement>(null)
+  const commandListId = useId()
   const inputBoxRef = useRef<HTMLDivElement>(null)
+  const textareaComposing = useRef(false)
   const [commandHighlight, setCommandHighlight] = useState(0)
 
   // 按字段订阅：skills 用于下拉菜单展示所有已安装技能，sessionSkillIds 用于判断激活态
@@ -452,68 +510,93 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const { setShowSkillStore } = useUIStore()
   const activeSkills = skills.filter((s) => sessionSkillIds.includes(s.id))
 
-  // MCP 服务器（"/" 菜单里可快速启停；连接状态点来自主进程推送）
-  const mcpServers = settings.mcpServers ?? []
-  const mcpStatuses = useMcpStore((s) => s.statuses)
+  const commandTrigger = commandPicker?.trigger ?? '/'
+  const commandSearchValue = commandPicker?.search ?? commandPicker?.token?.query ?? ''
+  const commandQuery = commandSearchValue.trim()
+  const commandFocusSearch = commandPicker?.openedFromToolbar === true
+  const commandUsesSearch = showCommandMenu && (isMobile || commandFocusSearch)
+  const commandItems = commandPicker ? searchComposerCommands([
+    ...(commandTrigger === '/' ? TASK_COMMANDS
+      .filter((c) => (harnessMode === 'default' || c.id === 'compact'))
+      .map((command) => ({
+        kind: 'command' as const,
+        id: command.id,
+        label: t(command.nameKey),
+        description: t(command.descKey),
+        aliases: [command.name],
+        icon: command.icon,
+      })) : []),
+    ...skills.map((skill) => ({
+      kind: 'skill' as const,
+      id: skill.id,
+      label: skill.name,
+      description: skill.description || '',
+      aliases: [skill.slug],
+      skill,
+    })),
+  ], commandQuery) : []
+  const commandSafeHighlight = Math.min(commandHighlight, commandItems.length - 1)
+  const highlightedCommandId = commandItems[commandSafeHighlight]?.id
 
-  // ── "/" 命令菜单：过滤 + 键盘导航 + 选择 ──
-  // 过滤词 = 输入框中 "/" 之后的文本（菜单打开时输入框即搜索框，对齐 TRAE 交互）
-  const commandQuery = showCommandMenu && content.startsWith('/') ? content.slice(1).trim().toLowerCase() : ''
-  const filteredCommands = TASK_COMMANDS.filter((c) =>
-    !commandQuery || c.name.toLowerCase().includes(commandQuery) || t(c.nameKey).toLowerCase().includes(commandQuery) || t(c.descKey).toLowerCase().includes(commandQuery)
-  )
-  const filteredSkills = skills.filter((s) =>
-    !commandQuery || s.name.toLowerCase().includes(commandQuery) || (s.description || '').toLowerCase().includes(commandQuery)
-  )
-  const filteredMcp = mcpServers.filter((s) =>
-    !commandQuery || s.name.toLowerCase().includes(commandQuery)
-  )
-  const commandFlatCount = filteredCommands.length + filteredSkills.length + filteredMcp.length
-  const commandSafeHighlight = commandFlatCount > 0 ? Math.min(commandHighlight, commandFlatCount - 1) : 0
+  useLayoutEffect(() => {
+    if (commandSafeHighlight < 0) return
+    const row = commandListRef.current?.querySelector(`[data-command-index="${commandSafeHighlight}"]`)
+    row?.scrollIntoView?.({ block: 'nearest' })
+  }, [commandQuery, commandSafeHighlight, commandTrigger, highlightedCommandId, isMobile])
 
-  /** 关闭命令菜单；若输入框只剩触发用的 "/" 则一并清掉 */
-  const closeCommandMenu = () => {
-    setShowCommandMenu(false)
-    setContent((v) => (v.trim() === '/' ? '' : v))
+  const closeCommandMenu = () => setCommandPicker(null)
+  const restoreTextareaFocus = (caret?: number) => {
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current
+      textarea?.focus({ preventScroll: true })
+      if (caret !== undefined) textarea?.setSelectionRange(caret, caret)
+    })
+  }
+  const closeCommandMenuAndRestoreFocus = () => {
+    closeCommandMenu()
+    restoreTextareaFocus()
   }
 
-  /** 点击 "/" 按钮打开命令菜单：空输入时补一个 "/" 作为过滤前缀并聚焦输入框 */
-  const openCommandMenu = () => {
+  const openCommandMenu = (trigger: ComposerCommandTrigger = '/') => {
     if (isStreaming) return
-    setShowCommandMenu(true)
+    setShowAddMenu(false)
+    const textarea = textareaRef.current
+    const token = textarea && getComposerCommandToken(textarea.value, textarea.selectionStart, textarea.selectionEnd)
+    setCommandPicker({ trigger, token: token && token.trigger === trigger ? token : null, openedFromToolbar: true })
     setCommandHighlight(0)
-    setContent((v) => (v.trim() === '' ? '/' : v))
-    requestAnimationFrame(() => textareaRef.current?.focus())
   }
 
-  /** 选中命令菜单某项：命令 → 设置任务芯片并关闭；压缩 → 设置压缩芯片并关闭；技能 → 切换激活态并保持菜单（可连续多选）；MCP → 切换启停 */
-  const selectCommandItem = (kind: 'command' | 'skill' | 'mcp', id: string) => {
-    if (kind === 'command') {
-      // 只清掉以 "/" 开头的过滤前缀（菜单触发态），保留用户已输入的正文，避免临时切换模式时丢字
-      // 压缩与任务工作流互斥：选中其一即清除另一个，避免残留脏状态
-      if (id === COMPACT_COMMAND.id) {
-        setTaskMode(null)
-        setCompactMode(true)
-        setContent((v) => (v.startsWith('/') ? '' : v))
-        setShowCommandMenu(false)
-        requestAnimationFrame(() => textareaRef.current?.focus())
-        return
+  const setCommandSearch = (search: string) => {
+    setCommandPicker((picker) => (picker ? { ...picker, search } : picker))
+    setCommandHighlight(0)
+  }
+
+  const activateSkill = (id: string) => {
+    const state = useSkillsStore.getState()
+    if (!state.sessionSkillIds.includes(id)) {
+      void state.toggleSessionSkill(id, effectiveWorkDir || undefined)
+    }
+  }
+
+  const selectCommandItem = (item: (typeof commandItems)[number]) => {
+    if (item.kind === 'command') {
+      setTaskMode(item.id === COMPACT_COMMAND.id ? null : item.id)
+      setCompactMode(item.id === COMPACT_COMMAND.id)
+    } else {
+      activateSkill(item.id)
+    }
+    let caret: number | undefined
+    const token = commandPicker?.token
+    if (token) {
+      const current = (useChatStore.getState().drafts[sessionId] ?? EMPTY_CHAT_DRAFT).content
+      const next = removeComposerCommandToken(current, token)
+      if (next !== current) {
+        setContent(next)
+        caret = token.start
       }
-      setCompactMode(false)
-      setTaskMode(id as TaskMode)
-      setContent((v) => (v.startsWith('/') ? '' : v))
-      setShowCommandMenu(false)
-      requestAnimationFrame(() => textareaRef.current?.focus())
-      return
     }
-    if (kind === 'mcp') {
-      // 翻转 enabled；settings 变化由 mcp-store 订阅自动同步到主进程（连接/断开 + 工具注入）
-      settings.updateSettings({
-        mcpServers: mcpServers.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)),
-      })
-      return
-    }
-    toggleSessionSkill(id, effectiveWorkDir || undefined)
+    closeCommandMenu()
+    restoreTextareaFocus(caret)
   }
 
   /** 排队消息三个操作：编辑（回填输入框并移出队列）/ 立即发送（中断并立即发出）/ 删除 */
@@ -541,9 +624,10 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     const state = useChatStore.getState()
     if (state.draftSubmitting[sessionId] || state.rewindingSessionIds.has(sessionId)) return
     const sentDraft = state.drafts[sessionId] ?? EMPTY_CHAT_DRAFT
+    const knowledgeBaseIds = harnessMode === 'default' ? sentDraft.knowledgeBaseIds : undefined
     state.setDraftSubmitting(sessionId, true)
     try {
-      if (await onSend(text, files, mode, skills, sentDraft.knowledgeBaseIds)) {
+      if (await onSend(text, files, mode, skills, knowledgeBaseIds)) {
         useChatStore.getState().clearDraft(sessionId, sentDraft)
       }
     } catch (error) {
@@ -576,7 +660,14 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const handleSend = () => {
     if (!remoteConnected || savingAdvisorSelection) return
     if (useChatStore.getState().draftSubmitting[sessionId] || useChatStore.getState().rewindingSessionIds.has(sessionId) || queueDraftBlocked || isStopping) return
+    setShowAddMenu(false)
+    closeCommandMenu()
     const trimmed = content.trim()
+    const supportedTaskMode = harnessMode === 'default' ? taskMode : null
+    if (harnessMode !== 'default' && /^\/(spec|plan|goal)(?:\s|$)/i.test(trimmed)) {
+      setFeedback(t('chat.compatibilityCommandUnsupported'))
+      return
+    }
     // AI 运行/压缩中：消息进入排队组件（可编辑/立即发送/删除，运行结束后 FIFO 自动发出）。
     // 排队条目按普通消息的完整语义入队（附件/任务芯片/技能快照原样保留，发出时透传）。
     // 压缩芯片是即时动作无法排队，忙碌时选中会随消息一并清除。
@@ -596,8 +687,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         content: trimmed,
         ...(attachments.length ? { attachments } : {}),
-        ...(taskMode ? { taskMode } : {}),
-        ...(draft.knowledgeBaseIds?.length ? { knowledgeBaseIds: draft.knowledgeBaseIds } : {}),
+        ...(supportedTaskMode ? { taskMode: supportedTaskMode } : {}),
+        ...(harnessMode === 'default' && draft.knowledgeBaseIds?.length ? { knowledgeBaseIds: draft.knowledgeBaseIds } : {}),
         ...(activeSkills.length
           ? { skills: activeSkills.map(({ id, name, icon, slug }) => ({ id, name, icon, slug })) }
           : {}),
@@ -634,23 +725,18 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
       }).finally(() => useChatStore.getState().setDraftSubmitting(sessionId, false))
       return
     }
-    // 显式 /<skill-slug> 激活：消息以已安装技能的 slug 开头 → 自动激活该技能并剥离前缀，
-    // 剩余文本作为正文发送（对齐提示词的 Slash Activation 规则；未命中技能的 "/" 前缀不拦截）
-    const slashSkillMatch = trimmed.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/)
+    // 显式 /slug 或 $slug 激活技能，后面的正文仍可一起发送。
+    const slashSkillMatch = trimmed.match(/^[/$]([\p{L}\p{M}\p{N}_-]+)(?:\s+([\s\S]*))?$/u)
     if (slashSkillMatch) {
       const matchedSkill = skills.find((s) => s.slug.toLowerCase() === slashSkillMatch[1].toLowerCase())
       if (matchedSkill) {
         const rest = (slashSkillMatch[2] || '').trim()
+        activateSkill(matchedSkill.id)
         // 仅激活、无正文无附件：清掉 "/slug" 留在输入态（芯片出现），等用户补充任务描述
         if (!rest && attachments.length === 0) {
           setContent('')
-          if (textareaRef.current) {
-            textareaRef.current.style.height = 'auto'
-          }
+          restoreTextareaFocus(0)
           return
-        }
-        if (!sessionSkillIds.includes(matchedSkill.id)) {
-          void toggleSessionSkill(matchedSkill.id, effectiveWorkDir || undefined)
         }
         const skillSnapshots: MessageSkillSnapshot[] = [
           ...activeSkills.filter((s) => s.id !== matchedSkill.id),
@@ -659,7 +745,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         void submitDraft(
           rest,
           attachments.length ? attachments : undefined,
-          taskMode ?? undefined,
+          supportedTaskMode ?? undefined,
           skillSnapshots
         )
         return
@@ -684,7 +770,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     void submitDraft(
       trimmed,
       attachments.length ? attachments : undefined,
-      taskMode ?? undefined,
+      supportedTaskMode ?? undefined,
       skillSnapshots.length ? skillSnapshots : undefined
     )
   }
@@ -863,66 +949,75 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
     })()
   }
 
-  /** 输入框 onChange：空输入框输入 "/" 打开命令菜单；菜单打开时 "/" 后文本即过滤词；
-   *  删掉 "/" 或改为普通文本则关闭菜单 */
-  const handleTextareaChange = (e: ReactChangeEvent<HTMLTextAreaElement>) => {
-    const v = e.target.value
-    setContent(v)
-    if (v.startsWith('/')) {
-      if (!showCommandMenu) {
-        setShowCommandMenu(true)
-        setCommandHighlight(0)
-      }
-    } else if (showCommandMenu) {
+  const updateCommandPickerFromTextarea = (textarea: HTMLTextAreaElement) => {
+    const token = getComposerCommandToken(textarea.value, textarea.selectionStart, textarea.selectionEnd)
+    if (!token) {
       closeCommandMenu()
+      return
+    }
+    if (commandPicker?.token?.query !== token.query || commandPicker.trigger !== token.trigger) {
+      setCommandHighlight(0)
+    }
+    setCommandPicker({ trigger: token.trigger, token, openedFromToolbar: false })
+  }
+
+  const handleTextareaChange = (e: ReactChangeEvent<HTMLTextAreaElement>) => {
+    setContent(e.currentTarget.value)
+    if (!textareaComposing.current && !(e.nativeEvent as InputEvent).isComposing) {
+      updateCommandPickerFromTextarea(e.currentTarget)
     }
   }
 
+  const handleTextareaSelect = (e: SyntheticEvent<HTMLTextAreaElement>) => {
+    if (!commandPicker || commandFocusSearch || document.activeElement !== e.currentTarget) return
+    if (textareaComposing.current) return
+    updateCommandPickerFromTextarea(e.currentTarget)
+  }
+
+  const handleTextareaCompositionStart = () => { textareaComposing.current = true }
+  const handleTextareaCompositionEnd = (e: ReactCompositionEvent<HTMLTextAreaElement>) => {
+    textareaComposing.current = false
+    updateCommandPickerFromTextarea(e.currentTarget)
+  }
+
+  const handleCommandMenuKeyDown = (e: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (!showCommandMenu) return false
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      closeCommandMenuAndRestoreFocus()
+      return true
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || commandItems.length === 0) return false
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const direction = e.key === 'ArrowDown' ? 1 : -1
+      setCommandHighlight((commandSafeHighlight + direction + commandItems.length) % commandItems.length)
+      return true
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault()
+      selectCommandItem(commandItems[commandSafeHighlight])
+      return true
+    }
+    return false
+  }
+
+  const handleCommandSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+    if (!handleCommandMenuKeyDown(e) && e.key === 'Enter') e.preventDefault()
+  }
+
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (textareaComposing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     const isEnter = e.key === 'Enter'
-    if (isEnter && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) return
     const modifierEnter = settings.sendShortcut === 'modifier-enter'
     const sendOnEnter = isEnter && !e.shiftKey && (!modifierEnter || (
       !e.altKey && (isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)
     ))
-    // /goal 带参快捷解析：`/goal <条件>` / `/goal clear` 直接回车发送（对齐 Claude Code 一行式输入），
-    // 绕过命令菜单（菜单 Enter 会把文本清成芯片模式）。无参数的 /goal 落回菜单选中 Goal 芯片。
-    if (isEnter && showCommandMenu && /^\/goal\s+\S/i.test(content)) {
-      if (sendOnEnter) {
-        e.preventDefault()
-        handleSend()
-      }
-      return
-    }
-    // 命令菜单打开时：↑↓ 导航、Enter 选中、Esc 关闭（优先于发送逻辑）
-    if (showCommandMenu && commandFlatCount > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setCommandHighlight((commandSafeHighlight + 1) % commandFlatCount)
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setCommandHighlight((commandSafeHighlight - 1 + commandFlatCount) % commandFlatCount)
-        return
-      }
-      if (isEnter && !e.shiftKey) {
-        e.preventDefault()
-        if (commandSafeHighlight < filteredCommands.length) {
-          selectCommandItem('command', filteredCommands[commandSafeHighlight].id)
-        } else if (commandSafeHighlight < filteredCommands.length + filteredSkills.length) {
-          selectCommandItem('skill', filteredSkills[commandSafeHighlight - filteredCommands.length].id)
-        } else {
-          selectCommandItem('mcp', filteredMcp[commandSafeHighlight - filteredCommands.length - filteredSkills.length].id)
-        }
-        return
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        closeCommandMenu()
-        return
-      }
-    }
+    // 带参数的 /goal 优先走发送流程，即使条件正文中恰好还有一个触发词。
+    const sendsGoalWithArguments = isEnter && /^\/goal\s+\S/i.test(content.trimStart())
+    if (!sendsGoalWithArguments && handleCommandMenuKeyDown(e)) return
     if (sendOnEnter) {
       e.preventDefault()
       handleSend()
@@ -1163,25 +1258,27 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
       if (harnessMenuRef.current && !harnessMenuRef.current.contains(e.target as Node)) {
         setShowHarnessMenu(false)
       }
-      // 命令菜单锚定在整个输入框上：框内点击（输入过滤词等）不关闭，框外点击关闭
-      if (inputBoxRef.current && !inputBoxRef.current.contains(e.target as Node)) {
-        if (showCommandMenu) {
-          setShowCommandMenu(false)
-          setContent((v) => (v.trim() === '/' ? '' : v))
-        }
+      if (showAddMenu && !addMenuRef.current?.contains(e.target as Node)) {
+        setShowAddMenu(false)
+      }
+      if (showCommandMenu &&
+        !inputBoxRef.current?.contains(e.target as Node) &&
+        !commandMenuRef.current?.contains(e.target as Node)
+      ) {
+        closeCommandMenu()
       }
       if (folderPopoverRef.current && !folderPopoverRef.current.contains(e.target as Node)) {
         setShowFolderPopover(false)
       }
     }
-    if (showModelMenu || showApprovalMenu || showCommandMenu || showFolderPopover || showHarnessMenu) {
+    if (showModelMenu || showApprovalMenu || showCommandMenu || showFolderPopover || showHarnessMenu || showAddMenu) {
       document.addEventListener('mousedown', handleClickOutside)
       return () => document.removeEventListener('mousedown', handleClickOutside)
     }
-  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu])
+  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu, showAddMenu])
 
   useEffect(() => {
-    if (!showModelMenu && !showApprovalMenu && !showCommandMenu && !showFolderPopover && !showHarnessMenu) return
+    if (!showModelMenu && !showApprovalMenu && !showCommandMenu && !showFolderPopover && !showHarnessMenu && !showAddMenu) return
 
     const handleEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
@@ -1191,27 +1288,24 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           ? approvalTriggerRef.current
           : showHarnessMenu
             ? harnessTriggerRef.current
-            : showCommandMenu
-              ? textareaRef.current
-              : folderTriggerRef.current
+              : showCommandMenu
+                ? textareaRef.current
+                : showAddMenu
+                  ? addMenuTriggerRef.current
+                  : folderTriggerRef.current
       event.stopPropagation()
       setShowModelMenu(false)
       setShowApprovalMenu(false)
-      setShowCommandMenu(false)
+      closeCommandMenu()
       setShowFolderPopover(false)
       setShowHarnessMenu(false)
-      if (showCommandMenu) setContent((v) => (v.trim() === '/' ? '' : v))
-      requestAnimationFrame(() => trigger?.focus())
+      setShowAddMenu(false)
+      requestAnimationFrame(() => trigger?.focus({ preventScroll: true }))
     }
 
     document.addEventListener('keydown', handleEscape)
     return () => document.removeEventListener('keydown', handleEscape)
-  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu])
-
-  // Harness 模式：会话未开始（无消息）时可改，开始后锁定为只读标识
-  const harnessMode = normalizeHarnessMode(currentSession?.harnessMode)
-  const harnessLocked = (currentSession?.messages.length ?? 0) > 0
-  const harnessMeta = HARNESS_MODE_METAS.find((m) => m.id === harnessMode) ?? HARNESS_MODE_METAS[0]
+  }, [showModelMenu, showApprovalMenu, showCommandMenu, showFolderPopover, showHarnessMenu, showAddMenu])
 
   // 审批档位元数据（图标 + 标签；完全访问用警告色，对齐 TRAE）
   const approvalMode = settings.approvalMode
@@ -1298,8 +1392,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
   // Box class: vibe uses liquid glass（relative 供 "/" 命令菜单 absolute 锚定）
   const boxClass = vibe
-    ? `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto liquid-glass rounded-md3-md px-4 py-3 gap-3 focus-within:border-white/40 transition-colors`
-    : `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto bg-dark-surfaceBright rounded-md3-md px-4 py-3 gap-3 border border-dark-onSurfaceVariant/15 shadow-elevation-1 focus-within:border-md-primary/40 transition-[border-color,box-shadow]`
+    ? `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto liquid-glass rounded-full px-2.5 py-1.5 gap-1 focus-within:border-white/40 transition-colors`
+    : `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto bg-dark-surfaceBright rounded-full px-2.5 py-1.5 gap-1 border border-dark-onSurfaceVariant/15 shadow-elevation-1 focus-within:border-md-primary/40 transition-[border-color,box-shadow]`
 
   return (
     <div className={outerClass} style={outerStyle}>
@@ -1337,157 +1431,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           </div>
         </div>
       ))}
-      {/* Harness 模式行（对话框上方）：新对话可选一次并展示小字解析；开始后锁定为「模式名 + 小字」提醒。
-          选项为内联展开（参与文档流、把输入框下推），非浮层——不与顶栏/消息内容产生遮挡关系 */}
-      <div className={`mb-2 px-1 max-w-5xl mx-auto min-w-0 ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`} ref={harnessMenuRef}>
-        <div className="flex items-center gap-1.5 min-w-0">
-          {harnessLocked ? (
-            <>
-              <Layers size={12} className="flex-shrink-0 opacity-70" />
-              <span className="text-ui-xs font-medium flex-shrink-0">{t(harnessMeta.nameKey)}</span>
-              <Lock size={10} className="flex-shrink-0 opacity-50" />
-              <span
-                className={`text-ui-xs truncate min-w-0 ${vibe ? 'text-white/65' : 'text-dark-onSurfaceVariant/80'}`}
-                title={t(harnessMeta.descKey)}
-              >
-                · {t(harnessMeta.descKey)}
-              </span>
-            </>
-          ) : (
-            <>
-              <button
-                ref={harnessTriggerRef}
-                type="button"
-                onClick={() => setShowHarnessMenu((v) => !v)}
-                className={`md-focus flex items-center gap-1 min-h-8 max-md:min-h-11 px-1.5 -mx-1 flex-shrink-0 rounded-md3-sm transition-colors ${
-                  harnessMode !== 'default'
-                    ? vibe
-                      ? 'bg-md-tertiary/25 text-md-tertiary hover:bg-md-tertiary/35'
-                      : 'bg-md-tertiary/10 text-md-tertiary hover:bg-md-tertiary/20'
-                    : vibe
-                      ? 'hover:bg-white/10'
-                      : 'hover:bg-dark-surfaceContainer'
-                }`}
-                aria-label={t('chat.harnessAria')}
-                aria-controls="chat-harness-menu"
-                aria-expanded={showHarnessMenu}
-              >
-                <Layers size={12} />
-                <span className="text-ui-xs font-medium">{t(harnessMeta.nameKey)}</span>
-                <ChevronDown size={10} className={`transition-transform ${showHarnessMenu ? 'rotate-180' : ''}`} />
-              </button>
-              <span
-                className={`text-ui-xs truncate min-w-0 ${vibe ? 'text-white/65' : 'text-dark-onSurfaceVariant/80'}`}
-                title={t(harnessMeta.descKey)}
-              >
-                · {t(harnessMeta.descKey)}
-              </span>
-            </>
-          )}
-        </div>
-        {!harnessLocked && (
-          <div
-            aria-hidden={!showHarnessMenu}
-            inert={!showHarnessMenu}
-            className="overflow-hidden transition-[max-height,opacity,visibility] duration-200 ease-out motion-reduce:transition-none"
-            style={{
-              maxHeight: showHarnessMenu ? Math.max(harnessPanelHeight, 1) : 0,
-              opacity: showHarnessMenu ? 1 : 0,
-              visibility: showHarnessMenu ? 'visible' : 'hidden',
-            }}
-          >
-            <div ref={harnessPanelRef} className="pt-1.5 min-h-0">
-              <div id="chat-harness-menu" className={`w-80 max-w-full rounded-md3-md py-1 max-h-[45dvh] overflow-y-auto overscroll-contain ${
-                vibe
-                  ? 'bg-black/60 border border-white/15 backdrop-blur-2xl text-white shadow-elevation-3'
-                  : 'bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/10 shadow-elevation-3'
-              }`}>
-                <div className="px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider opacity-50">
-                  {t('chat.harnessGroupDefault')}
-                </div>
-                {HARNESS_MODE_METAS.filter((m) => m.group === 'default').map((m) => {
-                  const active = harnessMode === m.id
-                  return (
-                    <button
-                      type="button"
-                      key={m.id}
-                      onClick={() => { if (activeSessionId) { setSessionHarnessMode(activeSessionId, m.id); setShowHarnessMenu(false) } }}
-                      className={`w-full flex items-start gap-2.5 px-3 py-2.5 max-md:py-3.5 text-left transition-colors ${
-                        active
-                          ? vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh'
-                          : vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'
-                      }`}
-                    >
-                      <span className="flex-1 min-w-0">
-                        <span className={`block text-xs font-medium ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
-                          {t(m.nameKey)}
-                        </span>
-                        <span className={`block text-[10px] mt-0.5 ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/50'}`}>
-                          {t(m.descKey)}
-                        </span>
-                      </span>
-                      {active && <Check size={14} className="mt-1 flex-shrink-0 text-md-primary" />}
-                    </button>
-                  )
-                })}
-                <div className={`px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider opacity-50 border-t ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
-                  {t('chat.harnessGroupCompat')}
-                </div>
-                {HARNESS_MODE_METAS.filter((m) => m.group === 'compat').map((m) => {
-                  const active = harnessMode === m.id
-                  return (
-                    <button
-                      type="button"
-                      key={m.id}
-                      onClick={() => { if (activeSessionId) { setSessionHarnessMode(activeSessionId, m.id); setShowHarnessMenu(false) } }}
-                      className={`w-full flex items-start gap-2.5 px-3 py-2.5 max-md:py-3.5 text-left transition-colors ${
-                        active
-                          ? vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh'
-                          : vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'
-                      }`}
-                    >
-                      <span className="flex-1 min-w-0">
-                        <span className={`block text-xs font-medium ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
-                          {t(m.nameKey)}
-                        </span>
-                        <span className={`block text-[10px] mt-0.5 ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/50'}`}>
-                          {t(m.descKey)}
-                        </span>
-                        <span className="block text-[10px] mt-0.5 text-md-primary/80">
-                          {t(m.hintKey)}
-                        </span>
-                      </span>
-                      {active && <Check size={14} className="mt-1 flex-shrink-0 text-md-primary" />}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Working directory + mode chip row：空会话也显示（新会话就能看到右侧芯片）；
-          芯片按界面模式二选一：编程模式=分支切换器（非 git 仓库自动隐藏），
-          通用模式=工作技能切换器（无工作类技能自动隐藏） */}
-      {effectiveWorkDir && (
-        <div className={`flex items-center gap-1.5 mb-2 px-1 max-w-5xl mx-auto ${vibe ? 'text-white/50' : ''}`}>
-          <FolderOpen size={12} className={vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/50'} />
-          <span className={`text-[11px] truncate max-w-[400px] ${vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/50'}`}>
-            {effectiveWorkDir}{currentSession?.workingDir ? '' : t('chat.defaultWorkDirSuffix')}
-          </span>
-          {!vibe && (
-            <span className="ml-auto inline-flex">
-              {settings.interfaceMode === 'coding' ? (
-                <BranchSwitcher workDir={effectiveWorkDir} />
-              ) : (
-                <WorkSkillSwitcher workDir={effectiveWorkDir} />
-              )}
-            </span>
-          )}
-        </div>
-      )}
-
       {/* 排队消息：AI 运行中发送的消息，运行结束后 FIFO 自动发出；单条可编辑/立即发送/删除 */}
       {activeSessionId && queuedMessages && queuedMessages.length > 0 && (
         <div className="mb-1.5 max-w-5xl mx-auto w-full flex flex-col gap-1">
@@ -1629,9 +1572,88 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           </div>
         )}
 
-        {/* Textarea - top area：命令与已加载 Skill 芯片都直接嵌在消息区域内 */}
-        <div className="flex min-w-0 flex-nowrap items-start gap-2 overflow-x-auto chat-input-chip-row">
-          {taskMode && (() => {
+        <div className="flex min-h-9 min-w-0 items-center gap-1.5">
+          <div className="relative shrink-0" ref={addMenuRef}>
+            <button
+              ref={addMenuTriggerRef}
+              type="button"
+              onClick={() => {
+                if (showAddMenu) {
+                  setShowAddMenu(false)
+                  return
+                }
+                closeCommandMenu()
+                setShowFolderPopover(false)
+                setShowApprovalMenu(false)
+                setShowHarnessMenu(false)
+                setShowModelMenu(false)
+                setShowAddMenu(true)
+              }}
+              aria-label={t('chat.addMenuAria')}
+              title={t('chat.addMenuAria')}
+              aria-controls={showAddMenu ? addMenuId : undefined}
+              aria-expanded={showAddMenu}
+              className={`md-focus flex size-9 items-center justify-center rounded-full transition-colors max-md:size-11 ${vibe ? 'text-white/75 hover:bg-white/15' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'}`}
+            >
+              <Plus size={19} aria-hidden />
+            </button>
+            {showAddMenu && (
+              <div
+                id={addMenuId}
+                role="group"
+                aria-label={t('chat.addMenuAria')}
+                className={`absolute bottom-full left-0 z-[60] mb-2 max-h-[min(60dvh,28rem)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-md3-lg border p-1.5 shadow-elevation-3 ${vibe ? 'border-white/15 bg-neutral-900/95 text-white' : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'}`}
+              >
+                <button
+                  type="button"
+                  onClick={() => { setShowAddMenu(false); void openAttachPicker() }}
+                  disabled={attachSelecting || !cloudFilesEnabled || !remoteConnected}
+                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
+                >
+                  <Paperclip size={16} aria-hidden />{t('chat.attachAria')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setShowAddMenu(false); openCommandMenu('/') }}
+                  disabled={isStreaming}
+                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
+                >
+                  <Slash size={16} aria-hidden />{t('chat.commandMenuAria')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setShowAddMenu(false); openCommandMenu('$') }}
+                  disabled={isStreaming}
+                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
+                >
+                  <Package size={16} aria-hidden />{t('chat.skillsSection')}
+                </button>
+                {harnessMode === 'default' && ipc.knowledge && !cloudRemote && !currentSession?.kind && (
+                  <div className="flex min-h-10 items-center gap-2.5 rounded-md3-sm px-1.5">
+                    <KnowledgePicker
+                      sessionId={sessionId}
+                      selected={draft.knowledgeBaseIds}
+                      onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
+                      disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
+                      onOpen={() => setShowAddMenu(false)}
+                      vibe={vibe}
+                    />
+                    <span className="text-ui-sm">{t('knowledge.choose')}</span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { setShowAddMenu(false); setShowSkillStore(true) }}
+                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
+                >
+                  <Store size={16} aria-hidden />{t('chat.getSkills')}
+                </button>
+              </div>
+            )}
+          </div>
+          {/* 输入内容、命令芯片与技能芯片共用同一条输入框 */}
+          <div className="flex min-h-9 min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-x-auto chat-input-chip-row">
+          {harnessMode === 'default' && taskMode && (() => {
             const chipMeta = TASK_COMMANDS.find((c) => c.id === taskMode)
             if (!chipMeta) return null
             const ChipIcon = chipMeta.icon
@@ -1672,7 +1694,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               }`}
               title={t('chat.unloadSkillTitle', { name: skill.name })}
             >
-              <span>{skill.icon}</span>
+              <SkillIcon skillId={skill.id} icon={skill.icon} size={11} />
               <span className="max-w-[160px] truncate">{skill.name}</span>
               <X size={10} className="opacity-50 group-hover:opacity-90 transition-opacity" />
             </button>
@@ -1683,6 +1705,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             aria-busy={submitting || rewinding}
             value={content}
             onChange={handleTextareaChange}
+            onSelect={handleTextareaSelect}
+            onCompositionStart={handleTextareaCompositionStart}
+            onCompositionEnd={handleTextareaCompositionEnd}
+            aria-controls={showCommandMenu && !commandFocusSearch ? commandListId : undefined}
+            aria-activedescendant={showCommandMenu && !commandFocusSearch && commandSafeHighlight >= 0 ? `${commandListId}-${commandSafeHighlight}` : undefined}
             onKeyDown={handleKeyDown}
             onInput={handleInput}
             onPaste={handlePaste}
@@ -1698,222 +1725,76 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     ? t('chat.placeholderVibe')
                     : settings.interfaceMode === 'general'
                       ? t('chat.placeholderGeneral')
-                      : (effectiveWorkDir ? t('chat.placeholderWorkDir', { name: effectiveWorkDir.split(/[/\\]/).pop() }) : t('chat.placeholderDefault'))}
+                      : (currentSession?.workingDir ? t('chat.placeholderWorkDir', { name: basename(currentSession.workingDir) }) : t('chat.placeholderDefault'))}
             rows={1}
-            className={`min-w-[96px] flex-1 bg-transparent text-ui-sm max-md:text-ui-base leading-relaxed resize-none outline-none min-h-12 max-h-[200px] py-1 ${
+            className={`min-w-[48px] flex-1 bg-transparent text-ui-sm max-md:text-ui-base leading-relaxed resize-none outline-none min-h-9 max-h-[200px] py-1 ${
               vibe
                 ? 'text-white/90 placeholder-white/50'
                 : 'text-dark-onSurface placeholder-dark-onSurfaceVariant/60'
             } ${submitting || rewinding || queueDraftBlocked ? 'cursor-wait opacity-60' : ''}`}
           />
-        </div>
-
-        {/* "/" 命令菜单：任务工作流（Spec/Plan/Goal）+ 已安装技能，锚定输入框上方 */}
-        {showCommandMenu && (
-          <>
-            <div
-              className="max-md:block hidden fixed inset-0 z-[64] bg-black/55 animate-fade-in"
-              onClick={closeCommandMenu}
-              aria-hidden
-            />
-            <div
-              ref={commandMenuRef}
-              className={`absolute bottom-full left-0 right-0 mb-1 rounded-md3-md border shadow-elevation-3 z-50 overflow-y-auto overscroll-contain max-h-[min(50dvh,300px)]
-                max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:right-auto max-md:mb-0 max-md:w-full max-md:max-h-[60dvh]
-                max-md:rounded-t-2xl max-md:rounded-b-none max-md:z-[66]
-                max-md:pb-[calc(env(safe-area-inset-bottom)+8px)] ${
-                vibe
-                  ? 'bg-black/60 border-white/15 backdrop-blur-2xl text-white'
-                  : 'bg-dark-surfaceContainerHighest border-dark-onSurfaceVariant/15 text-dark-onSurface'
-              }`}
-            >
-              <div className="hidden max-md:flex justify-center pt-2 pb-1 flex-shrink-0 sticky top-0" aria-hidden>
-                <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
-              </div>
-              {/* 命令 section */}
-              {filteredCommands.length > 0 && (
-                <>
-                  <div className={`px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/40'}`}>
-                    {t('chat.cmdSection')}
-                  </div>
-                  {filteredCommands.map((c, i) => {
-                    const highlighted = i === commandSafeHighlight
-                    const CmdIcon = c.icon
-                    return (
-                      <button
-                        type="button"
-                        key={c.id}
-                        onMouseEnter={() => setCommandHighlight(i)}
-                        onClick={() => selectCommandItem('command', c.id)}
-                        className={`w-full flex items-center gap-2.5 px-3 py-2 max-md:py-3 text-left transition-colors ${
-                          highlighted ? (vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh') : ''
-                        }`}
-                      >
-                        <CmdIcon size={16} className="flex-shrink-0 text-md-primary" />
-                        <span className={`text-sm font-medium flex-shrink-0 ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>{t(c.nameKey)}</span>
-                        <span className={`text-xs truncate flex-1 ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/60'}`}>{t(c.descKey)}</span>
-                        {highlighted && <span className={`text-xs flex-shrink-0 ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/40'}`}>↵</span>}
-                      </button>
-                    )
-                  })}
-                </>
-              )}
-              {/* 技能 section（对齐 TRAE 的「插件」区：列出已安装技能，点击切换激活态） */}
-              {<><div className={`px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/40'}`}>
-                {t('chat.skillsSection')}
-              </div>
-              {filteredSkills.length === 0 ? (
-                <div className={`px-3 py-3 text-xs text-center ${vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/50'}`}>
-                  {skills.length === 0 ? t('chat.noSkills') : t('chat.cmdNoMatch')}
-                </div>
-              ) : (
-                filteredSkills.map((skill, j) => {
-                  const flatIndex = filteredCommands.length + j
-                  const highlighted = flatIndex === commandSafeHighlight
-                  const isActive = sessionSkillIds.includes(skill.id)
-                  return (
-                    <button
-                      type="button"
-                      key={skill.id}
-                      onMouseEnter={() => setCommandHighlight(flatIndex)}
-                      onClick={() => selectCommandItem('skill', skill.id)}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 max-md:py-3 text-left transition-colors ${
-                        highlighted ? (vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh') : ''
-                      }`}
-                    >
-                      <span className="flex-shrink-0 text-base leading-none">{skill.icon}</span>
-                      <span className="flex-1 min-w-0">
-                        <span className={`block text-sm font-medium truncate ${isActive ? 'text-md-primary' : vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>{skill.name}</span>
-                        {skill.description && (
-                          <span className={`block text-xs truncate ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/60'}`}>{skill.description}</span>
-                        )}
-                      </span>
-                      {isActive && <Check size={14} className="flex-shrink-0 text-md-primary" />}
-                    </button>
-                  )
-                })
-              )}
-              {/* MCP section：列出已配置的 MCP 服务器，点击切换启停（状态点：绿=已连接 黄=连接中 红=出错 灰=停用） */}
-              <div className={`px-3 pt-2 pb-1 text-[10px] uppercase tracking-wider ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/40'}`}>
-                {t('chat.mcpSection')}
-              </div>
-              {filteredMcp.length === 0 ? (
-                <div className={`px-3 py-3 text-xs text-center ${vibe ? 'text-white/50' : 'text-dark-onSurfaceVariant/50'}`}>
-                  {mcpServers.length === 0 ? t('chat.noMcpServers') : t('chat.cmdNoMatch')}
-                </div>
-              ) : (
-                filteredMcp.map((server, k) => {
-                  const flatIndex = filteredCommands.length + filteredSkills.length + k
-                  const highlighted = flatIndex === commandSafeHighlight
-                  const status = mcpStatuses.find((s) => s.id === server.id)
-                  const state = status?.state ?? (server.enabled ? 'connecting' : 'disabled')
-                  const dotCls =
-                    state === 'connected' ? 'bg-emerald-500'
-                    : state === 'connecting' ? 'bg-amber-500'
-                    : state === 'error' ? 'bg-red-500'
-                    : vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/30'
-                  return (
-                    <button
-                      type="button"
-                      key={server.id}
-                      onMouseEnter={() => setCommandHighlight(flatIndex)}
-                      onClick={() => selectCommandItem('mcp', server.id)}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 max-md:py-3 text-left transition-colors ${
-                        highlighted ? (vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh') : ''
-                      }`}
-                    >
-                      <span className="flex-shrink-0 text-md-primary"><Plug size={16} /></span>
-                      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${dotCls}`} aria-label={state} />
-                      <span className="flex-1 min-w-0">
-                        <span className={`block text-sm font-medium truncate ${server.enabled ? 'text-md-primary' : vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>{server.name}</span>
-                        <span className={`block text-xs truncate ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/60'}`}>
-                          {status && status.toolCount > 0 ? t('chat.mcpToolCount', { count: status.toolCount }) : t(`chat.mcpState.${state}`)}
-                        </span>
-                      </span>
-                      {server.enabled && <Check size={14} className="flex-shrink-0 text-md-primary" />}
-                    </button>
-                  )
-                })
-              )}
-              <div className={`border-t mt-1 ${vibe ? 'border-white/15' : 'border-dark-onSurfaceVariant/10'}`}>
-                <button
-                  type="button"
-                  onClick={() => { setShowCommandMenu(false); setContent((v) => (v.trim() === '/' ? '' : v)); setShowSkillStore(true) }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 max-md:py-3.5 text-sm transition-colors ${
-                    vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainerHigh'
-                  }`}
-                >
-                  <Store size={14} />
-                  <span>{t('chat.getSkills')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setShowCommandMenu(false); setContent((v) => (v.trim() === '/' ? '' : v)); settings.updateSettings({ showSettings: true, pendingSettingsTab: 'mcp' }) }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 max-md:py-3.5 text-sm transition-colors ${
-                    vibe ? 'text-white/90 hover:bg-white/10' : 'text-dark-onSurface hover:bg-dark-surfaceContainerHigh'
-                  }`}
-                >
-                  <Settings2 size={14} />
-                  <span>{t('chat.manageMcp')}</span>
-                </button>
-              </div></>}
-            </div>
-          </>
-        )}
-
-        {/* Bottom button row - inside the box */}
-        <div ref={toolbarRef} className={`chat-input-toolbar relative flex min-w-0 items-center gap-1 flex-nowrap overflow-visible border-t pt-2 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
-          {/* Attach (images / files) button */}
-          <button
-            type="button"
-            onClick={openAttachPicker}
-            disabled={attachSelecting || !cloudFilesEnabled || !remoteConnected}
-            className={`h-8 max-md:h-11 max-md:px-3 flex items-center gap-1 px-2 flex-shrink-0 rounded-md3-sm transition-colors disabled:opacity-40 ${
-              vibe
-                ? 'hover:bg-white/15 text-white/70'
-                : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
-            }`}
-            title={cloudFilesEnabled ? t('chat.attachAria') : t('remoteAccess.cloudFilesDisabled')}
-            aria-label={t('chat.attachAria')}
-          >
-            {attachSelecting ? (
-              <div className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin ${vibe ? 'border-white/50' : 'border-dark-onSurfaceVariant/40'}`} />
-            ) : (
-              <Paperclip size={16} />
-            )}
-          </button>
-
-          {/* "/" 命令菜单按钮：打开工作流命令 + 技能选择列表（也可在空输入框直接输入 / 触发） */}
-          <button
-            type="button"
-            onClick={openCommandMenu}
-            disabled={isStreaming}
-            className={`h-8 max-md:h-11 max-md:px-3 flex items-center px-2 flex-shrink-0 rounded-md3-sm transition-colors disabled:opacity-40 ${
-              showCommandMenu
-                ? vibe
-                  ? 'bg-white/15 text-white/90'
-                  : 'bg-dark-surfaceContainer text-md-primary'
-                : vibe
-                  ? 'hover:bg-white/15 text-white/70'
-                  : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
-            }`}
-            title={t('chat.commandMenuAria')}
-            aria-label={t('chat.commandMenuAria')}
-            aria-expanded={showCommandMenu}
-          >
-            <Slash size={15} />
-          </button>
-
-          {ipc.knowledge && !cloudRemote && !currentSession?.kind && (
-            <KnowledgePicker
+          </div>
+          {!isWebUIMode && (
+            <VoiceInputButton
+              textareaRef={textareaRef}
               sessionId={sessionId}
-              selected={draft.knowledgeBaseIds}
-              onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
-              disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
+              language={i18n.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'}
               vibe={vibe}
+              disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
+              onInsert={insertVoiceText}
+              onError={setFeedback}
             />
           )}
+          <button
+            type="button"
+            onClick={isStreaming ? onStop : handleSend}
+            disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
+            aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
+            title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
+            className={`chat-toolbar-send md-focus flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-30 max-md:h-11 max-md:w-11 ${isStreaming ? 'bg-md-error text-md-onError hover:bg-md-error/90' : vibe ? 'bg-white/25 text-white hover:bg-white/35' : 'bg-md-primary text-md-onPrimary hover:bg-md-primary/90'}`}
+          >
+            {isStopping || (submitting && !isStreaming)
+              ? <Loader2 size={isMobile ? 18 : 14} className="animate-spin" />
+              : isStreaming
+                ? <Square size={isMobile ? 18 : 14} />
+                : <Send size={isMobile ? 20 : 16} />}
+          </button>
+        </div>
 
+        {showCommandMenu && (
+          <ComposerPicker
+            listId={commandListId}
+            menuRef={commandMenuRef}
+            listRef={commandListRef}
+            items={commandItems}
+            highlighted={commandSafeHighlight}
+            activeSkillIds={sessionSkillIds}
+            trigger={commandTrigger}
+            usesSearch={commandUsesSearch}
+            focusSearch={commandFocusSearch}
+            search={commandSearchValue}
+            mobile={isMobile}
+            keyboardOffset={kbOffset}
+            vibe={vibe}
+            onSearch={setCommandSearch}
+            onSearchKeyDown={handleCommandSearchKeyDown}
+            onHighlight={setCommandHighlight}
+            onSelect={(index) => selectCommandItem(commandItems[index])}
+            onClose={closeCommandMenuAndRestoreFocus}
+            onShowSkills={() => {
+              setCommandPicker((picker) => picker && { ...picker, trigger: '$', openedFromToolbar: true, search: '' })
+              setCommandHighlight(0)
+            }}
+            onShowStore={() => {
+              closeCommandMenu()
+              setShowSkillStore(true)
+            }}
+          />
+        )}
+
+        </div>
+
+        <div ref={toolbarRef} className={`chat-input-toolbar relative mx-auto mt-1.5 flex w-full ${boxMaxWidth} min-w-0 items-center gap-1.5 overflow-visible py-0.5 ${vibe ? 'text-white/80' : 'text-dark-onSurfaceVariant'}`}>
           {/* Working folder button + popover */}
           <div className="relative" ref={folderPopoverRef}>
             <button
@@ -1936,6 +1817,9 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               ) : (
                 <FolderOpen size={16} />
               )}
+              <span className="chat-toolbar-label max-w-28 truncate text-ui-xs">
+                {currentSession?.workingDir ? basename(currentSession.workingDir) : t('shell.defaultDirectory')}
+              </span>
             </button>
 
             {showFolderPopover && (
@@ -1964,8 +1848,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     <div className={`px-3 py-1.5 mx-1 rounded-md3-sm flex items-center gap-2 text-xs ${vibe ? 'bg-white/10' : 'bg-dark-surfaceContainerHigh'}`}>
                       <FolderOpen size={12} className="opacity-60 flex-shrink-0" />
                       <div className="flex-1 min-w-0">
-                        <div className="truncate font-medium">{basename(effectiveWorkDir)}</div>
-                        <div className="truncate opacity-50 text-[10px]">{effectiveWorkDir}</div>
+                        <div className="truncate font-medium">{currentSession?.workingDir ? basename(currentSession.workingDir) : t('shell.defaultDirectory')}</div>
+                        {currentSession?.workingDir && <div className="truncate opacity-50 text-[10px]">{effectiveWorkDir}</div>}
                       </div>
                       <Check size={12} className="text-md-primary flex-shrink-0" />
                     </div>
@@ -2127,6 +2011,104 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             )}
           </div>
 
+          {harnessLocked ? harnessMode !== 'default' && (
+            <span
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 text-ui-xs font-medium text-md-tertiary"
+              title={t('chat.harnessLockedAria', { mode: harnessLabel })}
+            >
+              <Lock size={13} aria-hidden />
+              <span>{harnessLabel}</span>
+              <span className="sr-only"> {t('chat.harnessLocked')}</span>
+            </span>
+          ) : (
+            <div className="relative shrink-0 max-md:static" ref={harnessMenuRef}>
+              <button
+                ref={harnessTriggerRef}
+                type="button"
+                disabled={submitting}
+                onMouseDown={(event) => { if (showHarnessMenu) event.preventDefault() }}
+                onClick={() => {
+                  if (showHarnessMenu) {
+                    setShowHarnessMenu(false)
+                    harnessTriggerRef.current?.focus({ preventScroll: true })
+                  } else {
+                    openHarnessMenu()
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (!showHarnessMenu && !event.nativeEvent.isComposing && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                    event.preventDefault()
+                    openHarnessMenu()
+                  }
+                }}
+                className={`md-focus flex min-h-9 items-center justify-center gap-1 rounded-md3-sm px-2 transition-colors disabled:opacity-40 ${
+                  harnessMode !== 'default'
+                    ? 'bg-md-tertiary/10 text-md-tertiary hover:bg-md-tertiary/20 aria-expanded:bg-md-tertiary/20'
+                    : vibe
+                      ? 'text-white/70 hover:bg-white/15 aria-expanded:bg-white/15'
+                      : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
+                }`}
+                title={t('chat.harnessAria', { mode: harnessLabel })}
+                aria-label={t('chat.harnessAria', { mode: harnessLabel })}
+                aria-haspopup="menu"
+                aria-controls={showHarnessMenu ? harnessMenuId : undefined}
+                aria-expanded={showHarnessMenu}
+              >
+                <Layers size={14} aria-hidden />
+                <span className="whitespace-nowrap text-ui-xs font-medium">{harnessLabel}</span>
+                <ChevronDown size={11} aria-hidden className={`chat-toolbar-chevron motion-safe:transition-transform ${showHarnessMenu ? 'rotate-180' : ''}`} />
+              </button>
+              {showHarnessMenu && (
+                <div
+                  id={harnessMenuId}
+                  role="menu"
+                  aria-label={t('chat.harnessMenuLabel')}
+                  onKeyDown={handleHarnessMenuKeys}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setShowHarnessMenu(false)
+                  }}
+                  className={`absolute bottom-full left-0 z-50 mb-1 max-h-[min(50dvh,20rem)] w-72 max-w-[calc(100cqw-5rem)] overflow-y-auto overscroll-contain rounded-md3-md border py-1 shadow-elevation-3 max-md:max-w-full ${
+                    vibe
+                      ? 'liquid-glass-strong text-white'
+                      : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
+                  }`}
+                >
+                  {HARNESS_MODE_METAS.map((mode) => {
+                    const active = harnessMode === mode.id
+                    return (
+                      <button
+                        key={mode.id}
+                        ref={active ? harnessSelectedRef : undefined}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        tabIndex={-1}
+                        onClick={(event) => selectHarnessMode(mode.id, event.detail === 0)}
+                        className={`flex w-full items-start gap-2.5 px-3 py-2.5 text-left focus-visible:outline-none max-md:min-h-11 ${
+                          vibe
+                            ? 'hover:bg-white/10 focus-visible:bg-white/15'
+                            : 'hover:bg-dark-surfaceContainerHigh focus-visible:bg-dark-surfaceContainerHigh'
+                        }`}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-ui-sm font-medium">{t(mode.nameKey)}</span>
+                          <span className={`mt-0.5 block text-ui-xs ${vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant'}`}>
+                            {t(mode.descKey)}
+                          </span>
+                          {mode.group === 'compat' && (
+                            <span className="mt-0.5 block text-ui-xs text-md-primary">{t(mode.hintKey)}</span>
+                          )}
+                        </span>
+                        {active && <Check size={14} aria-hidden className="mt-0.5 shrink-0 text-md-primary" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!vibe && settings.interfaceMode === 'coding' && effectiveWorkDir && <BranchSwitcher workDir={effectiveWorkDir} />}
           <div className="flex-1" />
 
           {!isWelcome && <CommandTaskTray sessionId={sessionId} vibe={vibe} />}
@@ -2490,41 +2472,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             )}
           </div>
 
-          {!isWebUIMode && (
-            <VoiceInputButton
-              textareaRef={textareaRef}
-              sessionId={sessionId}
-              language={i18n.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'}
-              vibe={vibe}
-              disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
-              onInsert={insertVoiceText}
-              onError={setFeedback}
-            />
-          )}
 
-          {/* Send / Stop button */}
-          <button
-            type="button"
-            onClick={isStreaming ? onStop : handleSend}
-            disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
-            aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
-                    title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
-            className={`chat-toolbar-send md-focus h-9 w-9 max-md:h-11 max-md:w-11 flex-shrink-0 flex items-center justify-center rounded-md3-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
-              isStreaming
-                ? 'bg-md-error text-md-onError hover:bg-md-error/90'
-                : vibe
-                  ? 'bg-white/25 text-white hover:bg-white/35'
-                  : 'bg-md-primary text-md-onPrimary hover:bg-md-primary/90'
-            }`}
-          >
-            {isStopping || (submitting && !isStreaming)
-              ? <Loader2 size={isMobile ? 18 : 14} className="animate-spin" />
-              : isStreaming
-                ? <Square size={isMobile ? 18 : 14} />
-                : <Send size={isMobile ? 20 : 16} />}
-          </button>
         </div>
-      </div>
 
       {remoteFolderPickerOpen && createPortal((
         <>

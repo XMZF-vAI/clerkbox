@@ -39,7 +39,7 @@ vi.mock('../src/lib/memory', () => ({
   buildMemoryPrompt: h.buildMemoryPrompt, MAX_MEMORY_BYTES: 25000, MAX_MEMORY_LINES: 200,
 }))
 
-import { AgentSessionManager, resolveAgentHostMode, setRuntimeAgentHostMode, setAgentHostWindowProbeForTest } from '../electron/agent-host'
+import { AgentSessionManager, registerAgentEventSink, resolveAgentHostMode, setRuntimeAgentHostMode, setAgentHostWindowProbeForTest } from '../electron/agent-host'
 import { toolRegistry } from '../src/lib/tool-registry'
 import { ipc } from '../src/lib/ipc-client'
 
@@ -97,6 +97,49 @@ afterEach(async () => {
 const idle = () => vi.waitFor(() => expect(manager.inspect().every((s) => !s.hasRun)).toBe(true))
 const paired = () => ({ remote: true, pairedRemote: principal })
 const lastUserText = (run: typeof h.runs[number]) => run.messages.filter((message) => message.role === 'user').at(-1)?.content
+
+it('drops ClerkBox-only workflow state from Codex compatibility runs at the host boundary', async () => {
+  vi.mocked(store.getAllSessions).mockResolvedValue([
+    { id: 's1', title: 'Codex', working_dir: workspace, created_at: 1, updated_at: 1, harness_mode: 'codex' },
+    { id: 's2', title: 'Private', working_dir: outside, created_at: 1, updated_at: 1 },
+  ] as never)
+  const events: Array<{ type: string }> = []
+  const unregister = registerAgentEventSink(({ event }) => events.push(event as { type: string }))
+  try {
+    await manager.handleCommand({
+      type: 'run',
+      sessionId: 's1',
+      content: 'Use the selected workflow',
+      taskMode: 'plan',
+      goal: { condition: 'Finish the task', status: 'active', createdAt: 1, updatedAt: 1, evaluations: 0 },
+      todos: [{ text: 'Finish the task', status: 'pending' }],
+      knowledgeBaseIds: ['kb-private'],
+      skillCatalog: [{
+        id: 'private-catalog-entry', slug: 'private', name: 'Private', description: '',
+        triggerKeywords: [], version: '1', icon: '✨', skillMdPath: 'SKILL.md', chainsTo: [], active: false,
+      }],
+      skillReminder: 'private skill reminder',
+      advisorSelection: { providerId: 'review', modelId: 'reviewer' },
+      settings,
+    }, { localDesktop: true })
+    await vi.waitFor(() => expect(h.runs).toHaveLength(1))
+
+    const run = h.runs[0]
+    expect(run.ctx.activeTaskMode).toBeNull()
+    expect(run.ports.goal.get('s1')).toBeNull()
+    expect(run.ports.searchKnowledge).toBeUndefined()
+    expect(run.ports.advisor).toBeUndefined()
+    expect(run.messages.find((message) => message.role === 'user')).not.toMatchObject({
+      taskMode: 'plan',
+      knowledgeBaseIds: ['kb-private'],
+    })
+    expect(events.some(({ type }) => type === 'goal.updated' || type === 'todos.updated')).toBe(false)
+    run.finish()
+    await idle()
+  } finally {
+    unregister()
+  }
+})
 
 it('only offers the advisor to explicit local turns, with independent selection for queued turns', async () => {
   const advisorSelection = { providerId: 'review', modelId: 'reviewer' }

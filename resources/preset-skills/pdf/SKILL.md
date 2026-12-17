@@ -1,31 +1,33 @@
 ---
 name: pdf
-version: 1.0.1
-description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
-description_zh: 当用户需要对 PDF 文件执行任何操作时使用此技能。包括：读取或提取 PDF 中的文本/表格、合并多个 PDF、拆分 PDF、旋转页面、添加水印、创建新 PDF、填写 PDF 表单、加密/解密 PDF、提取图片，以及对扫描版 PDF 进行 OCR 使其可搜索。只要用户提及 .pdf 文件或要求生成 PDF，就使用此技能。
+version: 1.0.2
+description: Read, create, or modify PDF files. Use when a PDF is an input or deliverable, including text and table extraction, scanned-page OCR, PDF forms, page operations, watermarks, and password protection. Follow the document-format skill as well when converting between PDF and Word, Excel, or PowerPoint.
+description_zh: 当输入或交付物包含 PDF 文件时使用。适用于 PDF 文本和表格提取、扫描件 OCR、表单填写、页面调整、水印及密码保护。与 Word、Excel 或 PowerPoint 互转时，按需结合对应格式的技能。
 license: Proprietary. LICENSE.txt has complete terms
-icon: 📕
 category: document
 author: ClerkBox
-trigger_keywords: [PDF, pdf, 提取文本, 合并PDF, 拆分, 水印, OCR, 表单, 加密, 解密, 提取图片]
+trigger_keywords: [PDF, 便携式文档, 扫描版PDF, PDF表单, PDF水印, PDF转图片, PDF加密]
 ---
 
 # Working with PDF Documents
 
-## Introduction
+## Choose a workflow
 
-A comprehensive toolkit for PDF manipulation through Python and shell utilities. Consult `advanced-reference.md` for extended capabilities (pypdfium2, JavaScript ecosystems, performance guidance). When form-filling is required, follow the workflow described in `form-filling-guide.md`.
+- **Read or extract.** Record the page count and try text extraction on the requested pages first. Keep 1-based page references with excerpts and check extracted table columns against the source. Use OCR for image-only pages and verify names and numbers against the rendered page.
+- **Create or edit.** Choose a new output path unless the user asks to replace the input. Use an available font that covers the document's language and render representative pages for layout inspection.
+- **Fill a form.** Read `form-filling-guide.md` first. It distinguishes interactive fields from static page layouts and gives the bundled commands. Run scripts from the PDF skill directory or use their absolute paths, and resolve input and output paths separately.
+- **Advanced or large jobs.** Consult `advanced-reference.md` for rendering, alternative libraries, and memory-efficient processing. Check only the dependencies needed for the chosen workflow.
 
 ## Tool Resolution (ClerkBox desktop)
 
-Whenever a command-line tool is needed (`pdftotext`, `pdftoppm`, `pdfinfo`, `qpdf`), resolve it through ClerkBox first:
+Resolve Poppler tools (`pdftotext`, `pdftoppm`, `pdfinfo`, `pdfimages`) through ClerkBox first.
 
 1. If `$CLERKBOX_DOCUMENT_TOOLS_MANIFEST` is set, read that JSON file.
-2. If `tools.<id>.disabled` is `true`, **do not use the tool at all** — report that it is disabled in Settings → Document tools and stop. A disabled tool must never be used, even when it is on `PATH`.
-3. If `tools.<id>.managedPath` points at an existing file, use that absolute path (the officially managed version).
-4. Otherwise use the system tool on `PATH`, exactly as before.
+2. If `tools.poppler.disabled` is `true`, skip Poppler. Use a suitable Python library where available or explain which step could not be run.
+3. Use the required executable in the directory containing `tools.poppler.managedPath` if present. The path is to a single executable, which may be a different binary from the one this step needs.
+4. Otherwise find the required executable on `PATH`. Find independent utilities such as `qpdf`, `pdftk`, and Tesseract separately.
 
-Tool ids: `poppler` (pdftoppm / pdftotext / pdfinfo). Python libraries (pypdf, pdfplumber, reportlab, pypdfium2) are unaffected.
+Direct Python libraries such as `pypdf`, `pdfplumber`, `reportlab`, and `pypdfium2` do not require Poppler. `pdf2image` does. The bundled render script resolves its Poppler directory from the manifest.
 
 ## Getting Started
 
@@ -37,8 +39,10 @@ doc = pypdf.PdfReader("document.pdf")
 total_pages = len(doc.pages)
 print("Pages: {}".format(total_pages))
 
-# Gather all textual content
-content = "".join(pg.extract_text() for pg in doc.pages)
+# Keep page boundaries for citations and OCR decisions.
+for page_number, page in enumerate(doc.pages, start=1):
+    page_text = page.extract_text() or ""
+    print(f"Page {page_number}:\n{page_text}")
 ```
 
 ## Core Python Libraries
@@ -92,12 +96,8 @@ print("Creator: {}".format(props.creator))
 ```python
 import pypdf
 
-source = pypdf.PdfReader("input.pdf")
-output = pypdf.PdfWriter()
-
-target = source.pages[0]
-target.rotate(90)  # 90-degree clockwise rotation
-output.add_page(target)
+output = pypdf.PdfWriter(clone_from="input.pdf")
+output.pages[0].rotate(90)  # Rotate the first page and preserve the rest.
 
 with open("rotated.pdf", "wb") as dest:
     output.write(dest)
@@ -260,19 +260,16 @@ pdftk input.pdf rotate 1east output rotated.pdf
 ### OCR for Scanned Documents
 
 ```python
+import pypdfium2 as pdfium
 import pytesseract
-from pdf2image import convert_from_path
 
-rendered = convert_from_path('scanned.pdf')
-
-content = ""
-for idx, frame in enumerate(rendered):
-    content += "Page {}:\n".format(idx + 1)
-    content += pytesseract.image_to_string(frame)
-    content += "\n\n"
-
-print(content)
+with pdfium.PdfDocument("scanned.pdf") as document:
+    for page_number, page in enumerate(document, start=1):
+        image = page.render(scale=300 / 72).to_pil()
+        print(f"Page {page_number}:\n{pytesseract.image_to_string(image)}")
 ```
+
+Select installed Tesseract language data that matches the scan. When the deliverable must be a searchable PDF, use an OCR tool that can embed text into the original pages and verify the resulting text layer.
 
 ### Overlaying a Watermark
 
@@ -330,6 +327,12 @@ with open("encrypted.pdf", "wb") as dest:
 | CLI merging | qpdf | `qpdf --empty --pages ...` |
 | Scanned document OCR | pytesseract | Render to image first |
 | Form completion | pdf-lib or pypdf (see form-filling-guide.md) | See form-filling-guide.md |
+
+## Verify the result
+
+- Open the written PDF and confirm the expected page count, order, and rotation. Compare changed pages to the source when preserving layout matters.
+- Render changed pages, especially form fields, tables, and pages with non-Latin text. Check for clipped or missing content, misplaced annotations, and font substitution.
+- For text extraction, spot-check the original pages. If the user needs a searchable PDF, confirm text is extractable from the delivered PDF itself. An OCR text file alone does not add a text layer.
 
 ## Additional Resources
 

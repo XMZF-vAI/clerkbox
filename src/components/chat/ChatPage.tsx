@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpRight, FolderOpen, Loader2, Search, Store } from 'lucide-react'
+import { ArrowUpRight, Loader2, Search, Store } from 'lucide-react'
 import { useChatStore, getSessionAbortController } from '../../stores/chat-store'
 import { useAgent } from '../../hooks/use-agent'
 import { useSkillsStore } from '../../stores/skills-store'
@@ -81,9 +81,6 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
   // Initialize .clerkbox directory when working directory is set (user-picked or default)
   const currentSession = sessions.find((s) => s.id === activeSessionId)
   const workingDir = currentSession?.workingDir || currentSession?.defaultWorkDir
-  const workingDirLabel = currentSession?.workingDir
-    ? currentSession.workingDir.split(/[\\/]/).filter(Boolean).pop() || currentSession.workingDir
-    : workingDir ? t('shell.defaultDirectory') : t('shell.autoDirectory')
 
   useEffect(() => {
     if (workingDir) {
@@ -229,10 +226,11 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
                       <ArrowUpRight size={14} className="mt-0.5 shrink-0 text-dark-onSurfaceVariant/40 group-hover:text-dark-onSurfaceVariant" aria-hidden="true" />
                     </button>
                   </div>
-                  <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-ui-xs text-dark-onSurfaceVariant/60">
-                    {modelConfigured && <span className="min-w-0 max-w-full truncate" title={modelLabel}>{t('shell.modelConfigured')} · {modelLabel}</span>}
-                    <span className="flex min-w-0 max-w-full items-center gap-1.5" title={workingDir ? `${t('shell.workDirectory')} · ${workingDir}` : t('shell.autoDirectory')}><FolderOpen size={13} className="shrink-0" aria-hidden="true" /><span className="truncate">{workingDirLabel}</span></span>
-                  </div>
+                  {modelConfigured && (
+                    <div className="mt-5 truncate text-ui-xs text-dark-onSurfaceVariant/60" title={modelLabel}>
+                      {t('shell.modelConfigured')} · {modelLabel}
+                    </div>
+                  )}
                 </>
               )}
             </div>

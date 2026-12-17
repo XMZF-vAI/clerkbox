@@ -443,32 +443,23 @@ describe('harness 兼容模式的工具面裁剪', () => {
   const namesFor = (mode: Parameters<typeof toolRegistry.getDefinitionsForMode>[0]): string[] =>
     toolRegistry.getDefinitionsForMode(mode).map((d) => d.name)
 
-  it('default / zcode / dsh 全量暴露（zcode 被 harness-modes 测试强制与 default 同名）', () => {
-    for (const mode of ['default', 'zcode', 'dsh'] as const) {
-      for (const name of APP_TOOL_NAMES) expect(namesFor(mode), mode).toContain(name)
-    }
-  })
-
-  it('codex / grok-build 裁掉：上游是纯终端 agent，不托管宿主应用状态', () => {
-    for (const mode of ['codex', 'grok-build'] as const) {
+  it('只在默认模式暴露宿主 app 工具', () => {
+    for (const name of APP_TOOL_NAMES) expect(namesFor('default')).toContain(name)
+    for (const mode of ['codex', 'dsh'] as const) {
       for (const name of APP_TOOL_NAMES) expect(namesFor(mode), mode).not.toContain(name)
     }
   })
 
-  it('dsh-minimal 自动裁掉（白名单式 transform，只留 execute_command / search_replace）', () => {
-    const names = namesFor('dsh-minimal')
-    for (const name of APP_TOOL_NAMES) expect(names).not.toContain(name)
-    expect([...names].sort()).toEqual(['execute_command', 'search_replace'])
+  it('Codex 隐藏宿主 app 工具', () => {
+    for (const mode of ['codex'] as const) {
+      for (const name of APP_TOOL_NAMES) expect(namesFor(mode), mode).not.toContain(name)
+    }
   })
 
-  it('裁剪只发生在这两个模式：其余模式的工具名集合不含 app_ 前缀', () => {
-    for (const mode of ['codex', 'grok-build', 'dsh-minimal'] as const) {
+  it('两个兼容模式都会隐藏 app 工具', () => {
+    for (const mode of ['codex', 'dsh'] as const) {
       const leaked = namesFor(mode).filter((n) => n.startsWith('app_'))
       expect(leaked, mode).toEqual([])
-    }
-    for (const mode of ['default', 'zcode', 'dsh'] as const) {
-      const present = namesFor(mode).filter((n) => n.startsWith('app_'))
-      expect(present.length, mode).toBe(APP_TOOL_NAMES.length)
     }
   })
 })

@@ -24,6 +24,8 @@ export interface NeutralMessage {
   /** 消息 id，用于在思考签名缓存里查回原始 thinking block（仅 anthropic 需要） */
   _msgId?: string
   _cacheControl?: boolean
+  /** Ephemeral harness context that stays ahead of truncated conversation history. */
+  _keepInContext?: boolean
 }
 
 export interface NeutralTool {
@@ -229,7 +231,7 @@ function toOpenAIMessages(msgs: NeutralMessage[]): Array<Record<string, unknown>
 
   for (const m of msgs) {
     // _msgId / _cacheControl 只在前端流转，别发给服务端
-    const { _msgId: _, _cacheControl: __, images, ...rest } = m
+    const { _msgId: _, _cacheControl: __, _keepInContext: ___, images, ...rest } = m
     if (m.role === 'tool') {
       out.push(rest)
       if (images && images.length > 0) pendingToolImages.push(...images)

@@ -63,7 +63,7 @@ export interface SessionRow {
   working_dir?: string | null
   /** 会话创建时自动生成的默认工作目录（回填用） */
   default_work_dir?: string | null
-  /** 本会话锁定的 harness 模式（default/codex/grok-build/dsh/dsh-minimal/zcode） */
+  /** 本会话锁定的 harness 模式（default/codex/dsh） */
   harness_mode?: string | null
   /** 归档时间戳；缺省 = 活动会话（老数据没有这个字段，一律视为活动） */
   archived_at?: number | null

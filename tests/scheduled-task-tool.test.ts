@@ -79,13 +79,12 @@ describe('工具注册与模式可见性', () => {
     expect(toolRegistry.definitions.map((d) => d.name)).toContain(SCHEDULE_TOOL_NAME)
   })
 
-  it('除 dsh-minimal 外每种兼容模式都能用（它不是模仿上游工具名，属额外能力）', () => {
-    const namesFor = (mode: 'default' | 'zcode' | 'dsh' | 'codex' | 'grok-build' | 'dsh-minimal') =>
+  it('仅默认模式提供 ClerkBox scheduled task tool', () => {
+    const namesFor = (mode: 'default' | 'dsh' | 'codex') =>
       toolRegistry.getDefinitionsForMode(mode).map((d) => d.name)
-    for (const mode of ['default', 'zcode', 'dsh', 'codex', 'grok-build'] as const) {
-      expect(namesFor(mode), mode).toContain(SCHEDULE_TOOL_NAME)
-    }
-    expect(namesFor('dsh-minimal')).not.toContain(SCHEDULE_TOOL_NAME)
+    expect(namesFor('default')).toContain(SCHEDULE_TOOL_NAME)
+    expect(namesFor('dsh')).not.toContain(SCHEDULE_TOOL_NAME)
+    expect(namesFor('codex')).not.toContain(SCHEDULE_TOOL_NAME)
   })
 
   it('未知名与非法 action 都回 Error 前缀（loop 靠这个前缀判错）', async () => {

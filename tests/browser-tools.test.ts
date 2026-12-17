@@ -103,15 +103,11 @@ describe('tool-registry wiring', () => {
 
   it('兼容 harness 模式下开关同样生效（过滤只有一个出口）', () => {
     toolRegistry.setAgentActionCapabilities({ browser: true, computer: true })
-    for (const mode of ['codex', 'grok-build', 'dsh', 'zcode'] as const) {
+    for (const mode of ['codex', 'dsh'] as const) {
       const visible = toolRegistry.getDefinitionsForMode(mode).map((t) => t.name)
-      expect(visible.filter((n) => n.startsWith('browser_')).length, mode).toBe(9)
-      expect(visible.filter((n) => n.startsWith('computer_')).length, mode).toBe(10)
+      expect(visible.some((n) => n.startsWith('browser_')), mode).toBe(false)
+      expect(visible.some((n) => n.startsWith('computer_')), mode).toBe(false)
     }
-    // dsh-minimal 官方只保留 execute_command + search_replace，Agent 动作工具同理被裁掉
-    const minimal = toolRegistry.getDefinitionsForMode('dsh-minimal').map((t) => t.name)
-    expect(minimal.some((n) => n.startsWith('browser_'))).toBe(false)
-    expect(minimal.some((n) => n.startsWith('computer_'))).toBe(false)
     toolRegistry.setAgentActionCapabilities({ browser: false, computer: false })
   })
 

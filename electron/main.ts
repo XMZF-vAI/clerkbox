@@ -465,7 +465,7 @@ function parseSkillMd(content: string): {
   const lines = content.split('\n')
   let name = ''
   let description = ''
-  let icon = '⚡'
+  let icon = ''
   let category: string = 'custom'
   let triggerKeywords: string[] = []
   let version = ''
@@ -494,7 +494,7 @@ function parseSkillMd(content: string): {
           }
           name = getStr('name')
           description = getStr('description')
-          icon = getStr('icon') || '⚡'
+          icon = getStr('icon')
           category = getStr('category') || 'custom'
           triggerKeywords = normalizeStrList(parsed['trigger_keywords'])
           version = getStr('version')
@@ -512,7 +512,7 @@ function parseSkillMd(content: string): {
         }
         name = get('name')
         description = get('description')
-        icon = get('icon') || '⚡'
+        icon = get('icon')
         category = get('category') || 'custom'
       }
     }
@@ -3615,6 +3615,8 @@ function scanSkillDirs(workingDir: string): Array<{
         if (!skillMdStat.isFile() || skillMdStat.size > MAX_SKILL_FILE_BYTES) continue
         const skillMdContent = fs.readFileSync(skillMdAbs, 'utf-8')
         const parsed = parseSkillMd(skillMdContent)
+        const isBundledSkill = source === 'global-clerkbox' && parsed.author === 'ClerkBox'
+          && fs.existsSync(projectRoot('resources', 'preset-skills', slug, 'SKILL.md'))
         const files: Array<{ path: string; content: string }> = []
         let totalBytes = 0
         const walk = (dir: string, base: string = '') => {
@@ -3658,7 +3660,7 @@ function scanSkillDirs(workingDir: string): Array<{
           slug,
           name: parsed.name,
           description: parsed.description,
-          icon: parsed.icon,
+          icon: isBundledSkill ? '' : parsed.icon,
           category: parsed.category,
           triggerKeywords: parsed.triggerKeywords,
           version: parsed.version,
@@ -3714,7 +3716,7 @@ function isPresetVersionNewer(a: string, b: string): boolean {
 /** 启动时把打包内置的预装技能播种到 ~/.clerkbox/skills/（全局路径，所有会话可用）。
  *  规则：
  *    - 目标 slug 不存在 → 直接复制
- *    - 目标已存在 → 对比双方 SKILL.md 的 version，仅当内置版本更高时才升级；
+ *    - 目标已存在 → 只升级 ClerkBox 预装技能，且仅当内置版本更高时升级；
  *      旧目录整体挪到 ~/.clerkbox/skill-backups/<slug>-<时间戳>/ 保留（不放
  *      skills 根目录，避免被 scanSkillDirs 当作技能扫出来），不删除任何文件
  *    - 内置版本不高于已装版本 → 跳过，尊重用户本地修改
@@ -3742,15 +3744,10 @@ function seedPresetSkills(): void {
         const dstDir = path.join(targetRoot, slug)
         const dstSkillMd = path.join(dstDir, 'SKILL.md')
         if (fs.existsSync(dstSkillMd)) {
-          let srcVersion = ''
-          let dstVersion = ''
-          try {
-            srcVersion = parseSkillMd(fs.readFileSync(srcSkillMd, 'utf-8')).version
-            dstVersion = parseSkillMd(fs.readFileSync(dstSkillMd, 'utf-8')).version
-          } catch {
-            // 版本解析失败则无法比较，跳过以免覆盖用户数据
-          }
-          if (!isPresetVersionNewer(srcVersion, dstVersion)) continue
+          const installed = parseSkillMd(fs.readFileSync(dstSkillMd, 'utf-8'))
+          if (installed.author !== 'ClerkBox') continue
+          const bundled = parseSkillMd(fs.readFileSync(srcSkillMd, 'utf-8'))
+          if (!isPresetVersionNewer(bundled.version, installed.version)) continue
           const backupRoot = path.join(os.homedir(), '.clerkbox', 'skill-backups')
           const backupDir = path.join(backupRoot, `${slug}-${Date.now()}`)
           fs.mkdirSync(backupRoot, { recursive: true })

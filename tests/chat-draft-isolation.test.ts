@@ -19,7 +19,10 @@ vi.mock('../src/lib/ipc-client', async (importOriginal) => {
 import { EMPTY_CHAT_DRAFT, hasChatDraft, useChatStore } from '../src/stores/chat-store'
 
 const chatInputSource = readFileSync(new URL('../src/components/chat/ChatInput.tsx', import.meta.url), 'utf8')
+const chatPageSource = readFileSync(new URL('../src/components/chat/ChatPage.tsx', import.meta.url), 'utf8')
 const queueSource = readFileSync(new URL('../src/lib/composer-queue.ts', import.meta.url), 'utf8')
+const zhLocaleSource = readFileSync(new URL('../src/i18n/locales/zh-CN.ts', import.meta.url), 'utf8')
+const enLocaleSource = readFileSync(new URL('../src/i18n/locales/en.ts', import.meta.url), 'utf8')
 
 const session = (id: string) => ({ id, title: '新会话', messages: [], createdAt: 1, updatedAt: 1 })
 
@@ -90,7 +93,7 @@ describe('本地错误按来源会话隔离', () => {
 
 describe('输入区发送契约', () => {
   it('发送只在受理成功后清草稿，未受理保留原文', () => {
-    expect(chatInputSource).toContain('if (await onSend(text, files, mode, skills, sentDraft.knowledgeBaseIds))')
+    expect(chatInputSource).toContain('if (await onSend(text, files, mode, skills, knowledgeBaseIds))')
     expect(chatInputSource).toContain('useChatStore.getState().clearDraft(sessionId, sentDraft)')
     expect(chatInputSource).toContain('onSend: (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], knowledgeBaseIds?: string[]) => Promise<boolean>')
   })
@@ -100,5 +103,41 @@ describe('输入区发送契约', () => {
     expect(chatInputSource).toContain("mutateComposerQueue(sessionId, item, 'edit')")
     expect(chatInputSource).toContain('hasChatDraft(useChatStore.getState().drafts[sessionId])')
     expect(chatInputSource).toContain('queuedEditReplaceTitle')
+  })
+
+  it('兼容模式隐藏 ClerkBox 工作流入口但保留压缩、技能和目录选择', () => {
+    expect(chatInputSource).toContain("(harnessMode === 'default' || c.id === 'compact')")
+    expect(chatInputSource).toContain("setFeedback(t('chat.compatibilityCommandUnsupported'))")
+    expect(chatInputSource).toContain("{harnessMode === 'default' && taskMode && (() => {")
+    expect(chatInputSource).toContain("updateDraft(sessionId, { taskMode: null, knowledgeBaseIds: [] })")
+    expect(chatInputSource).toContain("const knowledgeBaseIds = harnessMode === 'default' ? sentDraft.knowledgeBaseIds : undefined")
+    expect(chatInputSource).toContain("aria-label={t('chat.selectFolderAria')}")
+    expect(chatInputSource).toContain('...skills.map((skill) =>')
+    expect(chatInputSource).not.toContain('filteredMcp')
+    expect(chatInputSource).not.toContain("{effectiveWorkDir}{currentSession?.workingDir ? '' : t('chat.defaultWorkDirSuffix')}")
+  })
+
+  it('欢迎页移除目录提示，目录选择器保留中英文默认目录短标签', () => {
+    expect(chatPageSource).not.toContain('workingDirLabel')
+    expect(chatInputSource).toContain("currentSession?.workingDir ? basename(currentSession.workingDir) : t('shell.defaultDirectory')")
+    expect(zhLocaleSource).toContain("defaultDirectory: '默认目录'")
+    expect(enLocaleSource).toContain("defaultDirectory: 'Default directory'")
+  })
+
+  it('将加号、语音和发送留在一体式输入框，选择器放在框下', () => {
+    const plus = chatInputSource.indexOf("aria-label={t('chat.addMenuAria')}")
+    const voice = chatInputSource.indexOf('<VoiceInputButton', plus)
+    const send = chatInputSource.indexOf("t('chat.sendMessageAria')", voice)
+    const toolbar = chatInputSource.indexOf('ref={toolbarRef}', send)
+
+    expect(plus).toBeGreaterThan(-1)
+    expect(voice).toBeGreaterThan(plus)
+    expect(send).toBeGreaterThan(voice)
+    expect(toolbar).toBeGreaterThan(send)
+    expect(chatInputSource.slice(toolbar, toolbar + 400)).not.toContain('border-t')
+    expect(chatInputSource.slice(toolbar)).toContain('{/* Working folder button + popover */}')
+    expect(chatInputSource.slice(toolbar)).toContain('{/* Approval mode dropdown')
+    expect(chatInputSource.slice(toolbar)).toContain('{harnessLocked ? harnessMode')
+    expect(chatInputSource.slice(toolbar)).toContain('<BranchSwitcher workDir={effectiveWorkDir} />')
   })
 })

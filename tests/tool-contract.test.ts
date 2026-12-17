@@ -60,9 +60,11 @@ describe('描述三要素', () => {
     expect(raw).toContain('applyToolDescriptionGuides(visible)')
   })
 
-  it('harness 兼容模式不灌模板话（dsh 的简短描述保持）', () => {
-    const dsh = toolRegistry.getDefinitionsForMode('dsh').find((d) => d.name === 'read_file')!
+  it('harness 兼容模式只暴露 dsh 官方 read tool', () => {
+    const definitions = toolRegistry.getDefinitionsForMode('dsh')
+    const dsh = definitions.find((d) => d.name === 'read')!
     expect(dsh.description).not.toContain('When NOT:')
-    expect(dsh.description).toContain('Read a text file.')
+    expect(dsh.description).toContain('Read a UTF-8 text file and return line-numbered content.')
+    expect(definitions.some((definition) => definition.name === 'read_file')).toBe(false)
   })
 })

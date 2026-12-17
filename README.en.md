@@ -73,7 +73,7 @@
 | **Skills auto-discovery** | Full skill catalog injected into context — the AI discovers and loads skills on demand without manual activation; extension store / MCP Hub / 6 bundled preset skills out of the box. |
 | **/goal mode** | Session goals are evaluated every round (in-progress / achieved / impossible) and the agent auto-continues; the AI can proactively produce TodoList plan cards and ask questions on key decisions. |
 | **Scheduled tasks** | Daily / weekday / weekly / monthly local scheduled tasks; the AI may propose changes, which only take effect after you confirm them. |
-| **Harness compatibility modes** | Switch the prompt and tool conventions above the input box: besides the default, compatible with Codex / Grok Build / DeepSeek (dsh) / ZCode styles. |
+| **Harness compatibility modes** | Choose Default, Codex, or DSH in the composer toolbar to use the corresponding prompt and tool conventions. |
 | **Workflow orchestration** | The AI writes a multi-step task as an orchestration script and dispatches sub-agents in the background; scripts can be saved and re-run, and a failed run can resume from its journal (completed steps cost zero tokens). |
 | **IM bot remote control** | Bind Weixin / Feishu / Telegram / WeCom and drive tasks from a phone chat; the bot shares the same sessions as the desktop app, and credentials are encrypted at the OS level. |
 | **Workbench panel** | Trae-style right-side workbench: file tree / terminal / browser / sub-agents in one place. |
@@ -553,10 +553,10 @@ Local scheduled tasks, a first-class citizen of agent orchestration:
 
 ## Harness Compatibility Modes
 
-Pick the prompt and tool conventions above the input box; the choice locks after the first message:
+Choose a mode in the composer toolbar. The choice locks after the first message.
 
 - **Default**: ClerkBox's native harness
-- **Compatible tiers**: prompt and tool-call conventions in the style of Codex / Grok Build / DeepSeek (dsh) / ZCode, so users of other CLIs can start without friction
+- **Compatible tiers**: prompt and tool-call conventions in the style of Codex CLI and DeepSeek Harness (DSH), so users of other CLIs can start without friction
 
 ---
 
@@ -825,7 +825,7 @@ electron-builder configuration lives in the `build` field of [package.json](pack
 - VIBE upgrade (background single / slideshow / glass modes + system audio)
 - Skill marketplace search coverage improvements
 - Scheduled tasks (daily / weekday / weekly / monthly + AI change proposals awaiting approval)
-- Harness compatibility modes (Codex / Grok Build / DeepSeek (dsh) / ZCode styles)
+- Harness compatibility modes (Codex CLI / DeepSeek Harness (DSH) styles)
 - Desktop control Computer Use (real keyboard/mouse synthesis + Escape kill switch + on-screen trail)
 - Agent browser (separate controlled partition + live operation view)
 - Message rewind & file rollback (pre-write snapshot + content fingerprint + transaction log)

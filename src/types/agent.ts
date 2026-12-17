@@ -316,10 +316,10 @@ export interface CompactionResult {
 
 /**
  * Harness 模式：会话级一次选定、开始后锁定。
- * default = ClerkBox 内置 harness；其余为第三方官方 harness 兼容模式
+ * default = ClerkBox 内置 harness；codex / dsh 为兼容模式
  * （定义与内容见 src/lib/harness-modes.ts）。
  */
-export type HarnessMode = 'default' | 'codex' | 'grok-build' | 'dsh' | 'dsh-minimal' | 'zcode'
+export type HarnessMode = 'default' | 'codex' | 'dsh'
 
 export interface Session {
   id: string

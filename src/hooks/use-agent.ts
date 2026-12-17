@@ -38,6 +38,7 @@ import { canSelectJouleModel } from '../lib/joule-models'
 import i18n from '../i18n'
 import type { Message, MessageAttachment, MessageSkillSnapshot, TaskMode } from '../types/agent'
 import { parseKnowledgeBaseIds } from '../types/knowledge'
+import { normalizeHarnessMode } from '../lib/harness-modes'
 import { useInteractiveStore, useTodoStore } from '../stores/interactive-store'
 import { useGoalStore } from '../stores/goal-store'
 import { buildRelevantSkillReminder } from '../lib/skill-matcher'
@@ -75,6 +76,22 @@ const sessionAgentRegistry = new Map<string, Set<SessionAgentEntry>>()
 // 普通聊天、侧聊和定时任务宿主共享渲染进程的 per-session 运行态。
 const sessionContexts = new SessionContextStore()
 const queuedSendInFlight = new Set<string>()
+
+function isCompatibilitySession(sessionId: string): boolean {
+  const session = useChatStore.getState().sessions.find((item) => item.id === sessionId)
+  return normalizeHarnessMode(session?.harnessMode) !== 'default'
+}
+
+function hasCompatibilityOnlyQueuedMetadata(item: QueuedMessageItem): boolean {
+  return Boolean(item.taskMode || parseKnowledgeBaseIds(item.knowledgeBaseIds).length)
+}
+
+function withoutCompatibilityOnlyQueuedMetadata(item: QueuedMessageItem): QueuedMessageItem {
+  const message = { ...item }
+  delete message.taskMode
+  delete message.knowledgeBaseIds
+  return message
+}
 
 useChatStore.subscribe((state, previous) => {
   if (state.sessions !== previous.sessions &&
@@ -265,9 +282,13 @@ export function useAgent(sessionId: string) {
       patchSubAgentRun: (sid, runId, patch) => useAgentRunsStore.getState().patchSubAgentRun(sid, runId, patch),
     },
     goal: {
-      get: (sid) => useGoalStore.getState().bySession[sid],
-      setGoal: (sid, condition) => useGoalStore.getState().setGoal(sid, condition),
-      updateGoal: (sid, patch) => useGoalStore.getState().updateGoal(sid, patch),
+      get: (sid) => isCompatibilitySession(sid) ? undefined : useGoalStore.getState().bySession[sid],
+      setGoal: (sid, condition) => {
+        if (!isCompatibilitySession(sid)) useGoalStore.getState().setGoal(sid, condition)
+      },
+      updateGoal: (sid, patch) => {
+        if (!isCompatibilitySession(sid)) useGoalStore.getState().updateGoal(sid, patch)
+      },
     },
     skills: {
       catalog: () => useSkillsStore.getState().getSkillCatalog(),
@@ -327,7 +348,13 @@ export function useAgent(sessionId: string) {
    *  返回 true 表示运行真正开始（排队消息 flush 据此决定是否放回队首）。 */
   const sendMessage = useCallback(
     async (content: string, attachments?: MessageAttachment[], taskMode?: TaskMode, skills?: MessageSkillSnapshot[], suppressSessionHooks = false, selectedKnowledgeBaseIds?: string[]): Promise<boolean> => {
-      const knowledgeBaseIds = isWebUIMode || isCloudRemoteMode() ? [] : parseKnowledgeBaseIds(selectedKnowledgeBaseIds)
+      const requestedKnowledgeBaseIds = parseKnowledgeBaseIds(selectedKnowledgeBaseIds)
+      const unsupportedCompatibilityFeature = taskMode || requestedKnowledgeBaseIds.length > 0 || /^\/(spec|plan|goal)(?:\s|$)/i.test(content.trim())
+      if (unsupportedCompatibilityFeature && isCompatibilitySession(sessionId)) {
+        setError(i18n.t('chat.compatibilityCommandUnsupported'))
+        return false
+      }
+      const knowledgeBaseIds = isWebUIMode || isCloudRemoteMode() ? [] : requestedKnowledgeBaseIds
       if (isCloudRemoteMode() && getRemoteConnection().state !== 'connected') {
         setError(i18n.t('remoteAccess.cloudDisconnected'))
         return false
@@ -351,6 +378,11 @@ export function useAgent(sessionId: string) {
       if (!useChatStore.getState().sessions.some((session) => session.id === sessionId)) return false
       if (useChatStore.getState().rewindingSessionIds.has(sessionId) || getSessionAbortController(sessionId)) {
         setError(i18n.t('agent.busy'))
+        return false
+      }
+      const currentCompatibilityMode = isCompatibilitySession(sessionId)
+      if (currentCompatibilityMode && unsupportedCompatibilityFeature) {
+        setError(i18n.t('chat.compatibilityCommandUnsupported'))
         return false
       }
       if (!hostMode) {
@@ -389,24 +421,31 @@ export function useAgent(sessionId: string) {
             skipSessionHooks = true
           }
         }
-        if (taskMode === 'goal' && content.trim()) useGoalStore.getState().setGoal(sessionId, content.trim())
-        const catalog = useSkillsStore.getState().getSkillCatalog()
+        const hostCompatibilityMode = isCompatibilitySession(sessionId)
+        if (hostCompatibilityMode && unsupportedCompatibilityFeature) {
+          setError(i18n.t('chat.compatibilityCommandUnsupported'))
+          return false
+        }
+        if (!hostCompatibilityMode && taskMode === 'goal' && content.trim()) useGoalStore.getState().setGoal(sessionId, content.trim())
+        const catalog = hostCompatibilityMode ? [] : useSkillsStore.getState().getSkillCatalog()
         try {
           const res = await agentClient.send({
             type: 'run',
             sessionId,
             content,
             attachments,
-            taskMode,
+            ...(!hostCompatibilityMode ? { taskMode } : {}),
             skills,
-            ...(knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
+            ...(!hostCompatibilityMode && knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
             ...(skipSessionHooks ? { suppressSessionHooks: true } : {}),
             settings,
-            ...(!cloudRemote && !isWebUIMode ? { advisorSelection: getAdvisorSelection(sessionId) ?? null } : {}),
-            skillCatalog: catalog,
-            skillReminder: buildRelevantSkillReminder(content, catalog) ?? undefined,
-            goal: useGoalStore.getState().bySession[sessionId],
-            todos: useTodoStore.getState().bySession[sessionId] ?? [],
+            ...(!hostCompatibilityMode && !cloudRemote && !isWebUIMode ? { advisorSelection: getAdvisorSelection(sessionId) ?? null } : {}),
+            ...(!hostCompatibilityMode ? {
+              skillCatalog: catalog,
+              skillReminder: buildRelevantSkillReminder(content, catalog) ?? undefined,
+              goal: useGoalStore.getState().bySession[sessionId],
+              todos: useTodoStore.getState().bySession[sessionId] ?? [],
+            } : {}),
           })
           if (!res.ok) setError(hostRejectionText(res.error))
           else setError(null)
@@ -434,11 +473,11 @@ export function useAgent(sessionId: string) {
       ctx.sessionTitle = currentSession?.title
       // 记录本次运行的任务工作流模式（/spec /plan /goal；工具权限检查与提示词注入都会读取）。
       // /goal 是会话级目标：设定后跨消息持续生效，后续普通消息也按 goal 模式注入语境。
-      if (taskMode === 'goal' && content.trim()) {
+      if (!currentCompatibilityMode && taskMode === 'goal' && content.trim()) {
         useGoalStore.getState().setGoal(sessionId, content.trim())
       }
-      const goalActive = useGoalStore.getState().bySession[sessionId]?.status === 'active'
-      ctx.activeTaskMode = taskMode ?? (goalActive ? 'goal' : null)
+      const goalActive = !currentCompatibilityMode && useGoalStore.getState().bySession[sessionId]?.status === 'active'
+      ctx.activeTaskMode = currentCompatibilityMode ? null : taskMode ?? (goalActive ? 'goal' : null)
       // 记录是否是用户主动 abort，用于决定是否发"异常停下"通知
       let abortedByUser = false
 
@@ -451,9 +490,9 @@ export function useAgent(sessionId: string) {
         // 附件随消息入内存 + 持久化（仅在非空时携带）
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         // 任务工作流随消息记录（气泡内展示 + 重启后可见）
-        ...(taskMode ? { taskMode } : {}),
+        ...(!currentCompatibilityMode && taskMode ? { taskMode } : {}),
         ...(skills && skills.length > 0 ? { skills } : {}),
-        ...(knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
+        ...(!currentCompatibilityMode && knowledgeBaseIds.length ? { knowledgeBaseIds } : {}),
       }
       addMessage(sessionId, userMsg)
 
@@ -466,19 +505,21 @@ export function useAgent(sessionId: string) {
 
       // 相关技能提醒：按本条消息内容对全部已安装技能做词面匹配（命中才注入，
       // 未命中不注入任何内容）。与用户手动激活（skills 快照）互补。
-      const skillReminder = buildRelevantSkillReminder(content, useSkillsStore.getState().getSkillCatalog()) ?? undefined
+      const skillReminder = currentCompatibilityMode
+        ? undefined
+        : buildRelevantSkillReminder(content, useSkillsStore.getState().getSkillCatalog()) ?? undefined
 
       // 受理后立即返回；生成结果通过会话状态回流，不能让输入框等待整轮执行。
       void (async () => {
         try {
           const ports = makePorts()
-          if (knowledgeBaseIds.length && !session?.kind && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
+          if (!currentCompatibilityMode && knowledgeBaseIds.length && !session?.kind && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
             ports.searchKnowledge = async (query) => {
               if (!await ipc.workspaceIsLocalSession(sessionId) || !ipc.knowledge) return []
               return ipc.knowledge.search(knowledgeBaseIds, query)
             }
           }
-          const advisorSelection = !isWebUIMode && !session?.kind ? getAdvisorSelection(sessionId) : undefined
+          const advisorSelection = !currentCompatibilityMode && !isWebUIMode && !session?.kind ? getAdvisorSelection(sessionId) : undefined
           if (advisorSelection && await ipc.workspaceIsLocalSession(sessionId).catch(() => false)) {
             ports.advisor = createAdvisorModelPort(
               useSettingsStore.getState().providers,
@@ -510,7 +551,7 @@ export function useAgent(sessionId: string) {
               })
               .catch(() => undefined)
           }
-          if (!controller.signal.aborted) await runReactLoop(ports, ctx, contextMessages, controller, taskMode, skillReminder)
+          if (!controller.signal.aborted) await runReactLoop(ports, ctx, contextMessages, controller, currentCompatibilityMode ? undefined : taskMode, skillReminder)
         } catch (err) {
           if (controller.signal.aborted) {
             abortedByUser = true
@@ -575,9 +616,15 @@ export function useAgent(sessionId: string) {
       if (agentClient.getState().mode === 'main') return
       const next = state.dequeueQueuedMessage(sessionId)
       if (!next) return
-      void sendMessage(next.content, next.attachments, next.taskMode ?? undefined, next.skills, false, next.knowledgeBaseIds).then((ok) => {
+      const hasUnsupportedMetadata = isCompatibilitySession(sessionId) && hasCompatibilityOnlyQueuedMetadata(next)
+      const sendable = hasUnsupportedMetadata ? withoutCompatibilityOnlyQueuedMetadata(next) : next
+      void sendMessage(sendable.content, sendable.attachments, sendable.taskMode ?? undefined, sendable.skills, false, sendable.knowledgeBaseIds).then((ok) => {
         // 发送未真正开始（配置缺失等入口守卫拦截）：放回队首等下次触发，不丢消息
-        if (!ok) useChatStore.getState().requeueQueuedMessage(sessionId, next)
+        if (!ok) {
+          useChatStore.getState().requeueQueuedMessage(sessionId, next)
+        } else if (hasUnsupportedMetadata) {
+          setError(i18n.t('chat.compatibilityCommandUnsupported'))
+        }
       }).catch(() => useChatStore.getState().requeueQueuedMessage(sessionId, next))
     }, delayMs)
   }, [sessionId, sendMessage])
@@ -624,8 +671,11 @@ export function useAgent(sessionId: string) {
           setError(i18n.t('agent.queueSendFailed'))
           return false
         }
-        const accepted = await sendMessage(item.content, item.attachments, item.taskMode ?? undefined, item.skills, false, item.knowledgeBaseIds)
+        const hasUnsupportedMetadata = isCompatibilitySession(sessionId) && hasCompatibilityOnlyQueuedMetadata(item)
+        const sendable = hasUnsupportedMetadata ? withoutCompatibilityOnlyQueuedMetadata(item) : item
+        const accepted = await sendMessage(sendable.content, sendable.attachments, sendable.taskMode ?? undefined, sendable.skills, false, sendable.knowledgeBaseIds)
         if (accepted) useChatStore.getState().removeQueuedMessage(sessionId, item.id)
+        if (accepted && hasUnsupportedMetadata) setError(i18n.t('chat.compatibilityCommandUnsupported'))
         return accepted
       } catch {
         setError(i18n.t('agent.commandUnknown'))

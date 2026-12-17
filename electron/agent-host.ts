@@ -1284,6 +1284,19 @@ export class AgentSessionManager {
     try {
       const session = await this.refreshSession(sessionId)
       if (s.dropped) return
+      const compatibilityMode = normalizeHarnessMode(session?.harnessMode) !== 'default'
+      if (compatibilityMode) {
+        // Old drafts and queued commands can still carry ClerkBox-only state.
+        cmd = {
+          ...cmd,
+          taskMode: undefined,
+          goal: undefined,
+          todos: undefined,
+          knowledgeBaseIds: undefined,
+          skillCatalog: undefined,
+          skillReminder: undefined,
+        }
+      }
       ctx.requestWorkingDir = session?.workingDir
       ctx.activeTaskMode = cmd.taskMode ?? null
       if (cmd.goal) s.goal = cmd.goal as unknown as Record<string, unknown>
@@ -1309,7 +1322,7 @@ export class AgentSessionManager {
       const initialMessages = !userMsg ? history
         : history.some((m) => m.id === userMsg.id) ? history : [...history, userMsg]
       const ports = this.buildPorts(s, cmd, settings)
-      if (meta.localDesktop && !meta.remote && !meta.pairedRemote && !meta.wake &&
+      if (!compatibilityMode && meta.localDesktop && !meta.remote && !meta.pairedRemote && !meta.wake &&
           !session?.kind && ports.workspace?.target.kind === 'local' && meta.advisorSelection &&
           meta.advisorSelection === s.advisorSelection) {
         ports.advisor = createAdvisorModelPort(

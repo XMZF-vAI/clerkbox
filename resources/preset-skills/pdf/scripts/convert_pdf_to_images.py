@@ -5,6 +5,8 @@ Usage:
 """
 
 import argparse
+import json
+import os
 import sys
 from pathlib import Path
 from typing import List
@@ -30,6 +32,34 @@ FILENAME_TEMPLATE: str = "page_{}.png"
 # ---------------------------------------------------------------------------
 
 
+def _resolve_poppler_directory() -> Path | None:
+    manifest_path = os.environ.get("CLERKBOX_DOCUMENT_TOOLS_MANIFEST")
+    if not manifest_path:
+        return None
+
+    try:
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("tools"), dict):
+        return None
+
+    poppler = manifest["tools"].get("poppler")
+    if not isinstance(poppler, dict):
+        return None
+    if poppler.get("disabled") is True:
+        raise RuntimeError("Poppler is disabled in ClerkBox Document Tools")
+
+    suffix = ".exe" if os.name == "nt" else ""
+    for source in ("managedPath", "systemPath"):
+        executable = poppler.get(source)
+        if isinstance(executable, str) and executable:
+            directory = Path(executable).parent
+            if all((directory / f"{tool}{suffix}").is_file() for tool in ("pdfinfo", "pdftoppm")):
+                return directory
+    return None
+
+
 def render_pages_to_png(
     source_pdf: Path,
     dest_folder: Path,
@@ -37,7 +67,7 @@ def render_pages_to_png(
 ) -> None:
     """Convert all pages in *source_pdf* to PNG files within *dest_folder*."""
     rendered: List[Image.Image] = pdf2image.convert_from_path(
-        str(source_pdf), dpi=RENDER_DPI
+        str(source_pdf), dpi=RENDER_DPI, poppler_path=_resolve_poppler_directory(),
     )
 
     for page_idx, img in enumerate(rendered):
@@ -94,8 +124,12 @@ def main() -> None:
         print("ERROR: File not found: {}".format(input_pdf), file=sys.stderr)
         sys.exit(EXIT_FAILURE)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    render_pages_to_png(input_pdf, output_dir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        render_pages_to_png(input_pdf, output_dir)
+    except (OSError, RuntimeError, pdf2image.exceptions.PDFInfoNotInstalledError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(EXIT_FAILURE)
 
 
 if __name__ == "__main__":

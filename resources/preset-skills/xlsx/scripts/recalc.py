@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -121,8 +122,13 @@ def _deploy_macro(soffice_path: str) -> bool:
     Returns ``True`` on success, ``False`` if LibreOffice is missing or the
     macro file could not be written.
     """
-    base_template = _MACRO_BASE_DIRS.get(_SYSTEM, _MACRO_BASE_DIRS["Linux"])
-    base_dir = Path(base_template).expanduser()
+    if _SYSTEM == "Windows":
+        app_data = os.environ.get("APPDATA")
+        roaming = Path(app_data) if app_data else Path.home() / "AppData" / "Roaming"
+        base_dir = roaming / "LibreOffice" / "4" / "user" / "basic" / "Standard"
+    else:
+        base_template = _MACRO_BASE_DIRS.get(_SYSTEM, _MACRO_BASE_DIRS["Linux"])
+        base_dir = Path(base_template).expanduser()
     target = base_dir / _MACRO_MODULE_NAME
 
     # Already deployed?
@@ -138,7 +144,7 @@ def _deploy_macro(soffice_path: str) -> bool:
                 timeout=10,
                 env=get_soffice_env(),
             )
-        except FileNotFoundError:
+        except (OSError, subprocess.TimeoutExpired):
             return False
         base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -159,7 +165,7 @@ def _count_formulas(filepath: Path) -> int:
         ws = wb[sheet_name]
         for row in ws.iter_rows():
             for cell in row:
-                if isinstance(cell.value, str) and cell.value.startswith("="):
+                if cell.data_type == "f":
                     total += 1
     wb.close()
     return total
@@ -179,10 +185,10 @@ def _scan_errors(filepath: Path) -> tuple[int, dict[str, ErrorBucket]]:
         ws = wb[sheet_name]
         for row in ws.iter_rows():
             for cell in row:
-                if cell.value is None or not isinstance(cell.value, str):
+                if cell.data_type != "e" or not isinstance(cell.value, str):
                     continue
                 for marker in CELL_ERROR_MARKERS:
-                    if marker in cell.value:
+                    if marker == cell.value:
                         raw_buckets[marker].append(
                             f"{sheet_name}!{cell.coordinate}"
                         )
@@ -229,6 +235,8 @@ def recalc(filename: str, timeout: int = _DEFAULT_TIMEOUT_SECONDS) -> dict:
 
     if not source.exists():
         return RecalcReport(error=f"File {filename} does not exist").to_dict()
+    if timeout <= 0:
+        return RecalcReport(error="Timeout must be a positive number of seconds").to_dict()
 
     absolute_path = str(source.absolute())
 
@@ -249,14 +257,18 @@ def recalc(filename: str, timeout: int = _DEFAULT_TIMEOUT_SECONDS) -> dict:
 
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, env=get_soffice_env(),
+            argv, capture_output=True, text=True, env=get_soffice_env(), timeout=timeout,
         )
+    except subprocess.TimeoutExpired:
+        return RecalcReport(error=f"LibreOffice recalculation timed out after {timeout} seconds").to_dict()
     except FileNotFoundError:
         return RecalcReport(
             error="LibreOffice (soffice) is not installed or not in PATH",
         ).to_dict()
 
-    if proc.returncode not in (0, _TIMEOUT_EXIT_CODE):
+    if proc.returncode == _TIMEOUT_EXIT_CODE:
+        return RecalcReport(error=f"LibreOffice recalculation timed out after {timeout} seconds").to_dict()
+    if proc.returncode != 0:
         msg = proc.stderr or "Unknown error during recalculation"
         if "Module1" in msg or "RecalculateAndSave" not in msg:
             return RecalcReport(

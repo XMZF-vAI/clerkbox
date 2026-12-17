@@ -79,7 +79,7 @@
 | **消息撤回与文件回滚** | 从历史用户消息撤回，原文、附件与任务模式恢复为草稿；默认保留文件，可勾选按快照与内容指纹回滚 |
 | **界面模式** | 编程 / 通用双模式一键切换：编程模式展示命令、代码与 Git 能力面，通用模式聚焦任务结果与摘要 |
 | **定时任务** | 每天 / 工作日 / 每周 / 每月 四种周期的本地定时任务，AI 可提交任务变更提案、用户确认后生效 |
-| **Harness 兼容模式** | 输入框上方一键切换提示词与工具约定：默认之外兼容 Codex / Grok Build / DeepSeek（dsh）/ ZCode 等风格 |
+| **Harness 兼容模式** | 在输入框底栏切换默认、Codex 或 DSH 模式，使用对应的提示词与工具约定 |
 | **工作流编排** | AI 把多步骤任务写成编排脚本，后台派发子 Agent 并行执行；脚本可保存复跑，失败运行可从 journal 续跑（已完成步骤零 token 复用） |
 | **IM 机器人遥控** | 绑定微信 / 飞书 / Telegram / 企业微信后，用手机聊天即可下发任务、查看结果；与桌面端共用同一份会话，凭据操作系统级加密 |
 | **长期记忆** | user / feedback / project / reference 四类记忆条目，跨会话延续上下文 |
@@ -559,10 +559,10 @@ Trae 风格的右侧工作台，把 Agent 的工作现场集中在一处（Workb
 
 ## Harness 兼容模式
 
-输入框上方选择提示词与工具约定，首条消息发送后锁定：
+在输入框底栏选择模式，首条消息发送后锁定。
 
 - **默认**：ClerkBox 原生 harness
-- **兼容档**：Codex / Grok Build / DeepSeek（dsh）/ ZCode 等风格的提示词与工具调用约定，方便习惯其它 CLI 的用户无缝上手
+- **兼容档**：Codex CLI / DeepSeek Harness（DSH）风格的提示词与工具调用约定，方便习惯其它 CLI 的用户无缝上手
 
 ---
 
@@ -837,7 +837,7 @@ electron-builder 配置见 [package.json](package.json) 的 `build` 字段。
 - 氛围模式升级（背景单图 / 轮播 / 玻璃三模式 + 系统音频）
 - 技能市场搜索覆盖率改进
 - 定时任务（每天 / 工作日 / 每周 / 每月 + AI 变更提案待审流）
-- Harness 兼容模式（Codex / Grok Build / DeepSeek（dsh）/ ZCode 等风格）
+- Harness 兼容模式（Codex CLI / DeepSeek Harness（DSH）风格）
 - 桌面操控 Computer Use（真实键鼠合成 + Escape 熔断 + 屏幕残影提示）
 - Agent 浏览器（独立分区受控浏览 + 操作现场可视化）
 - 消息撤回与文件回滚（写入前快照 + 内容指纹 + 事务日志）

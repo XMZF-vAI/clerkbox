@@ -229,7 +229,7 @@ export function createRemoteHostDispatcher({ store, manager, handlers = handlerR
       if (typeof dir !== 'string' && principal.scope !== 'desktop') continue
       try {
         if (principal.scope !== 'desktop') await resolveRemoteWorkspacePath(principal, dir as string, true)
-        allowed.push({ id: row.id, title: row.title, created_at: row.created_at, updated_at: row.updated_at, working_dir: row.working_dir ?? null, default_work_dir: row.default_work_dir ?? null, harness_mode: row.harness_mode ?? 'default' })
+        allowed.push({ id: row.id, title: row.title, created_at: row.created_at, updated_at: row.updated_at, working_dir: row.working_dir ?? null, default_work_dir: row.default_work_dir ?? null, harness_mode: normalizeHarnessMode(row.harness_mode) })
       } catch { /* Another workspace or symlink escaping this device's grant. */ }
     }
     assertRemoteActive(principal)

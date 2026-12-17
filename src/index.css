@@ -589,7 +589,7 @@
   }
 
   .chat-input-toolbar[data-composer-density='3'] {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 
   .chat-input-toolbar[data-composer-density='3'] .chat-toolbar-model-label {

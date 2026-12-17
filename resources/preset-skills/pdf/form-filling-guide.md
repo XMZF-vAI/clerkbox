@@ -96,6 +96,8 @@ Run (from this file's directory):
 
 The script validates all identifiers and values; correct any reported errors and re-run.
 
+Reopen the output and inspect the field values and rendered pages. Confirm that checkbox and radio selections are visible and longer entries fit inside their widgets.
+
 ---
 
 ## Static Form Layout

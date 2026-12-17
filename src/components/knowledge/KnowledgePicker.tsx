@@ -12,9 +12,10 @@ interface Props {
   onChange: (ids: string[]) => void
   disabled?: boolean
   vibe?: boolean
+  onOpen?: () => void
 }
 
-export default function KnowledgePicker({ sessionId, selected = [], onChange, disabled, vibe }: Props) {
+export default function KnowledgePicker({ sessionId, selected = [], onChange, disabled, vibe, onOpen }: Props) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [bases, setBases] = useState<KnowledgeBase[] | null>(null)
@@ -38,7 +39,7 @@ export default function KnowledgePicker({ sessionId, selected = [], onChange, di
 
   return (
     <>
-      <button type="button" onClick={() => void show()} disabled={disabled} aria-haspopup="dialog"
+      <button type="button" onClick={() => { onOpen?.(); void show() }} disabled={disabled} aria-haspopup="dialog"
         aria-label={t('knowledge.choose')} title={t('knowledge.choose')}
         className={'md-focus relative flex h-8 shrink-0 items-center justify-center rounded-md3-sm px-2 disabled:opacity-40 max-md:h-11 ' +
           (selected.length ? 'bg-md-primary/15 text-md-primary' : vibe ? 'text-white/70 hover:bg-white/15' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer')}

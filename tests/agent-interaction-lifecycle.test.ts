@@ -33,7 +33,7 @@ const h = vi.hoisted(() => ({
   syncDesktopSessionHooks: vi.fn(async () => undefined),
   resync: vi.fn(async () => undefined),
   compact: vi.fn<() => Promise<CompactionResult>>(),
-  loop: vi.fn(async () => new Promise<void>(() => undefined)),
+  loop: vi.fn<typeof import('../src/agent-core/loop').runReactLoop>(async () => new Promise<void>(() => undefined)),
   cancelCommands: vi.fn(async () => undefined),
   id: 0,
 }))
@@ -67,6 +67,7 @@ vi.mock('../src/lib/notify', () => ({ notifyIfNotViewing: () => undefined }))
 
 import { useAgent } from '../src/hooks/use-agent'
 import { getSessionAbortController, setSessionAbortController, useChatStore } from '../src/stores/chat-store'
+import { useTodoStore } from '../src/stores/interactive-store'
 import { useSettingsStore } from '../src/stores/settings-store'
 import i18n from '../src/i18n'
 
@@ -87,6 +88,7 @@ beforeEach(async () => {
   setSessionAbortController('a', null)
   setSessionAbortController('b', null)
   useSettingsStore.setState({ baseUrl: '', apiKey: '', providers: [] })
+  useTodoStore.setState({ bySession: {} })
   useChatStore.setState({
     sessions: ['a', 'b'].map((id) => ({
       id, title: id, createdAt: 1, updatedAt: 1,
@@ -114,6 +116,43 @@ afterEach(() => {
 })
 
 describe('普通发送的受理与执行结果', () => {
+  it('兼容模式的宿主请求不携带 ClerkBox 工作流、顾问、知识库或自动技能字段', async () => {
+    h.mode = 'main'
+    useChatStore.setState({
+      sessions: useChatStore.getState().sessions.map((session) =>
+        session.id === 'a' ? { ...session, harnessMode: 'codex' } : session,
+      ),
+    })
+
+    await expect(useAgent('a').sendMessage('regular prompt')).resolves.toBe(true)
+
+    expect(h.command).toHaveBeenCalledOnce()
+    const command = h.command.mock.calls[0]?.[0]
+    expect(command).toMatchObject({ type: 'run', sessionId: 'a', content: 'regular prompt' })
+    for (const key of ['taskMode', 'knowledgeBaseIds', 'advisorSelection', 'skillCatalog', 'skillReminder', 'goal', 'todos']) {
+      expect(command).not.toHaveProperty(key)
+    }
+  })
+
+  it('兼容模式直接收到不支持的工作流命令或知识库选择时拒绝发送并保留消息', async () => {
+    useChatStore.setState({
+      sessions: useChatStore.getState().sessions.map((session) =>
+        session.id === 'a' ? { ...session, harnessMode: 'codex' } : session,
+      ),
+    })
+    const agent = useAgent('a')
+
+    await expect(agent.sendMessage('plan prompt', undefined, 'plan')).resolves.toBe(false)
+    await expect(agent.sendMessage('/goal finish this')).resolves.toBe(false)
+    await expect(agent.sendMessage('search this', undefined, undefined, undefined, false, ['11111111-1111-4111-8111-111111111111'])).resolves.toBe(false)
+
+    expect(h.ensureMode).not.toHaveBeenCalled()
+    expect(h.command).not.toHaveBeenCalled()
+    expect(h.loop).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[0].messages).toHaveLength(1)
+    expect(useChatStore.getState().sessionErrors.a).toBe(i18n.t('chat.compatibilityCommandUnsupported'))
+  })
+
   it('桌面钩子同步失败时照常发送，仅跳过本轮钩子', async () => {
     h.mode = 'main'
     h.syncDesktopSessionHooks.mockRejectedValueOnce(new Error('settings unavailable'))
@@ -179,6 +218,41 @@ describe('普通发送的受理与执行结果', () => {
 })
 
 describe('排队消息立即发送', () => {
+  it('兼容模式发送旧队列项时剥离工作流和知识库元数据，并提示不支持', async () => {
+    useSettingsStore.setState({ baseUrl: 'http://localhost:11434/v1', model: 'test' })
+    useChatStore.setState({
+      sessions: useChatStore.getState().sessions.map((session) =>
+        session.id === 'a' ? { ...session, harnessMode: 'dsh' } : session,
+      ),
+      queuedMessages: { a: [] },
+    })
+    const legacyItem = {
+      ...item,
+      content: 'legacy queued text',
+      taskMode: 'plan' as const,
+      knowledgeBaseIds: ['11111111-1111-4111-8111-111111111111'],
+    }
+    useChatStore.getState().enqueueQueuedMessage('a', legacyItem)
+
+    await expect(useAgent('a').sendQueuedNow(legacyItem)).resolves.toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(useChatStore.getState().queuedMessages.a).toEqual([])
+    const userMessage = useChatStore.getState().sessions.find((session) => session.id === 'a')?.messages.find((message) => message.role === 'user' && message.content === 'legacy queued text')
+    expect(userMessage).toMatchObject({ role: 'user', content: 'legacy queued text' })
+    expect(userMessage).not.toHaveProperty('taskMode')
+    expect(userMessage).not.toHaveProperty('knowledgeBaseIds')
+    expect(h.loop).toHaveBeenCalledOnce()
+    const [ports, , , , taskMode, skillReminder] = h.loop.mock.calls[0]
+    expect(taskMode).toBeUndefined()
+    expect(skillReminder).toBeUndefined()
+    expect(ports.advisor).toBeUndefined()
+    expect(ports.searchKnowledge).toBeUndefined()
+    ports.ui.setTodos('a', [{ text: 'Run tests', status: 'in_progress' }])
+    expect(useTodoStore.getState().bySession.a).toEqual([{ text: 'Run tests', status: 'in_progress' }])
+    expect(useChatStore.getState().sessionErrors.a).toBe(i18n.t('chat.compatibilityCommandUnsupported'))
+  })
+
   it('缺少模型配置导致发送未受理时，排队项保留', async () => {
     await expect(useAgent('a').sendQueuedNow(item)).resolves.toBe(false)
     expect(useChatStore.getState().queuedMessages.a).toEqual([item])
