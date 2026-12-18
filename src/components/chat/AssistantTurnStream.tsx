@@ -146,9 +146,10 @@ interface AssistantTurnStreamProps {
   messages: Message[]
   vibe?: boolean
   sessionId?: string
+  isStreaming?: boolean
 }
 
-export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurnStreamProps) {
+export function AssistantTurnStream({ messages, vibe, sessionId, isStreaming = false }: AssistantTurnStreamProps) {
   const { t } = useTranslation()
   const rows = useMemo(() => buildStreamRows(messages), [messages])
   const sources = useMemo(() => {
@@ -249,7 +250,7 @@ export function AssistantTurnStream({ messages, vibe, sessionId }: AssistantTurn
           })}
         </span>
       )}
-      {turnText.trim() && (
+      {turnText.trim() && !isStreaming && (
         <MessageActions vibe={vibe} className="pl-0.5">
           <CopyButton
             text={mergedIsMoreThanFinal ? turnText : finalContent}

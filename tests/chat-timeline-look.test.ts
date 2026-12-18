@@ -60,6 +60,12 @@ describe('思考行照抄 ZCode Reasoning', () => {
     expect(reasoning).toContain('thinking-shimmer')
   })
 
+  it('完成态思考行折叠时保留首个非空行摘要', () => {
+    expect(reasoning).toContain('resolveCompletedSummary')
+    expect(reasoning).toContain("find(Boolean) ?? null")
+    expect(reasoning).toContain('active ? resolveStreamingSummary(text) : resolveCompletedSummary(text)')
+  })
+
   it('展开体走左导线 + 限高滚动（ZCode ReasoningContent）', () => {
     expect(reasoning).toContain('ml-2 max-h-60 overflow-auto border-l pl-3.5')
     expect(reasoning).toContain('whitespace-pre-wrap break-words')
@@ -92,6 +98,11 @@ describe('查阅 / 终端聚合组', () => {
 })
 
 describe('流式状态位置', () => {
+  it('当前助手回合执行中隐藏操作栏，完成后再显示', () => {
+    expect(list).toContain('isStreaming={isLastTurn && isStreaming} />')
+    expect(stream).toContain('{turnText.trim() && !isStreaming && (')
+  })
+
   it('状态只显示在对话尾部，上翻保留回到底部按钮', () => {
     expect(list.match(/<AgentStatusIndicator\b/g)).toHaveLength(1)
     expect(list.indexOf('<AgentStatusIndicator')).toBeGreaterThan(list.indexOf('{liveTurn &&'))

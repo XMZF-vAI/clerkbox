@@ -1,7 +1,7 @@
 /**
  * 思考行（照抄 ZCode components/ai-elements/reasoning.tsx 的层级与措辞）。
  *
- * 收起态：🧠 思考 · 持续了 N 秒（无计时数据 →「持续了几秒」，ZCode 未计时口径）；
+ * 收起态：🧠 思考 · 持续了 N 秒 · 首行摘要（无计时数据 →「持续了几秒」）；
  * 流式中收起：🧠 正在思考（扫光）· 思考末行摘要（单行自动滚到最新）；
  * 展开态：左导线 + 纯文本 pre-wrap，max-h-60 滚动吸底。
  * 行本体是内容宽度（self-start），不是满宽横条；chevron 悬停才显现。
@@ -23,6 +23,11 @@ export function resolveStreamingSummary(text: string): string | null {
     if (line.length > 0) return line
   }
   return null
+}
+
+/** 完成态折叠摘要取首个非空行，与 DeepSeek Harness 完成态思考行一致。 */
+export function resolveCompletedSummary(text: string): string | null {
+  return text.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).find(Boolean) ?? null
 }
 
 // 计时起点与完成耗时按消息 id 记住：虚拟行重挂 / 会话切回不丢实测值。
@@ -95,7 +100,9 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
   }
 
   // 流式摘要视口：内容增长后推到末尾，让最新 token 可见（ZCode 同款单行滚动）
-  const summary = active && !open ? resolveStreamingSummary(text) : null
+  const summary = !open
+    ? active ? resolveStreamingSummary(text) : resolveCompletedSummary(text)
+    : null
   const summaryRef = useRef<HTMLSpanElement | null>(null)
   const [summaryOverflow, setSummaryOverflow] = useState(false)
   useEffect(() => {
@@ -150,7 +157,7 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
             <span className="shrink-0" aria-hidden>·</span>
             <span
               ref={summaryRef}
-              className={`min-w-0 flex-1 overflow-hidden whitespace-nowrap ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant/80'}`}
+              className={`min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant/80'}`}
               style={summaryOverflow ? {
                 WebkitMaskImage: 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)',
                 maskImage: 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)',

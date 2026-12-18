@@ -147,7 +147,7 @@ function areTurnPanelPropsEqual(previous: TurnPanelProps, next: TurnPanelProps):
   return previous.turn.aiMessages.every((message, index) => message === next.turn.aiMessages[index])
 }
 
-const TurnPanel = memo(function TurnPanel({ turn, vibe, sessionId, canRewindAnchor, onResend, isStreaming, annotationMap }: TurnPanelProps) {
+const TurnPanel = memo(function TurnPanel({ turn, isLastTurn, vibe, sessionId, canRewindAnchor, onResend, isStreaming, annotationMap }: TurnPanelProps) {
   const annotations = useMemo(() => {
     if (!annotationMap || annotationMap.size === 0) return undefined
     const list: SessionAnnotation[] = []
@@ -175,7 +175,7 @@ const TurnPanel = memo(function TurnPanel({ turn, vibe, sessionId, canRewindAnch
         ) : undefined}
       />
       {/* 助手侧会话流（照抄 ZCode）：思考行 / 正文段 / 工具行按自然顺序平铺，无回合级折叠头 */}
-      <AssistantTurnStream messages={turn.aiMessages} vibe={vibe} sessionId={sessionId} />
+      <AssistantTurnStream messages={turn.aiMessages} vibe={vibe} sessionId={sessionId} isStreaming={isLastTurn && isStreaming} />
       {/* 用户从侧聊显式提交回来的批注：摘录存在主会话行上，原文没了也照常显示 */}
       {annotations && <AnnotationCards sessionId={sessionId} annotations={annotations} vibe={vibe} />}
     </div>
