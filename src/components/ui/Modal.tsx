@@ -5,6 +5,9 @@ import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useVibeStore } from '../../stores/vibe-store'
+import { Modal as GlassModal } from 'glisse'
+import { useVibeDialog } from '../../hooks/use-vibe-dialog'
+import { VibeMaterial } from '../vibe/VibeSurface'
 
 /**
  * 轻量 Modal 基座。
@@ -53,14 +56,32 @@ export default function Modal({
   const isVibeMode = useVibeStore((s) => s.isVibeMode)
   const titleId = useId()
   const descId = useId()
-  const panelRef = useModalAccessibility(onClose, initialFocus, { respectOverlayLock: true })
+  // Wide split views own their layout, scrolling and nested portal stack.
+  const nativePanel = isVibeMode && bodyScroll && !bodyClassName.split(' ').includes('p-0')
+  const panelRef = useModalAccessibility(onClose, initialFocus, { active: !nativePanel, respectOverlayLock: true })
+  const nativeRef = useVibeDialog(nativePanel, initialFocus)
+
+  if (nativePanel) return (
+    <GlassModal ref={nativeRef} data-theme="dark" className="vibe-content" open
+      onOpenChange={(next) => { if (!next) onClose() }} aria-describedby={description ? descId : undefined}>
+      <GlassModal.Header>
+        <GlassModal.Title><span className="flex min-w-0 items-center gap-2">{titleIcon}<span className="truncate">{title}</span></span></GlassModal.Title>
+        <GlassModal.Close aria-label={t('common.close')} />
+      </GlassModal.Header>
+      <GlassModal.Body className="space-y-4 text-dark-onSurface">
+        {description && <p id={descId} className="text-ui-sm text-dark-onSurfaceVariant">{description}</p>}
+        {children}
+      </GlassModal.Body>
+      {footer && <GlassModal.Footer>{footer}</GlassModal.Footer>}
+    </GlassModal>
+  )
 
   const panel = (
     <div
       className={`fixed ${
         isVibeMode ? 'inset-0' : 'inset-x-0 bottom-0 top-11 max-md:top-14'
       } z-50 flex items-center justify-center ${
-        isVibeMode ? 'bg-black/50 backdrop-blur-sm' : 'bg-black/60'
+        isVibeMode ? 'bg-black/35' : 'bg-black/60'
       } animate-fade-in`}
       onMouseDown={(e) => {
         // 只认点遮罩本身：面板里的拖选、文字选中不该关窗
@@ -69,15 +90,17 @@ export default function Modal({
     >
       <div
         ref={panelRef}
+        data-theme={isVibeMode ? 'dark' : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         // 高度上限用 rem 之外的算式：弹窗要贴着视口走，字号放大时靠内部滚动兜住
-        className={`${widthClass} max-w-[calc(100vw-2rem)] max-md:w-[calc(100vw-1rem)] max-h-[calc(100dvh-6rem)] max-md:max-h-[calc(100dvh-5rem)] bg-dark-surfaceDim text-dark-onSurface rounded-md3-xl border border-dark-onSurfaceVariant/10 flex flex-col shadow-elevation-3 animate-pop-in outline-none overflow-hidden`}
+        className={`${widthClass} max-w-[calc(100vw-2rem)] max-md:w-[calc(100vw-1rem)] max-h-[calc(100dvh-6rem)] max-md:max-h-[calc(100dvh-5rem)] text-dark-onSurface rounded-md3-xl flex flex-col animate-pop-in outline-none overflow-hidden ${isVibeMode ? 'vibe-content relative isolate' : 'bg-dark-surfaceDim border border-dark-onSurfaceVariant/10 shadow-elevation-3'}`}
         onMouseDown={(e) => e.stopPropagation()}
       >
+        {isVibeMode && <VibeMaterial />}
         <div className="flex shrink-0 items-start justify-between gap-4 px-6 py-5 max-md:px-4 border-b border-dark-onSurfaceVariant/10">
           <div className="flex items-start gap-3 min-w-0">
             {titleIcon && (

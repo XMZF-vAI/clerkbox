@@ -8,6 +8,7 @@
  * - 权限审批走正常的宿主流程（PermissionApprovalCard 挂在侧聊自己的 sessionId 上）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Button } from 'glisse'
 import { Link2Off, Loader2, MessageSquareQuote, Send, Square } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAgent } from '../../hooks/use-agent'
@@ -15,6 +16,7 @@ import { useChatStore } from '../../stores/chat-store'
 import { PermissionApprovalCard } from '../chat/PermissionCard'
 import { MarkdownContent } from '../chat/MarkdownContent'
 import MessageItem from '../chat/MessageItem'
+import { VibeSurface } from '../vibe/VibeSurface'
 import { buildSideChatFirstTurn, isQuoteBroken } from '../../lib/selection-quote'
 
 export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: string; vibe?: boolean }) {
@@ -105,9 +107,12 @@ export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: 
   }
 
   const muted = vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant'
-  const card = vibe
-    ? 'border-white/15 bg-white/5 text-white/85'
-    : 'border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer/60 text-dark-onSurface'
+  const card = 'border-dark-onSurfaceVariant/10 bg-dark-surfaceContainer/60 text-dark-onSurface'
+  const field = vibe ? 'border-transparent bg-transparent text-white placeholder:text-white/60' : card
+  const Action = vibe ? Button : 'button'
+  const actionProps = vibe ? { size: 'sm' as const } : {
+    className: `md-focus rounded-md3-xs border px-2 py-1 text-ui-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${card}`,
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="side-chat-panel">
@@ -147,9 +152,9 @@ export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: 
             ) : (
               <div key={message.id} className="min-w-0">
                 {message.role === 'user' ? (
-                  <div className={`ml-auto max-w-[92%] rounded-md3-md px-3 py-2 text-ui-xs whitespace-pre-wrap break-words ${vibe ? 'liquid-glass text-white' : 'bg-md-primaryContainer text-md-onPrimaryContainer'}`}>
+                  <VibeSurface vibe={vibe} tone="bubble" className={`relative ml-auto max-w-[92%] rounded-md3-md px-3 py-2 text-ui-xs whitespace-pre-wrap break-words ${vibe ? 'text-white' : 'bg-md-primaryContainer text-md-onPrimaryContainer'}`}>
                     {message.content}
-                  </div>
+                  </VibeSurface>
                 ) : (
                   <div className={`min-w-0 break-words text-ui-sm leading-relaxed ${vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
                     <MarkdownContent content={message.content} vibe={vibe} size="compact" />
@@ -167,43 +172,45 @@ export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: 
       <div className={`shrink-0 border-t px-3 py-2 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
         {parentMissing && <p className={`mb-1.5 text-ui-xs ${muted}`}>{t('chat.selection.parentMissing')}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          <button
+          <Action
+            {...actionProps}
             type="button"
             disabled={!quote || parentMissing}
             onClick={() => setNoteOpen((open) => !open)}
-            className={`md-focus rounded-md3-xs border px-2 py-1 text-ui-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${card}`}
           >
             {t('chat.selection.submitAnnotation')}
-          </button>
-          <button
+          </Action>
+          <Action
+            {...actionProps}
             type="button"
             disabled={!quote || parentMissing}
             onClick={insertDraft}
-            className={`md-focus rounded-md3-xs border px-2 py-1 text-ui-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${card}`}
           >
             {t('chat.selection.insertDraft')}
-          </button>
+          </Action>
           {feedback && <span className={`text-ui-xs ${muted}`}>{feedback}</span>}
         </div>
         {noteOpen && (
           <div className="mt-2 flex flex-col gap-1.5">
-            <textarea
-              value={note}
-              onChange={(event) => setNote(event.target.value)}
-              placeholder={t('chat.selection.annotationPlaceholder')}
-              aria-label={t('chat.selection.annotationLabel')}
-              rows={3}
-              className={`md-focus w-full resize-none rounded-md3-xs border px-2 py-1.5 text-ui-xs outline-none ${card}`}
-            />
+            <VibeSurface vibe={vibe} tone="composer" className="relative rounded-md3-sm">
+              <textarea
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+                placeholder={t('chat.selection.annotationPlaceholder')}
+                aria-label={t('chat.selection.annotationLabel')}
+                rows={3}
+                className={`md-focus block w-full resize-none rounded-md3-xs border px-2 py-1.5 text-ui-xs outline-none ${field}`}
+              />
+            </VibeSurface>
             <div className="flex items-center gap-2">
-              <button
+              <Action
+                {...actionProps}
                 type="button"
                 disabled={!note.trim()}
                 onClick={submitAnnotation}
-                className={`md-focus rounded-md3-xs border px-2 py-1 text-ui-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${card}`}
               >
                 {t('chat.selection.annotationConfirm')}
-              </button>
+              </Action>
               <button
                 type="button"
                 onClick={() => { setNoteOpen(false); setNote('') }}
@@ -218,21 +225,34 @@ export default function SideChatPanel({ sideSessionId, vibe }: { sideSessionId: 
 
       {/* 侧聊自己的输入栏：停止只中止这条侧聊 */}
       <div className={`shrink-0 border-t px-3 py-2 ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
-        <textarea
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-            event.preventDefault()
-            void handleSend()
-          }}
-          placeholder={t('chat.selection.placeholder')}
-          aria-label={t('chat.selection.placeholder')}
-          rows={2}
-          className={`md-focus w-full resize-none rounded-md3-xs border px-2 py-1.5 text-ui-sm outline-none ${card}`}
-        />
+        <VibeSurface vibe={vibe} tone="composer" className="relative rounded-md3-sm">
+          <textarea
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              void handleSend()
+            }}
+            placeholder={t('chat.selection.placeholder')}
+            aria-label={t('chat.selection.placeholder')}
+            rows={2}
+            className={`md-focus block w-full resize-none rounded-md3-xs border px-2 py-1.5 text-ui-sm outline-none ${field}`}
+          />
+        </VibeSurface>
         <div className="mt-1.5 flex items-center justify-end gap-2">
-          {isStreaming ? (
+          {vibe ? (
+            <Button
+              size="md"
+              variant={isStreaming ? 'glass' : 'filled'}
+              loading={isStreaming && isStopping}
+              disabled={isStreaming ? isStopping : !draft.trim()}
+              icon={isStreaming ? <Square aria-hidden /> : <Send aria-hidden />}
+              onClick={() => { if (isStreaming) void abort(); else void handleSend() }}
+            >
+              {t(isStreaming ? 'chat.selection.stop' : 'chat.selection.send')}
+            </Button>
+          ) : isStreaming ? (
             <button
               type="button"
               disabled={isStopping}

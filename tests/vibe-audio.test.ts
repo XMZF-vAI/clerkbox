@@ -1,8 +1,46 @@
-import { describe, expect, it, vi } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import VibeMusicPlayer from '../src/components/vibe/VibeMusicPlayer'
+import type { VibeMusic } from '../src/stores/vibe-store'
 import {
   AudioPlaybackIntent, AudioSourceError, WEB_AUDIO_MAX_BYTES, audioTrackName, audioTracksFromFolder,
   clampAudioPosition, formatAudioTime, resolveAudioSource,
 } from '../src/lib/vibe-audio'
+
+const preferences = vi.hoisted(() => ({
+  audioMode: 'local', music: null as VibeMusic | null, musicFolder: null as string | null, volume: 35,
+}))
+vi.mock('../src/stores/vibe-store', () => ({
+  useVibeStore: (selector: (value: typeof preferences) => unknown) => selector(preferences),
+}))
+vi.mock('../src/lib/ipc-client', () => ({ isWebUIMode: false, ipc: {} }))
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+
+describe('VIBE music panel', () => {
+  const panel = (active: boolean) => renderToStaticMarkup(createElement(VibeMusicPlayer, { active }))
+  afterEach(() => { Object.assign(preferences, { audioMode: 'local', music: null, musicFolder: null }) })
+
+  it('announces the off state once, without mounting a player or playback controls', () => {
+    const html = panel(true)
+    expect(html.match(/>vibe\.audioOff</g)).toHaveLength(1)
+    expect(html).toContain('vibe.audioOffHint')
+    expect(html).not.toContain('<audio')
+    expect(html).not.toContain('<button')
+  })
+
+  it('keeps the initially hidden panel empty for every source', () => {
+    for (const settings of [
+      { audioMode: 'local', music: null, musicFolder: null },
+      { audioMode: 'local', music: { type: 'url' as const, value: 'https://audio.example/song.mp3' }, musicFolder: null },
+      { audioMode: 'local', music: null, musicFolder: 'D:/Music' },
+      { audioMode: 'system', music: null, musicFolder: null },
+    ]) {
+      Object.assign(preferences, settings)
+      expect(panel(false)).toBe('')
+    }
+  })
+})
 
 const ports = (webUI = false) => ({
   webUI,

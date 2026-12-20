@@ -13,6 +13,7 @@ import { applyRewind, previewRewind } from '../../lib/rewind-action'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 import { hasChatDraft, useChatStore } from '../../stores/chat-store'
 import { useVibeStore } from '../../stores/vibe-store'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import type { Message, RewindPlan, RewindScope } from '../../types/agent'
 
 export type RewindMode = 'recall' | 'edit' | 'files' | 'retry'
@@ -182,18 +183,19 @@ export default function RewindDialog({ sessionId, anchor, mode, onClose, onResen
 
   const panel = (
     <div
-      className={`fixed ${vibe ? 'inset-0 bg-black/50 backdrop-blur-sm' : 'inset-x-0 bottom-0 top-11 max-md:top-14 bg-black/60'} z-[80] flex items-center justify-center p-4 animate-fade-in`}
+      className={`fixed ${vibe ? 'inset-0 bg-black/35' : 'inset-x-0 bottom-0 top-11 max-md:top-14 bg-black/60'} z-[80] flex items-center justify-center p-4 animate-fade-in`}
       onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}
     >
       <div
         ref={dialogRef}
+        data-theme={vibe ? 'dark' : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         aria-busy={busy}
         tabIndex={-1}
-        className="w-[540px] max-w-full max-h-[calc(100dvh-6rem)] text-dark-onSurface bg-dark-surfaceDim rounded-md3-xl border border-dark-onSurfaceVariant/10 flex flex-col shadow-elevation-3 animate-pop-in outline-none overflow-hidden"
+        className={`w-[540px] max-w-full max-h-[calc(100dvh-6rem)] text-dark-onSurface rounded-md3-xl flex flex-col animate-pop-in outline-none overflow-hidden ${vibe ? 'vibe-content relative isolate' : 'bg-dark-surfaceDim border border-dark-onSurfaceVariant/10 shadow-elevation-3'}`}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
@@ -203,6 +205,7 @@ export default function RewindDialog({ sessionId, anchor, mode, onClose, onResen
           }
         }}
       >
+        {vibe && <VibeMaterial />}
         <div className="shrink-0 px-5 py-4 border-b border-dark-onSurfaceVariant/10 flex items-center gap-2">
           {blocked && <AlertTriangle size={16} className="text-md-error shrink-0" />}
           <h2 id={titleId} className="flex-1 text-sm font-semibold">{title}</h2>

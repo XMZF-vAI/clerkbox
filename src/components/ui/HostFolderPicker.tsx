@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, FolderOpen, X } from 'lucide-react'
+import { Button, Input, Modal, Spinner } from 'glisse'
 import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
 import type { FileEntry } from '../../types/ipc'
 import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
+import { useVibeDialog } from '../../hooks/use-vibe-dialog'
 
 interface HostFolderPickerProps {
   open: boolean
@@ -28,6 +30,83 @@ const parentPath = (value: string): string | null => {
   return trimmed.slice(0, index) || null
 }
 
+/** Vibe settings and the chat composer share a native dialog, but own their folder requests. */
+export function VibeFolderDialog({
+  currentPath, address, setAddress, entries, loading, loadFailed, loadFolder, onClose, onSelect,
+}: {
+  currentPath: string
+  address: string
+  setAddress: (value: string) => void
+  entries: FileEntry[]
+  loading: boolean
+  loadFailed?: boolean
+  loadFolder: (path: string) => void
+  onClose: () => void
+  onSelect: () => void
+}) {
+  const { t } = useTranslation()
+  const parent = parentPath(currentPath)
+  const dialog = useVibeDialog(true)
+  return (
+    <Modal ref={dialog} data-theme="dark" open onOpenChange={(next) => { if (!next) onClose() }}>
+      <Modal.Header>
+        <Modal.Title>{t('chat.folderBrowseHost')}</Modal.Title>
+        <Modal.Close aria-label={t('common.close')} />
+      </Modal.Header>
+      <Modal.Body>
+        <form className="flex items-center gap-2" onSubmit={(event) => {
+          event.preventDefault()
+          if (address.trim() && !loading) loadFolder(address.trim())
+        }}>
+          <Button
+            icon={<ChevronDown className="rotate-90" />}
+            onClick={() => { if (parent) loadFolder(parent) }}
+            disabled={!parent || parent === currentPath || loading}
+            title={t('chat.folderParent')}
+            aria-label={t('chat.folderParent')}
+          />
+          <Input
+            value={address}
+            onValueChange={setAddress}
+            className="min-w-0 flex-1"
+            aria-label={t('chat.folderPathLabel')}
+            placeholder={t('chat.folderPathHint')}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <Button type="submit" disabled={!address.trim() || loading}>{t('chat.folderGo')}</Button>
+        </form>
+        <p className="mt-3 truncate text-ui-xs text-white/75" title={currentPath}>{currentPath || t('chat.folderNone')}</p>
+        <div className="mt-2" aria-busy={loading}>
+          {loading ? (
+            <div role="status" className="flex items-center justify-center gap-2 py-6 text-ui-xs">
+              <Spinner size="sm" aria-hidden />{t('chat.folderLoading')}
+            </div>
+          ) : loadFailed ? (
+            <p role="alert" className="py-6 text-center text-ui-sm">{t('chat.folderSelectionFailed')}</p>
+          ) : entries.length === 0 ? (
+            <p className="py-6 text-center text-ui-sm text-white/75">{t('chat.folderNoSubfolders')}</p>
+          ) : entries.map((entry) => (
+            <button
+              key={entry.name}
+              type="button"
+              onClick={() => loadFolder(appendPath(currentPath, entry.name))}
+              className="md-focus flex min-h-11 w-full items-center gap-2 rounded-md3-sm px-3 text-left text-ui-sm hover:bg-white/10"
+            >
+              <FolderOpen size={16} aria-hidden className="shrink-0" />
+              <span className="truncate">{entry.name}</span>
+            </button>
+          ))}
+        </div>
+      </Modal.Body>
+      <Modal.Footer>
+        <Modal.Close>{t('common.cancel')}</Modal.Close>
+        <Button variant="filled" onClick={onSelect} disabled={!currentPath || loading || loadFailed}>{t('chat.folderUseThis')}</Button>
+      </Modal.Footer>
+    </Modal>
+  )
+}
+
 export default function HostFolderPicker({
   open,
   onClose,
@@ -42,7 +121,7 @@ export default function HostFolderPicker({
   const [loading, setLoading] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const requestId = useRef(0)
-  const dialogRef = useModalAccessibility(onClose, undefined, { active: open })
+  const dialogRef = useModalAccessibility(onClose, undefined, { active: open && variant !== 'vibe' })
 
   useEffect(() => {
     if (!open) return
@@ -83,12 +162,6 @@ export default function HostFolderPicker({
 
   if (!open) return null
 
-  const isVibe = variant === 'vibe'
-  const panelClass = isVibe
-    ? 'bg-white/10 border-white/15 backdrop-blur-2xl text-white'
-    : 'bg-dark-surfaceContainer border-dark-onSurfaceVariant/15 text-dark-onSurface'
-  const hoverClass = isVibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'
-
   const loadFolder = async (path: string) => {
     if (!path.trim()) return
     const generation = ++requestId.current
@@ -112,6 +185,23 @@ export default function HostFolderPicker({
     if (parent && parent !== currentPath) void loadFolder(parent)
   }
 
+  const choose = () => { if (currentPath) { onSelect(currentPath); onClose() } }
+  if (variant === 'vibe') return (
+    <VibeFolderDialog
+      currentPath={currentPath}
+      address={address}
+      setAddress={setAddress}
+      entries={entries}
+      loading={loading}
+      loadFailed={loadFailed}
+      loadFolder={loadFolder}
+      onClose={onClose}
+      onSelect={choose}
+    />
+  )
+
+  const panelClass = 'bg-dark-surfaceContainer border-dark-onSurfaceVariant/15 text-dark-onSurface'
+  const hoverClass = 'hover:bg-dark-surfaceContainerHigh'
   return (
     <>
       <div className="fixed inset-0 z-[80] bg-black/55 animate-fade-in" onClick={onClose} aria-hidden />
@@ -153,7 +243,7 @@ export default function HostFolderPicker({
             placeholder={t('chat.folderPathHint')}
             spellCheck={false}
             autoComplete="off"
-            className={`md-focus min-h-11 min-w-0 flex-1 rounded-md3-sm border px-3 text-ui-xs ${isVibe ? 'border-white/20 bg-black/20 text-white' : 'border-dark-onSurfaceVariant/20 bg-dark-surface text-dark-onSurface'}`}
+            className="md-focus min-h-11 min-w-0 flex-1 rounded-md3-sm border px-3 text-ui-xs border-dark-onSurfaceVariant/20 bg-dark-surface text-dark-onSurface"
           />
           <button type="submit" disabled={!address.trim() || loading} className={`md-focus min-h-11 rounded-md3-sm px-3 text-ui-xs ${hoverClass} disabled:opacity-40`}>{t('chat.folderGo')}</button>
         </form>
@@ -187,7 +277,7 @@ export default function HostFolderPicker({
           </button>
           <button
             type="button"
-            onClick={() => { if (currentPath) { onSelect(currentPath); onClose() } }}
+            onClick={choose}
             disabled={!currentPath || loading || loadFailed}
             className="px-3 py-1.5 text-xs rounded-md3-sm bg-md-primary text-md-onPrimary hover:bg-md-primary/90 disabled:opacity-40"
           >

@@ -5,6 +5,7 @@ import { useSettingsStore } from '../../stores/settings-store'
 import { useAccountStore, avatarColorFor, initialOf } from '../../stores/account-store'
 import JouleAccountCard from './JouleAccountCard'
 import { useVibeStore } from '../../stores/vibe-store'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import { MACARON_PRESETS, schemeSwatches, UI_SCALE_OPTIONS } from '../../lib/theme-engine'
 import { SUPPORTED_LANGUAGES } from '../../i18n'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
@@ -136,16 +137,17 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <div className={`fixed ${isVibeMode ? 'inset-0' : 'inset-x-0 bottom-0 top-11 max-md:top-14'} z-50 flex items-center justify-center ${isVibeMode ? 'bg-black/50 backdrop-blur-sm' : 'bg-black/60'}`}>
+    <div className={`fixed ${isVibeMode ? 'inset-0 bg-black/35' : 'inset-x-0 bottom-0 top-11 max-md:top-14 bg-black/60'} z-50 flex items-center justify-center`}>
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="w-[1080px] max-w-[calc(100vw-2.5rem)] h-[790px] max-h-[calc(100dvh-6rem)] bg-dark-surface text-dark-onSurface rounded-md3-xl border border-dark-onSurfaceVariant/15 flex flex-col shadow-elevation-3 md-focus outline-none overflow-hidden
-          max-md:w-screen max-md:h-full max-md:max-w-none max-md:max-h-none max-md:rounded-none max-md:border-0"
+        className={`w-[1080px] max-w-[calc(100vw-2.5rem)] h-[790px] max-h-[calc(100dvh-6rem)] text-dark-onSurface rounded-md3-xl flex flex-col md-focus outline-none overflow-hidden
+          max-md:w-screen max-md:h-full max-md:max-w-none max-md:max-h-none max-md:rounded-none max-md:border-0 ${isVibeMode ? 'vibe-content relative isolate' : 'bg-dark-surface border border-dark-onSurfaceVariant/15 shadow-elevation-3'}`}
       >
+        {isVibeMode && <VibeMaterial />}
         <div className="relative z-10 flex shrink-0 items-center justify-between gap-3 px-6 py-3 border-b border-dark-onSurfaceVariant/10 max-md:px-3">
           <div className="flex min-w-0 items-center gap-3">
             <Settings size={17} className="shrink-0 text-dark-onSurfaceVariant max-md:hidden" aria-hidden />

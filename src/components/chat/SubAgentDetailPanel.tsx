@@ -5,6 +5,7 @@ import { useAgentRunsStore } from '../../stores/agent-runs-store'
 import { stopSubAgentRun, steerSubAgentRun } from '../../lib/subagent-control'
 import { MarkdownContent } from './MarkdownContent'
 import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import { SubAgentStatus, SubAgentUsageSummary, useSubAgentElapsed } from './SubAgentRows'
 import type { Message, SubAgentDispatch, ToolCall, ToolResult } from '../../types/agent'
 
@@ -69,7 +70,8 @@ function ToolCallBar({ tc, result, vibe }: { tc: ToolCall; result?: ToolResult; 
   })()
 
   return (
-    <div className={`my-1 rounded border overflow-hidden ${vibe ? 'liquid-glass-subtle border-white/[0.03]' : 'border-dark-onSurfaceVariant/[0.03] bg-dark-surfaceContainer/40'}`}>
+    <div className={`my-1 overflow-hidden ${vibe ? 'relative isolate rounded-xl' : 'rounded border border-dark-onSurfaceVariant/[0.03] bg-dark-surfaceContainer/40'}`}>
+      {vibe && <VibeMaterial tone="bubble" />}
       <button
         type="button"
         className={`flex w-full items-center gap-2 px-2 py-1.5 text-left ${vibe ? 'hover:bg-white/10' : 'hover:bg-md-primaryContainer/20'}`}

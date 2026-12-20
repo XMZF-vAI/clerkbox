@@ -56,9 +56,7 @@ export const COMMANDS: CommandDef[] = [
     shortcut: { key: 'n' },
     when: onboardingDone,
     run: () => {
-      const ui = useUIStore.getState()
-      ui.setShowSkillStore(false)
-      ui.setShowScheduledTasks(false)
+      useUIStore.getState().closeAuxiliaryPages()
       useChatStore.getState().createSession({ activate: true })
     },
   },

@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { Button, SearchField } from 'glisse'
 import {
   Folder,
   GitBranch,
@@ -22,6 +23,7 @@ import { useSettingsStore } from '../../stores/settings-store'
 import { getRemoteBootstrap, isCloudRemoteMode } from '../../remote/browser'
 import SubAgentDirectory from '../chat/SubAgentDirectory'
 import { ClerkBoxIcon } from '../ui/ClerkBoxMascot'
+import { VibeMaterial, VibeSurface } from '../vibe/VibeSurface'
 
 // 文件预览包含 PDF/Office/3D 等重依赖，只在用户打开对应标签时下载。
 const FilesPanel = lazy(() => import('./FilesPanel'))
@@ -155,7 +157,7 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
     }
     document.addEventListener('mousedown', handler)
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       event.preventDefault()
       event.stopPropagation()
       setMenuOpen(false)
@@ -198,6 +200,19 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
   const filteredEntries = availableEntries.filter((e) =>
     `${t(e.nameKey)} ${t(e.descKey)}`.toLowerCase().includes(filter.trim().toLowerCase())
   )
+  const menuSearch = {
+    autoFocus: true,
+    value: filter,
+    placeholder: t('workbench.menuSearch'),
+    'aria-label': t('workbench.menuSearch'),
+    onKeyDown: (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229 && filteredEntries[0]) {
+        openByKind(filteredEntries[0].kind)
+        setMenuOpen(false)
+      }
+    },
+  }
+  const PanelButton = vibe ? Button : 'button'
 
   const closePanelTab = (id: string) => {
     const index = tabs.findIndex((tab) => tab.id === id)
@@ -235,7 +250,7 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
           ? 'pointer-events-none fixed left-0 top-0 -z-10 h-px w-px overflow-hidden opacity-[0.001]'
           : `max-md:fixed max-md:inset-y-0 max-md:right-0 max-md:z-40 max-md:w-[min(92vw,430px)] max-md:flex-col max-md:shadow-elevation-3 md:relative md:h-full md:max-h-full md:w-[var(--wb-width)] md:min-w-[300px] md:shrink-0 ${
               vibe
-                ? 'liquid-glass-strong border-white/15 max-md:rounded-l-xl text-white'
+                ? 'isolate text-white'
                 : 'border-l border-dark-onSurfaceVariant/10 bg-dark-surfaceDim'
             }`
       }`}
@@ -243,6 +258,8 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
       role="complementary"
       aria-label={t('workbench.panelAria')}
     >
+      {/* Switch only the backdrop. The terminal and webviews must retain their DOM instances. */}
+      {vibe && visible && !suspended && <VibeMaterial tone="panel" />}
       {/* 左缘拖拽把手（桌面端） */}
       <div
         onMouseDown={(event) => { event.preventDefault(); setDragging(true) }}
@@ -337,25 +354,28 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
 
         {/* 「+」菜单 */}
         {availableEntries.length > 0 && <div className="relative shrink-0" ref={menuRef}>
-          <button
+          <PanelButton
             ref={menuTriggerRef}
             type="button"
             onClick={() => setMenuOpen(!menuOpen)}
             aria-expanded={menuOpen}
             aria-haspopup="menu"
-            className={`md-focus flex h-9 w-9 max-md:h-11 max-md:w-11 items-center justify-center rounded-md3-sm transition-colors ${
-              vibe ? 'text-white/70 hover:bg-white/10' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'
-            }`}
+            {...(vibe ? { icon: <Plus aria-hidden /> } : {})}
+            className={vibe ? undefined : 'md-focus flex h-9 w-9 max-md:h-11 max-md:w-11 items-center justify-center rounded-md3-sm transition-colors text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'}
             aria-label={t('workbench.addMenu')}
             title={t('workbench.addMenu')}
           >
-            <Plus size={15} />
-          </button>
+            {vibe ? null : <Plus size={15} />}
+          </PanelButton>
 
           {menuOpen && (
-            <div
+            <VibeSurface
+              vibe={vibe}
+              tone="panel"
               role="menu"
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                if (event.target instanceof HTMLInputElement && (event.key === 'Home' || event.key === 'End')) return
                 if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
                 const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
                 if (!items.length) return
@@ -365,32 +385,27 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
                 event.preventDefault()
                 items[next].focus()
               }}
-              className={`absolute right-0 top-11 z-30 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md3-lg shadow-elevation-3 ${
+              className={`absolute top-11 z-30 flex max-h-[calc(100dvh-9rem)] w-72 flex-col overflow-hidden rounded-md3-lg shadow-elevation-3 ${
                 vibe
-                  ? 'liquid-glass-strong border border-white/15'
-                  : 'border border-dark-onSurfaceVariant/10 bg-dark-surfaceContainerHigh'
+                  ? '-right-10 max-w-[calc(100vw-3rem)] text-white'
+                  : 'right-0 max-w-[calc(100vw-2rem)] border border-dark-onSurfaceVariant/10 bg-dark-surfaceContainerHigh'
               }`}
             >
-              <div className={`flex items-center gap-2 px-3 py-2 border-b ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
-                <Search size={13} className={vibe ? 'text-white/45' : 'text-dark-onSurfaceVariant/50'} />
-                <input
-                  autoFocus
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filteredEntries[0]) {
-                      openByKind(filteredEntries[0].kind)
-                      setMenuOpen(false)
-                    }
-                  }}
-                  placeholder={t('workbench.menuSearch')}
-                  aria-label={t('workbench.menuSearch')}
-                  className={`md-focus min-h-8 w-full rounded-md3-xs bg-transparent text-ui-sm outline-none ${
-                    vibe ? 'text-white placeholder:text-white/35' : 'text-dark-onSurface placeholder:text-dark-onSurfaceVariant/40'
-                  }`}
-                />
-              </div>
-              <div className="p-1">
+              {vibe ? (
+                <div className="shrink-0 p-2 pb-1">
+                  <SearchField {...menuSearch} onValueChange={setFilter} />
+                </div>
+              ) : (
+                <div className="flex shrink-0 items-center gap-2 border-b border-dark-onSurfaceVariant/10 px-3 py-2">
+                  <Search size={13} className="text-dark-onSurfaceVariant/50" />
+                  <input
+                    {...menuSearch}
+                    onChange={(event) => setFilter(event.target.value)}
+                    className="md-focus min-h-8 w-full rounded-md3-xs bg-transparent text-ui-sm outline-none text-dark-onSurface placeholder:text-dark-onSurfaceVariant/40"
+                  />
+                </div>
+              )}
+              <div className="min-h-0 overflow-y-auto overscroll-contain p-1">
                 {filteredEntries.length === 0 ? (
                   <p className={`px-3 py-3 text-center text-ui-xs ${vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/50'}`}>
                     {t('workbench.menuNoResults')}
@@ -418,23 +433,22 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
                   })
                 )}
               </div>
-            </div>
+            </VibeSurface>
           )}
         </div>}
 
         {/* 窄屏抽屉始终提供收起按钮；桌面普通模式沿用标题栏开关。 */}
-        {(
-          <button
-            type="button"
-            onClick={toggleVisible}
-            className={`md-focus flex h-9 w-9 max-md:h-11 max-md:w-11 shrink-0 items-center justify-center rounded-md3-sm transition-colors ${vibe ? 'text-white/70 hover:bg-white/10 hover:text-white' : 'md:hidden text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'}`}
-            aria-label={t('titlebar.toggleWorkbench')}
-            title={t('titlebar.toggleWorkbench')}
-            data-testid="workbench-collapse"
-          >
-            <PanelRight size={15} />
-          </button>
-        )}
+        <PanelButton
+          type="button"
+          onClick={toggleVisible}
+          {...(vibe ? { icon: <PanelRight aria-hidden /> } : {})}
+          className={vibe ? 'shrink-0' : 'md-focus flex h-9 w-9 max-md:h-11 max-md:w-11 shrink-0 items-center justify-center rounded-md3-sm transition-colors md:hidden text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'}
+          aria-label={t('titlebar.toggleWorkbench')}
+          title={t('titlebar.toggleWorkbench')}
+          data-testid="workbench-collapse"
+        >
+          {vibe ? null : <PanelRight size={15} />}
+        </PanelButton>
 
       </div>
 

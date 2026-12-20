@@ -7,6 +7,7 @@ vi.mock('../src/lib/shared-storage', () => ({
 import { COMMANDS } from '../src/lib/commands'
 import { useUIStore } from '../src/stores/ui-store'
 import { useVibeStore } from '../src/stores/vibe-store'
+import { useChatStore } from '../src/stores/chat-store'
 
 const toggleNavigation = () => COMMANDS.find((command) => command.id === 'sidebar.toggle')!.run()
 
@@ -16,6 +17,17 @@ beforeEach(() => {
 })
 
 describe('mode-aware navigation command', () => {
+  it('returns to the new chat even when Knowledge covered the VIBE conversation', () => {
+    useVibeStore.setState({ isVibeMode: true })
+    useUIStore.getState().setShowKnowledge(true)
+    const create = vi.spyOn(useChatStore.getState(), 'createSession').mockReturnValue('new')
+    try {
+      COMMANDS.find((command) => command.id === 'session.new')!.run()
+      expect(create).toHaveBeenCalledWith({ activate: true })
+      expect(useUIStore.getState()).toMatchObject({ showKnowledge: false, showScheduledTasks: false, showSkillStore: false })
+    } finally { create.mockRestore() }
+  })
+
   it('opens and closes the visible VIBE drawer without changing the regular sidebar preference', () => {
     useVibeStore.setState({ isVibeMode: true })
     toggleNavigation()

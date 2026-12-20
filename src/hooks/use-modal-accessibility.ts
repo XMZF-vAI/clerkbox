@@ -32,6 +32,8 @@ function focusModal(entry: ModalEntry) {
 function handleKeyDown(event: KeyboardEvent) {
   // Escape cancels an IME candidate first; it must not also dismiss its dialog.
   if (event.isComposing || event.keyCode === 229) return
+  // A native dialog in the top layer owns Escape and Tab above our portal stack.
+  if (event.target instanceof HTMLElement && event.target.closest('dialog[open]')) return
   const entry = topModal()
   if (!entry || event.defaultPrevented || (entry.respectOverlayLock && overlayLocks > 0)) return
   if (event.key === 'Escape') {

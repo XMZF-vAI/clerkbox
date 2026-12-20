@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Loader2, Music, Pause, Play, RotateCcw, SkipBack, SkipForward, Volume2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Select, Slider } from 'glisse'
+import { AlertCircle, Music, Pause, Play, RotateCcw, SkipBack, SkipForward, Volume2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useVibeStore, type VibeMusic } from '../../stores/vibe-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
@@ -9,35 +10,71 @@ import {
 } from '../../lib/vibe-audio'
 import type { SystemMediaState, VibeMediaCommand } from '../../types/ipc'
 
-const controlClass = 'md-focus flex h-10 w-10 shrink-0 items-center justify-center rounded-md3-sm text-white/80 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30'
-const rangeClass = 'md-focus h-9 min-w-0 w-full cursor-pointer accent-white disabled:cursor-not-allowed disabled:opacity-30'
 const failureKeys: Record<AudioFailure, string> = {
   unavailable: 'vibe.audioUnavailable',
   'empty-folder': 'vibe.audioEmptyFolder',
   'web-local-unavailable': 'vibe.audioWebUILocalUnsupported',
   'too-large': 'vibe.audioFileTooLarge',
 }
+const statusKeys = {
+  loading: 'vibe.audioLoading',
+  ready: 'vibe.audioReady',
+  playing: 'vibe.audioPlaying',
+  paused: 'vibe.audioPaused',
+  blocked: 'vibe.audioInteractionRequired',
+  error: 'vibe.audioLoadFailed',
+}
 
-export default function VibeMusicPlayer() {
+export default function VibeMusicPlayer({ active = true }: { active?: boolean }) {
+  const { t } = useTranslation()
   const mode = useVibeStore((state) => state.audioMode)
   const music = useVibeStore((state) => state.music)
   const folder = useVibeStore((state) => state.musicFolder)
-  if (mode === 'system') return <SystemMusicPlayer />
-  // Source replacement starts paused; opening/closing the panel preserves this instance.
-  return <LocalMusicPlayer key={JSON.stringify([music?.type, music?.value, folder])} music={music} folder={folder} />
+  if (mode === 'system') return active ? <SystemMusicPlayer /> : null
+  if (!music && !folder) return active ? (
+    <div role="status" className="space-y-1">
+      <p className="text-ui-sm font-medium">{t('vibe.audioOff')}</p>
+      <p className="text-ui-xs leading-relaxed text-white/70">{t('vibe.audioOffHint')}</p>
+    </div>
+  ) : null
+  // Avoid serializing uploaded audio (potentially several MB) into a second string.
+  const key = folder ? `folder:${folder}` : music?.value
+  return <LocalMusicPlayer key={key} active={active} music={music} folder={folder} />
 }
 
 function Recovery({ message, onRetry }: { message: string; onRetry: () => void }) {
   const { t } = useTranslation()
   return (
-    <div role="alert" className="rounded-md3-sm border border-white/15 bg-black/20 p-3 text-ui-xs text-white/80">
+    <div role="alert" className="space-y-3 text-ui-xs text-white/80">
       <p className="flex items-start gap-2 leading-relaxed"><AlertCircle size={15} className="mt-0.5 shrink-0" aria-hidden /><span className="min-w-0 break-words">{message}</span></p>
-      <button type="button" onClick={onRetry} className="md-focus mt-2 inline-flex min-h-9 items-center gap-1.5 rounded-md3-sm px-2 text-ui-xs text-white/90 hover:bg-white/10"><RotateCcw size={14} aria-hidden />{t('vibe.audioRetry')}</button>
+      <Button size="lg" onClick={onRetry} className="w-full" icon={<RotateCcw aria-hidden />}>{t('vibe.audioRetry')}</Button>
     </div>
   )
 }
 
-function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: string | null }) {
+function PlaybackControls({ playing, canPlay = true, busy = false, onToggle, onSkip }: {
+  playing: boolean
+  canPlay?: boolean
+  busy?: boolean
+  onToggle: () => void
+  onSkip?: (step: -1 | 1) => void
+}) {
+  const { t } = useTranslation()
+  const action = t(playing ? 'vibe.pause' : 'vibe.play')
+  return (
+    <div className="flex items-center justify-center gap-4">
+      {onSkip && <Button size="lg" icon={<SkipBack aria-hidden />} onClick={() => onSkip(-1)} disabled={busy}
+        aria-label={t('vibe.previousTrack')} title={t('vibe.previousTrack')} />}
+      <Button size="lg" variant="filled" onClick={onToggle} disabled={busy || !canPlay}
+        aria-label={action} title={action}
+        loading={busy} icon={playing ? <Pause aria-hidden /> : <Play aria-hidden />} />
+      {onSkip && <Button size="lg" icon={<SkipForward aria-hidden />} onClick={() => onSkip(1)} disabled={busy}
+        aria-label={t('vibe.nextTrack')} title={t('vibe.nextTrack')} />}
+    </div>
+  )
+}
+
+function LocalMusicPlayer({ active, music, folder }: { active: boolean; music: VibeMusic | null; folder: string | null }) {
   const { t } = useTranslation()
   const volume = useVibeStore((state) => state.volume)
   const setVolume = useVibeStore((state) => state.setVolume)
@@ -46,19 +83,27 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
   const hasPlayed = useRef(false)
   const [tracks, setTracks] = useState<AudioTrack[]>([])
   const [index, setIndex] = useState(0)
-  const [resolved, setResolved] = useState<{ track: AudioTrack; src: string } | null>(null)
-  const [reload, setReload] = useState(0)
-  const [status, setStatus] = useState<'loading' | 'ready' | 'playing' | 'paused' | 'blocked' | 'error'>('loading')
+  const [resolved, setResolved] = useState<{ track: AudioTrack; src: string; retry: number } | null>(null)
+  const [opened, setOpened] = useState(active)
+  const [folderRetry, setFolderRetry] = useState(0)
+  const [trackRetry, setTrackRetry] = useState(0)
+  const [status, setStatus] = useState<keyof typeof statusKeys>('loading')
   const [failure, setFailure] = useState<AudioFailure | null>(null)
   const [position, setPosition] = useState(0)
   const [duration, setDuration] = useState(0)
   const [scrub, setScrub] = useState<number | null>(null)
   const scrubRef = useRef<number | null>(null)
   const track = tracks[index]
-  const source = resolved?.track === track ? resolved?.src ?? '' : ''
-  const off = !music && !folder
+  const source = resolved && resolved.track === track && resolved.retry === trackRetry ? resolved.src : ''
+  const song = music?.value
+  const local = music?.type === 'local'
+  const trackOptions = useMemo(() => tracks.map((item, i) => ({ value: String(i), label: item.name })), [tracks])
+
+  // Load only on first open. Closing the panel keeps local playback and position intact.
+  useEffect(() => { if (active) setOpened(true) }, [active])
 
   useEffect(() => {
+    if (!opened) return
     let cancelled = false
     intent.current.resetSource()
     hasPlayed.current = false
@@ -68,7 +113,6 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
     setTracks([])
     setIndex(0)
     setStatus('loading')
-    if (off) return
     void (async () => {
       try {
         let next: AudioTrack[]
@@ -79,7 +123,7 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
           next = audioTracksFromFolder(folder, entries)
           if (!next.length) throw new AudioSourceError('empty-folder')
         } else {
-          next = music ? [{ name: audioTrackName(music.value), value: music.value, local: music.type === 'local' }] : []
+          next = song ? [{ name: audioTrackName(song), value: song, local }] : []
         }
         if (!cancelled) setTracks(next)
       } catch (error) {
@@ -90,7 +134,7 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
       }
     })()
     return () => { cancelled = true; intent.current.resetSource() }
-  }, [music, folder, off, reload])
+  }, [song, local, folder, opened, folderRetry])
 
   useEffect(() => {
     let cancelled = false
@@ -109,7 +153,7 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
       fileExists: (path) => ipc.fileExists(path),
       readFileBase64: (path) => ipc.readFileBase64(path),
     }).then((src) => {
-      if (!cancelled) setResolved({ track, src })
+      if (!cancelled) setResolved({ track, src, retry: trackRetry })
     }).catch((error) => {
       if (!cancelled) {
         intent.current.pause()
@@ -118,7 +162,7 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
       }
     })
     return () => { cancelled = true; intent.current.changeTrack() }
-  }, [track])
+  }, [track, trackRetry])
 
   const attemptPlayback = useCallback(async () => {
     const audio = audioRef.current
@@ -134,6 +178,12 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
     if (!audio || !source) return
     audio.volume = volume / 100
     if (intent.current.wantsPlayback) void attemptPlayback()
+    return () => {
+      // React may have already pointed audioRef at the next track.
+      audio.pause()
+      audio.removeAttribute('src')
+      audio.load()
+    }
   }, [source, attemptPlayback])
 
   useEffect(() => {
@@ -156,20 +206,23 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
     }
   }
 
-  const changeTrack = (step: number) => {
-    if (tracks.length < 2) return
+  const selectTrack = (next: number) => {
+    if (next === index || !tracks[next]) return
     intent.current.changeTrack()
     audioRef.current?.pause()
-    setIndex((current) => (current + step + tracks.length) % tracks.length)
+    setIndex(next)
   }
+  const changeTrack = (step: number) => selectTrack((index + step + tracks.length) % tracks.length)
+  const retry = () => track ? setTrackRetry((value) => value + 1) : setFolderRetry((value) => value + 1)
 
-  const readPosition = () => {
+  const readPosition = useCallback(() => {
     const audio = audioRef.current
     if (!audio) return
     const total = Number.isFinite(audio.duration) ? audio.duration : 0
     setDuration(total)
     if (scrubRef.current === null) setPosition(clampAudioPosition(audio.currentTime, total))
-  }
+  }, [])
+  useEffect(() => { if (active) readPosition() }, [active, readPosition])
 
   const commitSeek = () => {
     const value = scrubRef.current
@@ -184,53 +237,62 @@ function LocalMusicPlayer({ music, folder }: { music: VibeMusic | null; folder: 
     } catch { /* Metadata may have changed between a drag and its commit. */ }
   }
 
-  const visibleStatus = off ? 'vibe.audioOff' : status === 'error' ? 'vibe.audioUnavailable'
-    : status === 'blocked' ? 'vibe.audioInteractionRequired' : `vibe.audio${status[0].toUpperCase()}${status.slice(1)}`
+  if (!opened) return null
+  if (!track) return failure
+    ? <Recovery message={t(failureKeys[failure])} onRetry={retry} />
+    : <p role="status" className="text-ui-xs text-white/70">{t('vibe.audioLoading')}</p>
+
   const displayPosition = clampAudioPosition(scrub ?? position, duration)
   const playingIntent = intent.current.wantsPlayback
+  const name = track.name || t(song?.startsWith('data:') ? 'vibe.sourceFile' : 'vibe.unknownAudio')
+  const markReady = () => {
+    if (intent.current.wantsPlayback) return
+    setStatus((current) => current === 'blocked' || current === 'error' ? current : hasPlayed.current ? 'paused' : 'ready')
+  }
 
   return (
     <section className="min-w-0 w-full max-w-full space-y-3 text-white/90" aria-label={t('vibe.tabAudio')}>
-      <audio key={track?.value ?? 'off'} ref={audioRef} src={source || undefined} preload="metadata" loop={tracks.length === 1}
-        onLoadedMetadata={() => { readPosition(); if (!intent.current.wantsPlayback) setStatus((current) => current === 'blocked' || current === 'error' ? current : hasPlayed.current ? 'paused' : 'ready') }}
-        onCanPlay={() => { if (!intent.current.wantsPlayback) setStatus((current) => current === 'blocked' || current === 'error' ? current : hasPlayed.current ? 'paused' : 'ready') }}
-        onTimeUpdate={readPosition}
+      <audio key={`${index}:${trackRetry}`} ref={audioRef} src={source || undefined} preload="metadata" loop={tracks.length === 1}
+        onLoadedMetadata={() => { readPosition(); markReady() }}
+        onCanPlay={markReady}
+        onTimeUpdate={active ? readPosition : undefined}
         onPlay={() => { if (intent.current.wantsPlayback) setStatus('playing'); else audioRef.current?.pause() }}
         onPlaying={() => { if (intent.current.wantsPlayback) setStatus('playing') }}
-        onPause={() => { if (!intent.current.wantsPlayback && hasPlayed.current) setStatus((current) => current === 'blocked' || current === 'error' ? current : 'paused') }}
+        onPause={({ currentTarget }) => {
+          if (!hasPlayed.current || currentTarget.ended || !currentTarget.paused) return
+          intent.current.pause()
+          setStatus((current) => current === 'blocked' || current === 'error' ? current : 'paused')
+        }}
         onWaiting={() => { if (intent.current.wantsPlayback) setStatus('loading') }}
         onEnded={() => { if (intent.current.wantsPlayback) changeTrack(1) }}
         onError={() => { if (source) { intent.current.pause(); setStatus('error'); setFailure('unavailable') } }} />
       <div className="flex min-w-0 items-center gap-3">
-        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md3-sm bg-white/10"><Music size={18} aria-hidden /></span>
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10"><Music size={18} aria-hidden /></span>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-ui-sm font-medium" title={off ? undefined : track?.name}>{off ? t('vibe.audioOff') : track?.name || t('vibe.unknownAudio')}</p>
-          <p role="status" aria-live="polite" className="mt-0.5 text-ui-xs leading-relaxed text-white/60">{t(visibleStatus)}{tracks.length > 1 && <span className="ml-2 font-mono tabular-nums">{index + 1}/{tracks.length}</span>}</p>
+          {tracks.length > 1 ? (
+            <Select size="lg" aria-label={t('vibe.selectTrack')} title={name} value={String(index)} items={trackOptions}
+              onValueChange={(value) => selectTrack(Number(value))}
+              className="w-full [color-scheme:dark] [&_select]:w-full [&_select]:min-w-0 [&_select]:truncate" />
+          ) : <p className="truncate text-ui-sm font-medium" title={name}>{name}</p>}
+          {!failure && <p role="status" className="mt-1 text-ui-xs leading-relaxed text-white/70">{t(statusKeys[status])}{tracks.length > 1 && <span className="ml-2 font-mono tabular-nums">{index + 1}/{tracks.length}</span>}</p>}
         </div>
       </div>
-      {off ? <p className="text-ui-xs leading-relaxed text-white/60">{t('vibe.audioOffHint')}</p> : <>
-        <div className="flex items-center justify-center gap-2">
-          <button type="button" onClick={() => changeTrack(-1)} disabled={tracks.length < 2} aria-label={t('vibe.previousTrack')} title={t('vibe.previousTrack')} className={controlClass}><SkipBack size={18} aria-hidden /></button>
-          <button type="button" onClick={togglePlayback} disabled={!source || status === 'error'} aria-label={t(playingIntent ? 'vibe.pause' : 'vibe.play')} title={t(playingIntent ? 'vibe.pause' : 'vibe.play')} className={`${controlClass} bg-white/15 text-white hover:bg-white/25`}>
-            {status === 'loading' && playingIntent ? <Loader2 size={19} className="animate-spin" aria-hidden /> : playingIntent ? <Pause size={19} aria-hidden /> : <Play size={19} aria-hidden />}
-          </button>
-          <button type="button" onClick={() => changeTrack(1)} disabled={tracks.length < 2} aria-label={t('vibe.nextTrack')} title={t('vibe.nextTrack')} className={controlClass}><SkipForward size={18} aria-hidden /></button>
-        </div>
+      {failure ? <Recovery message={t(failureKeys[failure])} onRetry={retry} /> : <>
+        <PlaybackControls playing={playingIntent}
+          canPlay={!!source && status !== 'error'} onToggle={togglePlayback} onSkip={tracks.length > 1 ? changeTrack : undefined} />
         <div className="min-w-0">
-          <input type="range" min={0} max={duration || 1} step={0.1} value={displayPosition} disabled={!source || duration <= 0}
-            onChange={(event) => { const value = Number(event.target.value); scrubRef.current = value; setScrub(value) }}
+          <Slider min={0} max={duration || 1} step={0.1} value={displayPosition} disabled={!source || duration <= 0}
+            onValueChange={(value) => { scrubRef.current = value; setScrub(value) }}
             onPointerUp={commitSeek} onKeyUp={commitSeek} onBlur={commitSeek} onPointerCancel={commitSeek}
-            aria-label={t('vibe.seek')} aria-valuetext={`${formatAudioTime(displayPosition * 1000)} / ${formatAudioTime(duration * 1000)}`} className={rangeClass} />
-          <div className="flex justify-between gap-2 font-mono text-ui-xs tabular-nums text-white/60"><span>{formatAudioTime(displayPosition * 1000)}</span><span>{formatAudioTime(duration * 1000)}</span></div>
+            aria-label={t('vibe.seek')} aria-valuetext={`${formatAudioTime(displayPosition * 1000)} / ${formatAudioTime(duration * 1000)}`} />
+          <div className="flex justify-between gap-2 font-mono text-ui-xs tabular-nums text-white/75"><span>{formatAudioTime(displayPosition * 1000)}</span><span>{formatAudioTime(duration * 1000)}</span></div>
         </div>
-        <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-white/60">
+        <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-white/75">
           <Volume2 size={16} aria-hidden />
-          <input type="range" min={0} max={100} value={volume} onChange={(event) => setVolume(Number(event.target.value))} aria-label={t('vibe.localVolume')} aria-valuetext={`${volume}%`} className={rangeClass} />
+          <Slider min={0} max={100} value={volume} onValueChange={setVolume} aria-label={t('vibe.localVolume')} aria-valuetext={`${volume}%`} />
           <span className="w-10 text-right font-mono text-ui-xs tabular-nums">{volume}%</span>
         </div>
       </>}
-      {failure && <Recovery message={t(failureKeys[failure])} onRetry={() => setReload((value) => value + 1)} />}
-      {status === 'blocked' && <button type="button" onClick={togglePlayback} className="md-focus min-h-9 w-full rounded-md3-sm bg-white/10 px-3 text-ui-xs hover:bg-white/15">{t('vibe.clickToPlay')}</button>}
     </section>
   )
 }
@@ -247,24 +309,38 @@ function SystemMusicPlayer() {
   const scrubRef = useRef<number | null>(null)
   const volumeDraft = useRef<number | null>(null)
   const mounted = useRef(true)
+  const revision = useRef(0)
 
   const pull = useCallback(async () => {
+    const request = ++revision.current
     try {
       const snapshot = await ipc.vibeMediaGetState()
-      if (mounted.current) { setState(snapshot); setFailed(!snapshot) }
-    } catch { if (mounted.current) setFailed(true) }
-    finally { if (mounted.current) setLoading(false) }
+      if (revision.current === request) { setState(snapshot); setFailed(!snapshot) }
+    } catch { if (revision.current === request) setFailed(true) }
+    finally { if (revision.current === request) setLoading(false) }
   }, [])
 
   useEffect(() => {
     mounted.current = true
-    void pull()
-    const off = ipc.onVibeMediaState((snapshot) => { if (mounted.current) { setState(snapshot); setLoading(false); setFailed(false) } })
-    const poll = isWebUIMode ? window.setInterval(() => void pull(), 2000) : undefined
+    let disposed = false
+    let poll: number | undefined
+    const refresh = async () => {
+      await pull()
+      if (!disposed && isWebUIMode) poll = window.setTimeout(refresh, 2000)
+    }
+    const off = ipc.onVibeMediaState((snapshot) => {
+      revision.current++
+      setState(snapshot)
+      setLoading(false)
+      setFailed(false)
+    })
+    void refresh()
     return () => {
+      disposed = true
       mounted.current = false
+      revision.current++
       off()
-      if (poll !== undefined) window.clearInterval(poll)
+      if (poll !== undefined) window.clearTimeout(poll)
       // Stops observation, not playback in the user's external media application.
       void ipc.vibeMediaStop().catch(() => {})
     }
@@ -295,7 +371,7 @@ function SystemMusicPlayer() {
     setFailed(false)
     try {
       if (!(await ipc.vibeMediaCommand(command))) throw new Error('media command unavailable')
-      await pull()
+      if (mounted.current) await pull()
     } catch { if (mounted.current) setFailed(true) }
     finally { if (mounted.current) setBusy(false) }
   }
@@ -320,38 +396,41 @@ function SystemMusicPlayer() {
   }
   const retry = () => { setLoading(true); setFailed(false); void pull() }
 
+  if (!state && failed) return <Recovery message={t('vibe.audioSystemUnavailable')} onRetry={retry} />
+  if (!state) return <p role="status" className="text-ui-xs text-white/70">{t('vibe.audioLoading')}</p>
+
   return (
     <section className="min-w-0 w-full max-w-full space-y-3 text-white/90" aria-label={t('vibe.audioModeSystem')}>
       <div className="flex min-w-0 items-center gap-3">
-        {state?.cover ? <img src={state.cover} alt="" className="h-10 w-10 shrink-0 rounded-md3-sm object-cover" /> : <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md3-sm bg-white/10"><Music size={18} aria-hidden /></span>}
+        {state?.cover ? <img src={state.cover} alt="" className="h-10 w-10 shrink-0 rounded-md3-sm object-cover" /> : <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10"><Music size={18} aria-hidden /></span>}
         <div className="min-w-0 flex-1">
           <p className="truncate text-ui-sm font-medium" title={state?.title}>{state?.title || t('vibe.audioModeSystem')}</p>
-          <p role="status" aria-live="polite" className="mt-0.5 text-ui-xs leading-relaxed text-white/60">{loading ? t('vibe.audioLoading') : !available ? t('vibe.audioNoSystemSession') : t(playing ? 'vibe.audioPlaying' : 'vibe.audioPaused')}</p>
-          {state?.artist && <p className="mt-0.5 truncate text-ui-xs text-white/60" title={state.artist}>{state.artist}</p>}
+          <p role="status" aria-live="polite" className="mt-0.5 text-ui-xs leading-relaxed text-white/75">{loading ? t('vibe.audioLoading') : !available ? t('vibe.audioNoSystemSession') : t(playing ? 'vibe.audioPlaying' : 'vibe.audioPaused')}</p>
+          {state?.artist && <p className="mt-0.5 truncate text-ui-xs text-white/75" title={state.artist}>{state.artist}</p>}
         </div>
       </div>
-      <div className="flex items-center justify-center gap-2">
-        <button type="button" onClick={() => void send({ type: 'prev' })} disabled={!available || busy} aria-label={t('vibe.previousTrack')} title={t('vibe.previousTrack')} className={controlClass}><SkipBack size={18} aria-hidden /></button>
-        <button type="button" onClick={() => void send({ type: playing ? 'pause' : 'play' })} disabled={!available || busy} aria-label={t(playing ? 'vibe.pause' : 'vibe.play')} title={t(playing ? 'vibe.pause' : 'vibe.play')} className={`${controlClass} bg-white/15 text-white hover:bg-white/25`}>{busy || loading ? <Loader2 size={19} className="animate-spin" aria-hidden /> : playing ? <Pause size={19} aria-hidden /> : <Play size={19} aria-hidden />}</button>
-        <button type="button" onClick={() => void send({ type: 'next' })} disabled={!available || busy} aria-label={t('vibe.nextTrack')} title={t('vibe.nextTrack')} className={controlClass}><SkipForward size={18} aria-hidden /></button>
-      </div>
-      <div className="min-w-0">
-        <input type="range" min={0} max={duration || 1} step={1000} value={displayPosition} disabled={!available || duration <= 0 || busy}
-          onChange={(event) => { const value = Number(event.target.value); scrubRef.current = value; setScrub(value) }}
-          onPointerUp={commitSeek} onKeyUp={commitSeek} onBlur={commitSeek} onPointerCancel={commitSeek}
-          aria-label={t('vibe.seek')} aria-valuetext={`${formatAudioTime(displayPosition)} / ${formatAudioTime(duration)}`} className={rangeClass} />
-        <div className="flex justify-between gap-2 font-mono text-ui-xs tabular-nums text-white/60"><span>{formatAudioTime(displayPosition)}</span><span>{formatAudioTime(duration)}</span></div>
-      </div>
-      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-white/60">
+      {available && <>
+        <PlaybackControls playing={playing} busy={busy}
+          onToggle={() => void send({ type: playing ? 'pause' : 'play' })}
+          onSkip={(step) => void send({ type: step < 0 ? 'prev' : 'next' })} />
+        <div className="min-w-0">
+          <Slider min={0} max={duration || 1} step={1000} value={displayPosition} disabled={duration <= 0 || busy}
+            onValueChange={(value) => { scrubRef.current = value; setScrub(value) }}
+            onPointerUp={commitSeek} onKeyUp={commitSeek} onBlur={commitSeek} onPointerCancel={commitSeek}
+            aria-label={t('vibe.seek')} aria-valuetext={`${formatAudioTime(displayPosition)} / ${formatAudioTime(duration)}`} />
+          <div className="flex justify-between gap-2 font-mono text-ui-xs tabular-nums text-white/75"><span>{formatAudioTime(displayPosition)}</span><span>{formatAudioTime(duration)}</span></div>
+        </div>
+      </>}
+      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-white/75">
         <Volume2 size={16} aria-hidden />
-        <input type="range" min={0} max={100} value={volume ?? 0} disabled={volume === null || busy}
-          onChange={(event) => { const value = Number(event.target.value); volumeDraft.current = value; setVolume(value) }}
+        <Slider min={0} max={100} value={volume ?? 0} disabled={volume === null || busy}
+          onValueChange={(value) => { volumeDraft.current = value; setVolume(value) }}
           onPointerUp={commitVolume} onKeyUp={commitVolume} onBlur={commitVolume} onPointerCancel={commitVolume}
-          aria-label={t('vibe.volume')} aria-valuetext={volume === null ? t('vibe.audioSystemUnavailable') : `${volume}%`} className={rangeClass} />
+          aria-label={t('vibe.volume')} aria-valuetext={volume === null ? t('vibe.audioSystemUnavailable') : `${volume}%`} />
         <span className="w-10 text-right font-mono text-ui-xs tabular-nums">{volume === null ? '—' : `${volume}%`}</span>
       </div>
       {failed && <Recovery message={t('vibe.audioSystemUnavailable')} onRetry={retry} />}
-      {!loading && !available && !failed && <button type="button" onClick={retry} className="md-focus min-h-9 w-full rounded-md3-sm bg-white/10 px-3 text-ui-xs hover:bg-white/15">{t('vibe.audioRetry')}</button>}
+      {!loading && !available && !failed && <Button size="lg" className="w-full" onClick={retry} icon={<RotateCcw aria-hidden />}>{t('vibe.audioRetry')}</Button>}
     </section>
   )
 }

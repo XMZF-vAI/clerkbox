@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { Loader2, Mic, Square } from 'lucide-react'
+import { Button } from 'glisse'
 import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
 import { registerVoiceController } from '../../lib/voice-control'
@@ -392,11 +393,41 @@ export default function VoiceInputButton({
   const title = phase === 'idle' && remainingSeconds !== null && remainingSeconds > 0
     ? `${label} · ${t('chat.voiceRemaining', { time: formatVoiceDuration(remainingSeconds) })}`
     : label
+  const busy = phase === 'starting' || phase === 'recognizing'
+  const toggle = () => recording ? void finish() : phase === 'idle' ? void start() : undefined
+  const meter = recording && (
+    <span className="flex h-4 items-center gap-[2px]" aria-hidden="true">
+      {Array.from({ length: 5 }, (_, index) => (
+        <span
+          key={index}
+          ref={(element) => { waveBarsRef.current[index] = element }}
+          className="w-0.5 rounded-full bg-current motion-reduce:transition-[height] motion-reduce:duration-150"
+          style={{ height: '4px', opacity: 0.5 }}
+        />
+      ))}
+    </span>
+  )
+  if (vibe) return (
+    <>
+      <Button
+        icon={recording ? <Square fill="currentColor" /> : <Mic />}
+        onClick={toggle}
+        loading={busy}
+        disabled={disabled && phase === 'idle'}
+        destructive={recording}
+        aria-label={title}
+        aria-pressed={recording}
+        title={title}
+        className="shrink-0"
+      >{recording ? meter : null}</Button>
+      <span className="sr-only" aria-live="polite">{label}</span>
+    </>
+  )
   return (
     <button
       type="button"
-      onClick={() => recording ? void finish() : phase === 'idle' ? void start() : undefined}
-      disabled={phase === 'starting' || phase === 'recognizing' || (disabled && phase === 'idle')}
+      onClick={toggle}
+      disabled={busy || (disabled && phase === 'idle')}
       aria-label={title}
       aria-pressed={recording}
       title={title}
@@ -404,27 +435,18 @@ export default function VoiceInputButton({
         recording ? 'w-[62px] px-1.5 max-md:w-[78px]' : 'w-8 max-md:w-11'
       } disabled:cursor-wait disabled:opacity-40 ${
         recording
-          ? vibe ? 'bg-md-error/25 text-md-error ring-1 ring-md-error/40' : 'bg-md-error/15 text-md-error'
+          ? 'bg-md-error/15 text-md-error'
           : phase === 'recognizing'
-            ? vibe ? 'bg-white/15 text-white/90' : 'bg-md-tertiary/15 text-md-tertiary'
-            : vibe ? 'text-white/70 hover:bg-white/15' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
+            ? 'bg-md-tertiary/15 text-md-tertiary'
+            : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
       }`}
     >
       {recording ? (
         <>
-          <span className="flex h-4 items-center gap-[2px]" aria-hidden="true">
-            {Array.from({ length: 5 }, (_, index) => (
-              <span
-                key={index}
-                ref={(element) => { waveBarsRef.current[index] = element }}
-                className="w-0.5 rounded-full bg-current motion-reduce:transition-[height] motion-reduce:duration-150"
-                style={{ height: '4px', opacity: 0.5 }}
-              />
-            ))}
-          </span>
+          {meter}
           <Square size={13} fill="currentColor" aria-hidden="true" />
         </>
-      ) : phase === 'starting' || phase === 'recognizing'
+      ) : busy
         ? <Loader2 size={16} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
         : <Mic size={16} aria-hidden="true" />}
       <span className="sr-only" aria-live="polite">{label}</span>

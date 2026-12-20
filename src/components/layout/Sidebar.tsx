@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { SearchField, Toolbar } from 'glisse'
 import {
   MessageSquare,
   Settings,
@@ -49,12 +50,13 @@ const BotsDialog = lazy(() => import('../bots/BotsDialog'))
 
 interface SidebarProps {
   collapsed: boolean
+  vibe?: boolean
   onToggle: () => void
   /** 导航类操作后回调（新建会话/切换会话/技能商店/设置），移动端抽屉用于自动关闭 */
   onNavigate?: () => void
 }
 
-export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProps) {
+export default function Sidebar({ collapsed, vibe, onToggle, onNavigate }: SidebarProps) {
   const { t } = useTranslation()
   const cloudRemote = isCloudRemoteMode()
   const { sessions, activeSessionId, createSession, setActiveSession, deleteSession, archiveSession, restoreSession } = useChatStore(
@@ -340,7 +342,7 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
   }
 
   return (
-    <aside aria-label={t('shell.workspace')} className="h-full min-h-0 w-64 shrink-0 max-md:w-full flex flex-col overflow-y-auto bg-dark-surfaceDim border-r border-dark-onSurfaceVariant/10">
+    <aside aria-label={t('shell.workspace')} className={`h-full min-h-0 shrink-0 flex flex-col overflow-y-auto ${vibe ? 'w-full bg-transparent' : 'w-64 max-md:w-full bg-dark-surfaceDim border-r border-dark-onSurfaceVariant/10'}`}>
       <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-5 pb-4 max-md:pt-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <img src={APP_ICON} alt="" className="w-8 h-8 rounded-md3-sm shrink-0" />
@@ -353,19 +355,29 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          <ModeToggle compact />
-          {/* 移动端抽屉关闭按钮 */}
-          <button
-            type="button"
-            onClick={onToggle}
-            aria-label={t('common.close')}
-            className="md-focus hidden max-md:flex w-11 h-11 -mr-1 shrink-0 items-center justify-center rounded-md3-sm hover:bg-dark-surfaceContainerHigh transition-colors text-dark-onSurfaceVariant"
-          >
-            <X size={18} />
-          </button>
+          {vibe ? (
+            <Toolbar aria-label={t('vibe.sessions')} items={[[
+              { label: t('shell.search'), icon: <Search aria-hidden />, onSelect: openSearch },
+              { label: t('common.close'), icon: <X aria-hidden />, onSelect: onToggle },
+            ]]} />
+          ) : (
+            <>
+              <ModeToggle compact />
+              {/* 移动端抽屉关闭按钮 */}
+              <button
+                type="button"
+                onClick={onToggle}
+                aria-label={t('common.close')}
+                className="md-focus hidden max-md:flex w-11 h-11 -mr-1 shrink-0 items-center justify-center rounded-md3-sm hover:bg-dark-surfaceContainerHigh transition-colors text-dark-onSurfaceVariant"
+              >
+                <X size={18} />
+              </button>
+            </>
+          )}
         </div>
       </div>
 
+      {vibe && <div className="flex shrink-0 justify-center px-2 pb-3"><ModeToggle vibe /></div>}
       <nav aria-label={t('shell.workspace')} className="shrink-0 px-3 pb-4 flex flex-col gap-1">
         <button
           type="button"
@@ -376,16 +388,18 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
           <span className="flex-1 text-left">{t('sidebar.newChat')}</span>
           <kbd aria-hidden="true" className="text-ui-xs font-normal opacity-60 max-md:hidden">{formatShortcut({ key: 'n' })}</kbd>
         </button>
-        <button
-          type="button"
-          onClick={openSearch}
-          className="md-focus mt-2 mb-3 w-full min-h-10 flex items-center gap-2.5 rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-dark-surface/60 px-3 py-2 text-ui-xs text-dark-onSurfaceVariant hover:border-dark-onSurfaceVariant/30 hover:bg-dark-surfaceContainer transition-colors max-md:min-h-11"
-          title={`${t('shell.search')} (${formatShortcut({ key: 'k' })})`}
-        >
-          <Search size={15} className="shrink-0" />
-          <span className="min-w-0 flex-1 truncate text-left">{t('shell.search')}</span>
-          <kbd aria-hidden="true" className="shrink-0 font-sans text-dark-onSurfaceVariant/60 max-md:hidden">{formatShortcut({ key: 'k' })}</kbd>
-        </button>
+        {!vibe && (
+          <button
+            type="button"
+            onClick={openSearch}
+            className="md-focus mt-2 mb-3 w-full min-h-10 flex items-center gap-2.5 rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-dark-surface/60 px-3 py-2 text-ui-xs text-dark-onSurfaceVariant hover:border-dark-onSurfaceVariant/30 hover:bg-dark-surfaceContainer transition-colors max-md:min-h-11"
+            title={`${t('shell.search')} (${formatShortcut({ key: 'k' })})`}
+          >
+            <Search size={15} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-left">{t('shell.search')}</span>
+            <kbd aria-hidden="true" className="shrink-0 font-sans text-dark-onSurfaceVariant/60 max-md:hidden">{formatShortcut({ key: 'k' })}</kbd>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => { setShowScheduledTasks(false); setShowSkillStore(!showSkillStore); onNavigate?.() }}
@@ -597,14 +611,24 @@ export default function Sidebar({ collapsed, onToggle, onNavigate }: SidebarProp
             </button>
             {showArchived && (
               <div className="mt-1 flex flex-col gap-1">
-                <input
-                  type="search"
-                  value={archiveQuery}
-                  onChange={(event) => setArchiveQuery(event.target.value)}
-                  placeholder={t('sidebar.archiveSearchPlaceholder')}
-                  aria-label={t('sidebar.archiveSearchPlaceholder')}
-                  className="md-focus min-h-8 w-full rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-transparent px-2 text-ui-xs outline-none max-md:min-h-11"
-                />
+                {vibe ? (
+                  <SearchField
+                    size={isMobile ? 'lg' : 'md'}
+                    value={archiveQuery}
+                    onValueChange={setArchiveQuery}
+                    placeholder={t('sidebar.archiveSearchPlaceholder')}
+                    aria-label={t('sidebar.archiveSearchPlaceholder')}
+                  />
+                ) : (
+                  <input
+                    type="search"
+                    value={archiveQuery}
+                    onChange={(event) => setArchiveQuery(event.target.value)}
+                    placeholder={t('sidebar.archiveSearchPlaceholder')}
+                    aria-label={t('sidebar.archiveSearchPlaceholder')}
+                    className="md-focus min-h-8 w-full rounded-md3-sm border border-dark-onSurfaceVariant/15 bg-transparent px-2 text-ui-xs outline-none max-md:min-h-11"
+                  />
+                )}
                 {archivedSessions.length === 0 && (
                   <p className="px-2 py-2 text-ui-xs text-dark-onSurfaceVariant/60">{t('sidebar.archiveEmpty')}</p>
                 )}

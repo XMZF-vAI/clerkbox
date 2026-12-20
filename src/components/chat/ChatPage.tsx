@@ -19,6 +19,8 @@ import RewindDialog from './RewindDialog'
 import { PermissionApprovalCard } from './PermissionCard'
 import { useUIStore } from '../../stores/ui-store'
 import ModelSetupGuidance from './ModelSetupGuidance'
+import { Button } from 'glisse'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import { SubAgentDirectoryButton } from './SubAgentDirectory'
 import { getRemoteConnection, isCloudRemoteMode } from '../../remote/browser'
 
@@ -175,12 +177,12 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
               <div className={vibe ? 'vibe-empty-intro' : undefined}>
               {vibe && (
                 <header className="vibe-welcome">
-                  <div className="flex items-center gap-2.5">
-                    <ClerkBoxMascot className="h-9 w-9 shrink-0" />
-                    <span className="text-ui-xs font-medium tracking-widest text-white/50">ClerkBox · VIBE</span>
-                  </div>
-                  <h1 className="mt-4 text-ui-2xl font-medium tracking-tight text-white/90">{t('vibe.welcomeTitle')}</h1>
-                  <p className="mt-3 max-w-md text-ui-sm leading-relaxed text-white/60">{t('vibe.welcomeDescription')}</p>
+                  <ClerkBoxMascot className="h-14 w-14 shrink-0" />
+                  <h1 className="mt-4 font-medium tracking-tight text-white">{t('vibe.welcomeTitle')}</h1>
+                  <p className="mt-3 max-w-md text-ui-sm leading-relaxed text-white/90">{t('vibe.welcomeDescription')}</p>
+                  <Button type="button" icon={<Search />} size="lg" className="vibe-resume" onClick={() => useUIStore.getState().setCommandPaletteOpen(true)}>
+                    {t('shell.viewHistory')}
+                  </Button>
                 </header>
               )}
               {!vibe && (
@@ -197,7 +199,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
                   </p>
                 </header>
               )}
-              {!modelConfigured && <ModelSetupGuidance />}
+              {!modelConfigured && <ModelSetupGuidance vibe={vibe} />}
               </div>
               <ChatInput key={`composer:${sessionId}`} sessionId={sessionId}
                   onSend={handleSend}
@@ -245,7 +247,8 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
 
   // Normal layout: message list + input at bottom, with optional detail panel on the right
   return (
-    <div className={`relative flex h-full ${vibe ? 'bg-transparent' : 'bg-dark-surface'}`}>
+    <div className={`relative flex h-full ${vibe ? 'isolate rounded-[inherit]' : 'bg-dark-surface'}`}>
+      {vibe && <VibeMaterial tone="reading" />}
       {/* overflow-clip：此列绝不可滚。若用 hidden/auto，MessageList 内层滚动内容的高度会
           穿透成列的 scrollHeight，列就变成滚动容器 —— 滚轮/选区自动滚动落在输入框上时，
           消息+输入框会作为刚体被一起卷走（看起来像输入框被拖走且停住）。 */}

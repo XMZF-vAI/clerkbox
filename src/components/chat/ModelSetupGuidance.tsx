@@ -9,6 +9,8 @@ import type { JoulePlan, JouleStatus, JouleSubscription } from '../../types/joul
 import { canSelectJouleModel } from '../../lib/joule-models'
 import JouleAccountCard from '../settings/JouleAccountCard'
 import Modal from '../ui/Modal'
+import { Button } from 'glisse'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import JOULE_MARK from '../../assets/joule-mark.png'
 
 type SetupState = 'desktop' | 'preparing' | 'authorizing' | 'expired' | 'reauth' | 'error' | 'syncing' | 'subscription' | 'models' | 'ready' | 'unlinked'
@@ -52,7 +54,7 @@ const stateCopy: Record<SetupState, { title: string; description: string; action
 }
 
 /** Empty-chat guidance only; opening this dialog never starts device authorization. */
-export default function ModelSetupGuidance() {
+export default function ModelSetupGuidance({ vibe = false }: { vibe?: boolean } = {}) {
   const { t } = useTranslation()
   const status = useJouleStore((s) => s.status)
   const loggingIn = useJouleStore((s) => s.loggingIn)
@@ -88,7 +90,8 @@ export default function ModelSetupGuidance() {
 
   return (
     <>
-      <section aria-label={t('shell.modelMissing')} className="mb-4 rounded-md3-md border border-md-primary/20 bg-dark-surfaceContainer/80 p-4 backdrop-blur-sm">
+      <section aria-label={t('shell.modelMissing')} className={`mb-4 rounded-md3-md p-4 ${vibe ? 'vibe-content relative isolate' : 'border border-md-primary/20 bg-dark-surfaceContainer/80 backdrop-blur-sm'}`}>
+        {vibe && <VibeMaterial />}
         <div className="flex items-start gap-3">
           <img src={JOULE_MARK} alt="" className="mt-0.5 h-8 w-8 shrink-0 rounded-md3-sm" />
           <div className="min-w-0 flex-1">
@@ -97,12 +100,17 @@ export default function ModelSetupGuidance() {
           </div>
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-2 pl-11 max-sm:pl-0">
+          {vibe ? <>
+            <Button variant="filled" icon={<ArrowUpRight />} onClick={() => setOpen(true)}>{t(copy.action)}</Button>
+            <Button icon={<Settings2 />} onClick={configureManually}>{t('joule.setup.manualAction')}</Button>
+          </> : <>
           <button type="button" onClick={() => setOpen(true)} className="md-focus flex min-h-10 items-center justify-center gap-1.5 rounded-md3-sm bg-md-primary px-4 py-2 text-ui-xs font-medium text-md-onPrimary transition-colors hover:bg-md-primary/90 max-md:min-h-11">
             {t(copy.action)}<ArrowUpRight size={14} aria-hidden="true" />
           </button>
           <button type="button" onClick={configureManually} className="md-focus flex min-h-10 items-center justify-center gap-1.5 rounded-md3-sm px-3 py-2 text-ui-xs font-medium text-dark-onSurfaceVariant transition-colors hover:bg-dark-surfaceContainerHigh max-md:min-h-11">
             <Settings2 size={14} aria-hidden="true" />{t('joule.setup.manualAction')}
           </button>
+          </>}
         </div>
       </section>
       {open && (
