@@ -4,6 +4,8 @@ import { useModalAccessibility } from '../../hooks/use-modal-accessibility'
 import { AlertTriangle, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useVibeStore } from '../../stores/vibe-store'
+import { Button, Dialog } from 'glisse'
+import { useVibeDialog } from '../../hooks/use-vibe-dialog'
 
 interface ConfirmDialogProps {
   title: string
@@ -32,13 +34,27 @@ export default function ConfirmDialog({
   const messageId = useId()
   const cancelButtonRef = useRef<HTMLButtonElement>(null)
   const confirmButtonRef = useRef<HTMLButtonElement>(null)
-  const dialogRef = useModalAccessibility(onCancel, variant === 'danger' ? cancelButtonRef : confirmButtonRef)
+  const focus = variant === 'danger' ? cancelButtonRef : confirmButtonRef
+  const dialogRef = useModalAccessibility(onCancel, focus, { active: !isVibeMode })
+  const nativeRef = useVibeDialog(isVibeMode, focus)
+
+  if (isVibeMode) return (
+    <Dialog ref={nativeRef} open onOpenChange={(next) => { if (!next) onCancel() }}
+      data-theme="dark" className="vibe-content" title={title}
+      description={<span className="whitespace-pre-line break-words">{message}</span>}
+      actions={<>
+        <Button ref={cancelButtonRef} onClick={onCancel}>{finalCancelText}</Button>
+        <Button ref={confirmButtonRef} onClick={onConfirm} destructive={variant === 'danger'}
+          variant={variant === 'danger' ? 'glass' : 'filled'}>{finalConfirmText}</Button>
+      </>}
+    />
+  )
 
   const panel = (
     // 普通模式下让出标题栏区域（top-11），保证窗口控制按钮始终可见可用；
     // 普通模式不用背景模糊（与清晰标题栏产生割裂感），仅均匀变暗
     <div
-      className={`fixed ${isVibeMode ? 'inset-0' : 'inset-x-0 bottom-0 top-11 max-md:top-14'} z-[80] flex items-center justify-center ${isVibeMode ? 'bg-black/50 backdrop-blur-sm' : 'bg-black/60'} animate-fade-in`}
+      className="fixed inset-x-0 bottom-0 top-11 max-md:top-14 z-[80] flex items-center justify-center bg-black/60 animate-fade-in"
       onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel() }}
     >
       <div

@@ -241,6 +241,7 @@ export default function App() {
     content = (
       <div
         className={`app-window relative flex h-screen max-md:h-dvh w-screen max-md:w-full overflow-hidden ${isVibeMode ? 'vibe-shell text-white' : 'bg-dark-surface text-dark-onSurface'} ${windowShape} ${isWebUIMode || isMaximized ? '' : 'border border-dark-onSurfaceVariant/20'}`}
+        data-theme={isVibeMode ? 'dark' : undefined}
         style={{ '--vibe-reading-opacity': readingOpacity / 100 } as React.CSSProperties}
       >
         {/* Optional atmosphere never owns the work component lifecycle. */}

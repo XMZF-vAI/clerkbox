@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 import type { Message } from '../../types/agent'
 import { MarkdownContent } from './MarkdownContent'
 import MessageItem from './MessageItem'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import { CopyButton, MessageActions } from './MessageActions'
 import ForkAction from './ForkAction'
 import { ReasoningRow } from './ReasoningRow'
@@ -86,8 +87,9 @@ function DiffChips({ metas, vibe }: { metas: EditDiffMetaView[]; vibe?: boolean 
         <div
           id={previewId}
           role="tooltip"
-          className={`pointer-events-none fixed z-50 w-80 max-w-[calc(100vw-1.5rem)] max-h-[60dvh] overflow-hidden rounded-md3-md border shadow-elevation-3 ${
-            vibe ? 'border-white/15 bg-dark-surfaceContainerHighest/95 backdrop-blur-xl' : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest'
+          data-theme={vibe ? 'dark' : undefined}
+          className={`pointer-events-none fixed z-50 w-80 max-w-[calc(100vw-1.5rem)] max-h-[60dvh] overflow-hidden rounded-md3-md ${
+            vibe ? 'isolate text-white' : 'border shadow-elevation-3 border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest'
           }`}
           style={{
             left: preview.x,
@@ -97,6 +99,7 @@ function DiffChips({ metas, vibe }: { metas: EditDiffMetaView[]; vibe?: boolean 
             transformOrigin: preview.top === undefined ? 'bottom left' : 'top left',
           }}
         >
+          {vibe && <VibeMaterial />}
           <div className={`flex items-center justify-between border-b px-2.5 py-1.5 font-mono text-ui-xs ${vibe ? 'border-white/10' : 'border-dark-onSurfaceVariant/10'}`}>
             <span className={`min-w-0 truncate ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant/70'}`} title={preview.meta.path}>
               {fileBase(preview.meta.path)}

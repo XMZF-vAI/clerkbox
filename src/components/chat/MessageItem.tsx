@@ -13,6 +13,7 @@ import { ToolCallRow } from './ToolCallRow'
 import { SubAgentCard } from './SubAgentCard'
 import PathImageAttachment from './PathImageAttachment'
 import SkillIcon from './SkillIcon'
+import { VibeMaterial } from '../vibe/VibeSurface'
 
 interface MessageItemProps {
   message: Message
@@ -371,10 +372,11 @@ function MessageItem({ message, vibe = false, sessionId, extraActions }: Message
         {/* Message content —— 用户侧右对齐气泡 */}
         {(message.content.trim() || hasUserMetadata) && (
           <div
-            className={`relative group min-w-0 break-words text-sm leading-relaxed px-4 py-2.5 rounded-md3-md ${
-              vibe ? 'liquid-glass text-white' : 'bg-md-primaryContainer text-md-onPrimaryContainer'
+            className={`relative group min-w-0 break-words text-sm leading-relaxed px-4 py-2.5 ${
+              vibe ? 'isolate rounded-[1.25rem] text-white' : 'rounded-md3-md bg-md-primaryContainer text-md-onPrimaryContainer'
             }`}
           >
+            {vibe && <VibeMaterial tone="bubble" />}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {taskModeMeta && TaskModeIcon && (
                 <span className={`inline-flex flex-shrink-0 items-center gap-1 rounded-md3-sm px-2 py-0.5 text-[11px] font-medium ${

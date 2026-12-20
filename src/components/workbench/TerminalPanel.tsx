@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
+import { Button } from 'glisse'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { CircleAlert, Loader2, RotateCw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ipc } from '../../lib/ipc-client'
+import { VibeSurface } from '../vibe/VibeSurface'
 import '@xterm/xterm/css/xterm.css'
 
 interface TerminalPanelProps {
@@ -193,32 +195,36 @@ export default function TerminalPanel({ termId, active, vibe, cwd }: TerminalPan
       onMouseDown={() => termRef.current?.focus()}
     >
       {booting && (
-        <div role="status" className="absolute inset-0 z-10 flex items-center justify-center gap-2 text-ui-sm text-dark-onSurfaceVariant">
+        <div role="status" className={`absolute inset-0 z-10 flex items-center justify-center gap-2 text-ui-sm ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
           <Loader2 size={16} className="animate-spin opacity-60" aria-hidden />
           {t('common.loading')}
         </div>
       )}
       {bootError && (
-        <div role="alert" className={`absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 px-6 py-5 text-center text-ui-sm ${vibe ? 'bg-dark-surfaceDim/95 text-white/75' : 'bg-dark-surfaceDim text-dark-onSurfaceVariant'}`}>
+        <VibeSurface vibe={vibe} tone="panel" role="alert" className={`absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 px-6 py-5 text-center text-ui-sm ${vibe ? 'rounded-xl text-white/90' : 'bg-dark-surfaceDim text-dark-onSurfaceVariant'}`}>
           <CircleAlert size={26} className="text-md-error" aria-hidden />
           <p className="max-w-sm leading-relaxed">{t('workbench.terminalStartFailed')}</p>
-          <button type="button" onClick={handleRestart} className="md-focus flex min-h-9 items-center gap-2 rounded-md3-sm border border-dark-onSurfaceVariant/20 px-4 py-2 text-ui-sm hover:bg-dark-surfaceContainerHigh transition-colors"><RotateCw size={14} aria-hidden />{t('common.retry')}</button>
-        </div>
+          {vibe ? (
+            <Button icon={<RotateCw aria-hidden />} onClick={handleRestart}>{t('common.retry')}</Button>
+          ) : (
+            <button type="button" onClick={handleRestart} className="md-focus flex min-h-9 items-center gap-2 rounded-md3-sm border border-dark-onSurfaceVariant/20 px-4 py-2 text-ui-sm hover:bg-dark-surfaceContainerHigh transition-colors"><RotateCw size={14} aria-hidden />{t('common.retry')}</button>
+          )}
+        </VibeSurface>
       )}
       {!booting && exited !== null && (
         <div className="absolute bottom-2 right-2 z-10">
-          <button
-            type="button"
-            onClick={handleRestart}
-            className={`md-focus flex min-h-9 items-center gap-1.5 rounded-md3-md px-3 py-2 text-ui-xs shadow-elevation-2 transition-colors ${
-              vibe
-                ? 'liquid-glass-subtle text-white/90 hover:bg-white/15'
-                : 'bg-dark-surfaceContainerHigh text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer'
-            }`}
-          >
-            <RotateCw size={12} />
-            {t('workbench.terminalRestart')}
-          </button>
+          {vibe ? (
+            <Button icon={<RotateCw aria-hidden />} onClick={handleRestart}>{t('workbench.terminalRestart')}</Button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRestart}
+              className="md-focus flex min-h-9 items-center gap-1.5 rounded-md3-md px-3 py-2 text-ui-xs shadow-elevation-2 transition-colors bg-dark-surfaceContainerHigh text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer"
+            >
+              <RotateCw size={12} />
+              {t('workbench.terminalRestart')}
+            </button>
+          )}
         </div>
       )}
       <div ref={containerRef} className={`h-full w-full text-ui-sm ${vibe ? 'text-white' : 'text-dark-onSurface'}`} />

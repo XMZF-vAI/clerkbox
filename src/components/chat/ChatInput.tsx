@@ -1,6 +1,10 @@
-import { useState, useRef, useId, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, type CompositionEvent as ReactCompositionEvent, type SyntheticEvent, useEffect, useLayoutEffect } from 'react'
+import { useState, useRef, useId, type ButtonHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ChangeEvent as ReactChangeEvent, type CompositionEvent as ReactCompositionEvent, type SyntheticEvent, useEffect, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Package, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, MessageSquareQuote, type LucideIcon } from 'lucide-react'
+import { Library, Send, Brain, FolderOpen, ChevronDown, ChevronRight, ArrowLeft, Square, Check, X, Store, Package, Plus, FolderPlus, Paperclip, FileText, ShieldCheck, Hand, TriangleAlert, Slash, BookOpen, GitBranch, Target, Settings2, FoldVertical, Loader2, Layers, Lock, Clock3, Pencil, SendHorizontal, MessageSquareQuote, type LucideIcon } from 'lucide-react'
+import { Button, Checkbox, Dialog, Menu, SegmentedControl, Select, Spinner, Switch } from 'glisse'
+import { VibeSurface } from '../vibe/VibeSurface'
+import { VibeFolderDialog } from '../ui/HostFolderPicker'
+import { useVibeDialog } from '../../hooks/use-vibe-dialog'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
 import ReasoningEffortSlider from './ReasoningEffortSlider'
@@ -37,6 +41,16 @@ import { canUseAdvisorProvider, type AdvisorSelection } from '../../lib/advisor-
 import { setAdvisorSelection, useAdvisorSelection } from '../../lib/advisor-selection'
 
 const ADVISOR_MENU = Symbol('advisor')
+
+function ComposerIconButton({ vibe, icon: Icon, iconSize, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  vibe: boolean
+  icon: LucideIcon
+  iconSize: number
+}) {
+  return vibe
+    ? <Button size="sm" icon={<Icon />} className="shrink-0" {...props} />
+    : <button {...props} className={className}><Icon size={iconSize} /></button>
+}
 
 // ── "/" 命令菜单里的命令（任务工作流 + 上下文压缩；工作流对齐 TRAE：Spec / Plan / Goal；Browser 模式不做） ──
 // 上下文压缩命令：选中后出现芯片，回车即手动压缩（输入文本作为可选的压缩重点指令）
@@ -276,8 +290,9 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const [remoteFolderAddress, setRemoteFolderAddress] = useState('')
   const [remoteFolderEntries, setRemoteFolderEntries] = useState<FileEntry[]>([])
   const [remoteFolderLoading, setRemoteFolderLoading] = useState(false)
+  const [remoteFolderFailed, setRemoteFolderFailed] = useState(false)
   const remoteFolderRequest = useRef(0)
-  const folderPickerPanelRef = useModalAccessibility(() => setRemoteFolderPickerOpen(false), undefined, { active: remoteFolderPickerOpen })
+  const folderPickerPanelRef = useModalAccessibility(() => setRemoteFolderPickerOpen(false), undefined, { active: remoteFolderPickerOpen && !vibe })
 
   const commitAttachments = (next: MessageAttachment[]) => {
     // 图片压缩/上传可能跨过一次撤回；旧异步任务不能污染已恢复的消息草稿。
@@ -490,7 +505,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   // 勾选「我已了解风险」才能放行；每次切换都重新勾，不记忆。
   const [fullAccessConfirm, setFullAccessConfirm] = useState(false)
   const [fullAccessAck, setFullAccessAck] = useState(false)
-  const fullAccessPanelRef = useModalAccessibility(() => setFullAccessConfirm(false), undefined, { active: fullAccessConfirm })
+  const fullAccessPanelRef = useModalAccessibility(() => setFullAccessConfirm(false), undefined, { active: fullAccessConfirm && !vibe })
+  const fullAccessDialogRef = useVibeDialog(vibe && fullAccessConfirm)
   const approvalMenuRef = useRef<HTMLDivElement>(null)
   const approvalTriggerRef = useRef<HTMLButtonElement>(null)
 
@@ -1100,6 +1116,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
   // popover 的「选择文件夹」按钮：先关 popover 再开系统选择器
   const openSystemFolderPicker = async () => {
+    if (vibe) folderTriggerRef.current?.focus({ preventScroll: true })
     setShowFolderPopover(false)
     if (isWebUIMode) {
       const homeDir = await ipc.getHomeDir().catch(() => '')
@@ -1107,6 +1124,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
       setRemoteFolderPath('')
       setRemoteFolderAddress('')
       setRemoteFolderEntries([])
+      setRemoteFolderFailed(false)
       setRemoteFolderPickerOpen(true)
       for (const candidate of candidates) {
         try {
@@ -1117,7 +1135,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         }
       }
       setRemoteFolderLoading(false)
-      setFeedback(t('chat.folderSelectionFailed'))
+      if (vibe) setRemoteFolderFailed(true)
+      else setFeedback(t('chat.folderSelectionFailed'))
       return
     }
     if (folderSelecting) return
@@ -1173,6 +1192,9 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const currentEffortIndex = selectedReasoningEffort ? reasoningEfforts.indexOf(selectedReasoningEffort) : 0
   const effortLabel = selectedReasoningEffort ? t(`chat.reasoningEffort.${selectedReasoningEffort}`) : ''
   const thinkingStatus = thinkingActive ? effortLabel || t('chat.thinkingOn') : t('chat.thinkingOff')
+  const effortItems = vibe && showModelMenu ? reasoningEfforts.map((value) => ({
+    value, label: t(`chat.reasoningEffort.${value}`),
+  })) : []
 
   const toggleThinking = () => {
     if (!thinkingSupported || thinkingAlwaysOn) return
@@ -1317,12 +1339,12 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const ApprovalIcon = approvalMeta.icon
   // 任务工作流芯片配色（spec=info / plan=primary / goal=tertiary）
   const taskChipClass = taskMode === 'spec'
-    ? (vibe ? 'bg-md-info/25 text-md-info' : 'bg-md-info/15 text-md-info')
+    ? 'bg-md-info/15 text-md-info'
     : taskMode === 'plan'
-      ? (vibe ? 'bg-md-primary/25 text-md-primary' : 'bg-md-primary/15 text-md-primary')
-      : (vibe ? 'bg-md-tertiary/25 text-md-tertiary' : 'bg-md-tertiary/15 text-md-tertiary')
+      ? 'bg-md-primary/15 text-md-primary'
+      : 'bg-md-tertiary/15 text-md-tertiary'
   // 压缩芯片配色（primary，与 Plan 同色系）
-  const compactChipClass = vibe ? 'bg-md-primary/25 text-md-primary' : 'bg-md-primary/15 text-md-primary'
+  const compactChipClass = 'bg-md-primary/15 text-md-primary'
 
   // 当前模型显示名：优先取所属提供商里登记的 label，回落到 model id；都没有则提示未配置
   const currentModelLabel = activeModel?.label || activeModel?.id || settings.model || t('chat.noModelActive')
@@ -1390,46 +1412,72 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   // Input box: wider and more rounded
   const boxMaxWidth = isWelcome ? 'max-w-3xl' : 'max-w-5xl'
 
-  // Box class: vibe uses liquid glass（relative 供 "/" 命令菜单 absolute 锚定）
+  // Keep the same textarea subtree as the material appears or disappears.
   const boxClass = vibe
-    ? `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto liquid-glass rounded-full px-2.5 py-1.5 gap-1 focus-within:border-white/40 transition-colors`
+    ? `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto rounded-[1.625rem] px-2.5 py-1.5 gap-1 focus-within:outline focus-within:outline-1 focus-within:outline-white/50`
     : `chat-input-box relative flex flex-col ${boxMaxWidth} mx-auto bg-dark-surfaceBright rounded-full px-2.5 py-1.5 gap-1 border border-dark-onSurfaceVariant/15 shadow-elevation-1 focus-within:border-md-primary/40 transition-[border-color,box-shadow]`
+  const Action = vibe ? Button : 'button'
+  const knowledgeEnabled = harnessMode === 'default' && !!ipc.knowledge && !cloudRemote && !currentSession?.kind
+  const knowledgeDisabled = submitting || rewinding || queueDraftBlocked || isStopping || isCompacting
+  const renderVibeAddMenu = (chooseKnowledge?: () => void) => (
+    <Menu
+      aria-label={t('chat.addMenuAria')}
+      icon={<Plus />}
+      align="start"
+      onClickCapture={(event) => {
+        if ((event.target as Element).closest('button[aria-haspopup="menu"]')) closeCommandMenu()
+      }}
+      items={[
+        { icon: <Paperclip />, label: t('chat.attachAria'), disabled: attachSelecting || !cloudFilesEnabled || !remoteConnected, onSelect: () => void openAttachPicker() },
+        { icon: <Slash />, label: t('chat.commandMenuAria'), disabled: isStreaming, onSelect: () => openCommandMenu('/') },
+        { icon: <Package />, label: t('chat.skillsSection'), disabled: isStreaming, onSelect: () => openCommandMenu('$') },
+        ...(chooseKnowledge ? [{
+          icon: <Library />,
+          label: <>{t('knowledge.choose')}{draft.knowledgeBaseIds?.length ? ` (${draft.knowledgeBaseIds.length})` : ''}</>,
+          disabled: knowledgeDisabled,
+          onSelect: chooseKnowledge,
+        }] : []),
+        'separator',
+        { icon: <Store />, label: t('chat.getSkills'), onSelect: () => setShowSkillStore(true) },
+      ]}
+    />
+  )
 
   return (
-    <div className={outerClass} style={outerStyle}>
+    <div data-theme={vibe ? 'dark' : undefined} className={outerClass} style={outerStyle}>
       {showMascot && settings.showExecutionMascot && (
         <div className="relative mx-auto max-w-5xl">
           <ComposerMascot sessionId={sessionId} messages={currentSession?.messages ?? []} isStreaming={Boolean(isStreaming)} />
         </div>
       )}
       {feedback && (
-        <div role="alert" className={`mx-auto mb-3 flex max-w-5xl items-start gap-2 rounded-md3-sm border px-3 py-2.5 text-ui-sm ${vibe ? 'border-white/20 bg-black/40 text-white' : 'border-md-error/20 bg-md-error/5 text-md-error'}`}>
+        <VibeSurface vibe={vibe} role="alert" className={`mx-auto mb-3 flex max-w-5xl items-start gap-2 rounded-md3-sm border px-3 py-2.5 text-ui-sm ${vibe ? 'relative border-transparent text-white' : 'border-md-error/20 bg-md-error/5 text-md-error'}`}>
           <TriangleAlert size={16} className="mt-0.5 shrink-0" />
           <span className="min-w-0 flex-1 break-words">{feedback}</span>
-          <button type="button" aria-label={t('common.close')} onClick={() => setFeedback(null)} className={`md-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-md3-xs max-md:h-11 max-md:w-11 ${vibe ? 'hover:bg-white/10' : 'hover:bg-md-error/10'}`}><X size={15} /></button>
-        </div>
+          <ComposerIconButton vibe={vibe} icon={X} iconSize={15} type="button" aria-label={t('common.close')} onClick={() => setFeedback(null)} className="md-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-md3-xs max-md:h-11 max-md:w-11 hover:bg-md-error/10" />
+        </VibeSurface>
       )}
       {Object.values(queueOperations).some((operation) => operation.status === 'pending') && (
         <div role="status" className={`mx-auto mb-2 flex max-w-5xl items-center gap-2 px-1 text-ui-xs ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
-          <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden />
+          {vibe ? <Spinner size="sm" aria-hidden /> : <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden />}
           {t('chat.queueUpdating')}
         </div>
       )}
       {Object.values(queueOperations).filter((operation) => operation.status !== 'pending').map((operation) => (
-        <div key={operation.item.id} role="status" className={`mx-auto mb-3 max-w-5xl rounded-md3-sm border px-3 py-3 text-ui-sm ${vibe ? 'border-white/20 bg-black/40 text-white' : operation.status === 'rejected' ? 'border-md-error/20 bg-md-error/5 text-md-error' : 'border-md-askSurface bg-md-askSurface/10 text-md-askForeground'}`}>
+        <VibeSurface vibe={vibe} key={operation.item.id} role="status" className={`mx-auto mb-3 max-w-5xl rounded-md3-sm border px-3 py-3 text-ui-sm ${vibe ? 'relative border-transparent text-white' : operation.status === 'rejected' ? 'border-md-error/20 bg-md-error/5 text-md-error' : 'border-md-askSurface bg-md-askSurface/10 text-md-askForeground'}`}>
           <div className="flex items-start gap-2"><TriangleAlert size={16} className="mt-0.5 shrink-0" /><span>{t(operation.status === 'rejected' ? 'chat.queueOperationFailed' : operation.status === 'recovered' ? 'chat.queueDraftChanged' : 'chat.queueOutcomeUnknown')}</span></div>
           <p className="mt-2 line-clamp-2 break-words opacity-80">{operation.item.content || t('chat.queuedAttachmentOnly')}</p>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            {operation.status === 'unknown' && <button type="button" disabled={refreshingQueue} className="md-focus inline-flex min-h-9 items-center gap-1.5 rounded-md3-xs border border-current px-2.5 text-ui-xs disabled:opacity-50 max-md:min-h-11" onClick={() => {
+            {operation.status === 'unknown' && <Action type="button" disabled={refreshingQueue} {...(vibe && { loading: refreshingQueue })} className={vibe ? undefined : "md-focus inline-flex min-h-9 items-center gap-1.5 rounded-md3-xs border border-current px-2.5 text-ui-xs disabled:opacity-50 max-md:min-h-11"} onClick={() => {
               setRefreshingQueue(true)
               void refreshComposerQueue(sessionId).then((ok) => { if (!ok) setFeedback(t('chat.queueRefreshFailed')) }).finally(() => setRefreshingQueue(false))
-            }}>{refreshingQueue && <Loader2 size={13} className="animate-spin" />}{t('chat.queueRefresh')}</button>}
-            <button type="button" className="md-focus min-h-9 rounded-md3-xs border border-current px-2.5 text-ui-xs max-md:min-h-11" onClick={() => {
+            }}>{!vibe && refreshingQueue && <Loader2 size={13} className="animate-spin" />}{t('chat.queueRefresh')}</Action>}
+            <Action type="button" className={vibe ? undefined : "md-focus min-h-9 rounded-md3-xs border border-current px-2.5 text-ui-xs max-md:min-h-11"} onClick={() => {
               if (operation.status === 'rejected') recoverComposerQueue(sessionId, operation.item.id)
               else setQueueRecoveryId(operation.item.id)
-            }}>{t(operation.status === 'rejected' ? 'common.close' : 'chat.queueRecover')}</button>
+            }}>{t(operation.status === 'rejected' ? 'common.close' : 'chat.queueRecover')}</Action>
           </div>
-        </div>
+        </VibeSurface>
       ))}
       {/* 排队消息：AI 运行中发送的消息，运行结束后 FIFO 自动发出；单条可编辑/立即发送/删除 */}
       {activeSessionId && queuedMessages && queuedMessages.length > 0 && (
@@ -1439,47 +1487,41 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             <span>{t('chat.queuedHint', { count: queuedMessages.length })}</span>
           </div>
           {queuedMessages.map((item) => (
-            <div
+            <VibeSurface vibe={vibe} tone="bubble"
               key={item.id}
               className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md3-md text-sm ${
-                vibe ? 'liquid-glass-subtle text-white/90' : 'bg-dark-surfaceContainerHighest/70 text-dark-onSurface'
+                vibe ? 'relative text-white/90' : 'bg-dark-surfaceContainerHighest/70 text-dark-onSurface'
               }`}
             >
               <span className="flex-1 min-w-0 truncate">
                 {item.content || (item.attachments?.some((a) => a.kind === 'image' && a.dataUrl) ? '' : t('chat.queuedAttachmentOnly'))}
               </span>
               <QueuedAttachmentBadges item={item} vibe={vibe} />
-              <button
+              <ComposerIconButton vibe={vibe} icon={Pencil} iconSize={13}
                 type="button"
                 onClick={() => handleQueuedEdit(item)}
                 aria-label={t('chat.queuedEdit')}
                 title={t('chat.queuedEdit')}
                 disabled={!remoteConnected || (!!queueOperations[item.id] && queueOperations[item.id].status !== 'rejected')}
                 className="md-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-md3-xs opacity-70 hover:bg-dark-onSurfaceVariant/10 hover:opacity-100 disabled:opacity-30 max-md:h-11 max-md:w-11"
-              >
-                <Pencil size={13} />
-              </button>
-              <button
+              />
+              <ComposerIconButton vibe={vibe} icon={SendHorizontal} iconSize={13}
                 type="button"
                 onClick={() => handleQueuedSendNow(item)}
                 aria-label={t('chat.queuedSendNow')}
                 title={t('chat.queuedSendNow')}
                 disabled={!remoteConnected || isStopping || (!!queueOperations[item.id] && queueOperations[item.id].status !== 'rejected')}
                 className="md-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-md3-xs opacity-70 hover:bg-dark-onSurfaceVariant/10 hover:opacity-100 disabled:opacity-30 max-md:h-11 max-md:w-11"
-              >
-                <SendHorizontal size={13} />
-              </button>
-              <button
+              />
+              <ComposerIconButton vibe={vibe} icon={X} iconSize={13}
                 type="button"
                 onClick={() => handleQueuedRemove(item)}
                 aria-label={t('chat.queuedRemove')}
                 title={t('chat.queuedRemove')}
                 disabled={!remoteConnected || (!!queueOperations[item.id] && queueOperations[item.id].status !== 'rejected')}
                 className="md-focus flex h-8 w-8 shrink-0 items-center justify-center rounded-md3-xs opacity-70 hover:bg-dark-onSurfaceVariant/10 hover:opacity-100 disabled:opacity-30 max-md:h-11 max-md:w-11"
-              >
-                <X size={13} />
-              </button>
-            </div>
+              />
+            </VibeSurface>
           ))}
         </div>
       )}
@@ -1488,19 +1530,17 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         <div className={`mb-2 px-1 max-w-5xl mx-auto flex items-center gap-2 text-[11px] ${vibe ? 'text-white/75' : 'text-dark-onSurfaceVariant'}`}>
           <TriangleAlert size={12} className="flex-shrink-0 text-md-tertiary" />
           <span className="flex-1 min-w-0">{t(jouleNotice)}</span>
-          <button
+          <ComposerIconButton vibe={vibe} icon={X} iconSize={11}
             type="button"
             onClick={dismissJouleNotice}
             aria-label={t('joule.dismiss')}
             title={t('joule.dismiss')}
-            className={`w-5 h-5 flex items-center justify-center rounded-md3-xs flex-shrink-0 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainer'}`}
-          >
-            <X size={11} />
-          </button>
+            className="w-5 h-5 flex items-center justify-center rounded-md3-xs flex-shrink-0 hover:bg-dark-surfaceContainer"
+          />
         </div>
       )}
 
-      <div
+      <VibeSurface vibe={vibe} tone="composer"
         ref={inputBoxRef}
         className={`${boxClass} ${dragging ? 'ring-2 ring-md-primary/50' : ''}`}
         onDragOver={handleDragOver}
@@ -1529,40 +1569,37 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     title={a.path || a.name}
                     className="w-14 h-14 object-cover rounded-md3-sm border border-dark-onSurfaceVariant/15"
                   />
-                  <button
-                    type="button"
-                    onClick={() => removeAttachment(a.id)}
-                    aria-label={t('chat.attachRemove')}
-                    title={t('chat.attachRemove')}
-                    className={`absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full flex items-center justify-center transition-opacity ${
-                      vibe
-                        ? 'bg-white/70 text-dark-surface hover:bg-white'
-                        : 'bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/20 text-dark-onSurfaceVariant hover:text-md-error'
-                    }`}
-                  >
-                    <X size={10} />
-                  </button>
+                  <div className={vibe ? 'absolute -top-1 -right-1' : 'contents'}>
+                    <ComposerIconButton
+                      vibe={vibe}
+                      icon={X}
+                      iconSize={10}
+                      type="button"
+                      onClick={() => removeAttachment(a.id)}
+                      aria-label={t('chat.attachRemove')}
+                      title={t('chat.attachRemove')}
+                      className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full flex items-center justify-center transition-opacity bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/20 text-dark-onSurfaceVariant hover:text-md-error"
+                    />
+                  </div>
                 </div>
               ) : (
-                <div
+                <VibeSurface vibe={vibe} tone="bubble"
                   key={a.id}
                   title={a.path}
                   className={`flex items-center gap-1 px-2 py-1 rounded-md3-sm text-[11px] ${
-                    vibe ? 'bg-white/10 text-white/80' : 'bg-dark-surfaceContainerHighest text-dark-onSurfaceVariant'
+                    vibe ? 'relative text-white/90' : 'bg-dark-surfaceContainerHighest text-dark-onSurfaceVariant'
                   }`}
                 >
                   <FileText size={11} className="flex-shrink-0" />
                   <span className="truncate max-w-[140px]">{a.name}</span>
-                  <button
+                  <ComposerIconButton vibe={vibe} icon={X} iconSize={10}
                     type="button"
                     onClick={() => removeAttachment(a.id)}
                     aria-label={t('chat.attachRemove')}
                     title={t('chat.attachRemove')}
                     className="opacity-60 hover:opacity-100 flex-shrink-0"
-                  >
-                    <X size={10} />
-                  </button>
-                </div>
+                  />
+                </VibeSurface>
               ))}
             </div>
             {/* 当前模型不支持图片输入时的降级提示 */}
@@ -1574,81 +1611,95 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
         <div className="flex min-h-9 min-w-0 items-center gap-1.5">
           <div className="relative shrink-0" ref={addMenuRef}>
-            <button
-              ref={addMenuTriggerRef}
-              type="button"
-              onClick={() => {
-                if (showAddMenu) {
-                  setShowAddMenu(false)
-                  return
-                }
-                closeCommandMenu()
-                setShowFolderPopover(false)
-                setShowApprovalMenu(false)
-                setShowHarnessMenu(false)
-                setShowModelMenu(false)
-                setShowAddMenu(true)
-              }}
-              aria-label={t('chat.addMenuAria')}
-              title={t('chat.addMenuAria')}
-              aria-controls={showAddMenu ? addMenuId : undefined}
-              aria-expanded={showAddMenu}
-              className={`md-focus flex size-9 items-center justify-center rounded-full transition-colors max-md:size-11 ${vibe ? 'text-white/75 hover:bg-white/15' : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh'}`}
-            >
-              <Plus size={19} aria-hidden />
-            </button>
-            {showAddMenu && (
-              <div
-                id={addMenuId}
-                role="group"
-                aria-label={t('chat.addMenuAria')}
-                className={`absolute bottom-full left-0 z-[60] mb-2 max-h-[min(60dvh,28rem)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-md3-lg border p-1.5 shadow-elevation-3 ${vibe ? 'border-white/15 bg-neutral-900/95 text-white' : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'}`}
-              >
+            {vibe ? (
+              knowledgeEnabled ? (
+                <KnowledgePicker
+                  sessionId={sessionId}
+                  selected={draft.knowledgeBaseIds}
+                  onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
+                  disabled={knowledgeDisabled}
+                  renderTrigger={renderVibeAddMenu}
+                  vibe
+                />
+              ) : renderVibeAddMenu()
+            ) : (
+              <>
                 <button
+                  ref={addMenuTriggerRef}
                   type="button"
-                  onClick={() => { setShowAddMenu(false); void openAttachPicker() }}
-                  disabled={attachSelecting || !cloudFilesEnabled || !remoteConnected}
-                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
+                  onClick={() => {
+                    if (showAddMenu) {
+                      setShowAddMenu(false)
+                      return
+                    }
+                    closeCommandMenu()
+                    setShowFolderPopover(false)
+                    setShowApprovalMenu(false)
+                    setShowHarnessMenu(false)
+                    setShowModelMenu(false)
+                    setShowAddMenu(true)
+                  }}
+                  aria-label={t('chat.addMenuAria')}
+                  title={t('chat.addMenuAria')}
+                  aria-controls={showAddMenu ? addMenuId : undefined}
+                  aria-expanded={showAddMenu}
+                  className="md-focus flex size-9 items-center justify-center rounded-full transition-colors max-md:size-11 text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh"
                 >
-                  <Paperclip size={16} aria-hidden />{t('chat.attachAria')}
+                  <Plus size={19} aria-hidden />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => { setShowAddMenu(false); openCommandMenu('/') }}
-                  disabled={isStreaming}
-                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
-                >
-                  <Slash size={16} aria-hidden />{t('chat.commandMenuAria')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setShowAddMenu(false); openCommandMenu('$') }}
-                  disabled={isStreaming}
-                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
-                >
-                  <Package size={16} aria-hidden />{t('chat.skillsSection')}
-                </button>
-                {harnessMode === 'default' && ipc.knowledge && !cloudRemote && !currentSession?.kind && (
-                  <div className="flex min-h-10 items-center gap-2.5 rounded-md3-sm px-1.5">
-                    <KnowledgePicker
-                      sessionId={sessionId}
-                      selected={draft.knowledgeBaseIds}
-                      onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
-                      disabled={submitting || rewinding || queueDraftBlocked || isStopping || isCompacting}
-                      onOpen={() => setShowAddMenu(false)}
-                      vibe={vibe}
-                    />
-                    <span className="text-ui-sm">{t('knowledge.choose')}</span>
+                {showAddMenu && (
+                  <div
+                    id={addMenuId}
+                    role="group"
+                    aria-label={t('chat.addMenuAria')}
+                    className="absolute bottom-full left-0 z-[60] mb-2 max-h-[min(60dvh,28rem)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-md3-lg border p-1.5 shadow-elevation-3 border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => { setShowAddMenu(false); void openAttachPicker() }}
+                      disabled={attachSelecting || !cloudFilesEnabled || !remoteConnected}
+                      className="md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 hover:bg-dark-surfaceContainerHigh"
+                    >
+                      <Paperclip size={16} aria-hidden />{t('chat.attachAria')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setShowAddMenu(false); openCommandMenu('/') }}
+                      disabled={isStreaming}
+                      className="md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 hover:bg-dark-surfaceContainerHigh"
+                    >
+                      <Slash size={16} aria-hidden />{t('chat.commandMenuAria')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setShowAddMenu(false); openCommandMenu('$') }}
+                      disabled={isStreaming}
+                      className="md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm disabled:opacity-40 hover:bg-dark-surfaceContainerHigh"
+                    >
+                      <Package size={16} aria-hidden />{t('chat.skillsSection')}
+                    </button>
+                    {knowledgeEnabled && (
+                      <div className="flex min-h-10 items-center gap-2.5 rounded-md3-sm px-1.5">
+                        <KnowledgePicker
+                          sessionId={sessionId}
+                          selected={draft.knowledgeBaseIds}
+                          onChange={(knowledgeBaseIds) => useChatStore.getState().updateDraft(sessionId, { knowledgeBaseIds })}
+                          disabled={knowledgeDisabled}
+                          onOpen={() => setShowAddMenu(false)}
+                        />
+                        <span className="text-ui-sm">{t('knowledge.choose')}</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => { setShowAddMenu(false); setShowSkillStore(true) }}
+                      className="md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm hover:bg-dark-surfaceContainerHigh"
+                    >
+                      <Store size={16} aria-hidden />{t('chat.getSkills')}
+                    </button>
                   </div>
                 )}
-                <button
-                  type="button"
-                  onClick={() => { setShowAddMenu(false); setShowSkillStore(true) }}
-                  className={`md-focus flex min-h-10 w-full items-center gap-2.5 rounded-md3-sm px-2.5 text-left text-ui-sm ${vibe ? 'hover:bg-white/10' : 'hover:bg-dark-surfaceContainerHigh'}`}
-                >
-                  <Store size={16} aria-hidden />{t('chat.getSkills')}
-                </button>
-              </div>
+              </>
             )}
           </div>
           {/* 输入内容、命令芯片与技能芯片共用同一条输入框 */}
@@ -1658,46 +1709,45 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             if (!chipMeta) return null
             const ChipIcon = chipMeta.icon
             return (
-              <button
+              <Action
+                {...(vibe && { size: 'sm', icon: <ChipIcon /> })}
                 type="button"
                 onClick={() => setTaskMode(null)}
                 title={t('chat.taskChipRemove')}
-                className={`flex items-center gap-1.5 mt-1 px-2 py-0.5 rounded-md3-sm text-sm font-medium flex-shrink-0 transition-colors ${taskChipClass}`}
+                className={vibe ? 'shrink-0' : `flex items-center gap-1.5 mt-1 px-2 py-0.5 rounded-md3-sm text-sm font-medium flex-shrink-0 transition-colors ${taskChipClass}`}
               >
-                <ChipIcon size={14} />
+                {!vibe && <ChipIcon size={14} />}
                 <span>{t(chipMeta.nameKey)}</span>
                 <X size={11} className="opacity-50" />
-              </button>
+              </Action>
             )
           })()}
           {compactMode && (
-            <button
+            <Action
+              {...(vibe && { size: 'sm', icon: <COMPACT_COMMAND.icon /> })}
               type="button"
               onClick={() => setCompactMode(false)}
               title={t('chat.compactChipRemove')}
-              className={`flex items-center gap-1.5 mt-1 px-2 py-0.5 rounded-md3-sm text-sm font-medium flex-shrink-0 transition-colors ${compactChipClass}`}
+              className={vibe ? 'shrink-0' : `flex items-center gap-1.5 mt-1 px-2 py-0.5 rounded-md3-sm text-sm font-medium flex-shrink-0 transition-colors ${compactChipClass}`}
             >
-              <COMPACT_COMMAND.icon size={14} />
+              {!vibe && <COMPACT_COMMAND.icon size={14} />}
               <span>{t(COMPACT_COMMAND.nameKey)}</span>
               <X size={11} className="opacity-50" />
-            </button>
+            </Action>
           )}
           {activeSkills.map((skill) => (
-            <button
+            <Action
               type="button"
               key={skill.id}
               onClick={() => toggleSessionSkill(skill.id, effectiveWorkDir || undefined)}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded-md3-sm text-[11px] font-medium flex-shrink-0 transition-colors group ${
-                vibe
-                  ? 'bg-white/15 text-white/90 hover:bg-white/25'
-                  : 'bg-md-primary/15 text-md-primary hover:bg-md-primary/25'
-              }`}
+              {...(vibe && { size: 'sm', icon: <SkillIcon skillId={skill.id} icon={skill.icon} size={11} /> })}
+              className={vibe ? 'group shrink-0' : 'flex items-center gap-1 px-2 py-0.5 rounded-md3-sm text-[11px] font-medium flex-shrink-0 transition-colors group bg-md-primary/15 text-md-primary hover:bg-md-primary/25'}
               title={t('chat.unloadSkillTitle', { name: skill.name })}
             >
-              <SkillIcon skillId={skill.id} icon={skill.icon} size={11} />
+              {!vibe && <SkillIcon skillId={skill.id} icon={skill.icon} size={11} />}
               <span className="max-w-[160px] truncate">{skill.name}</span>
               <X size={10} className="opacity-50 group-hover:opacity-90 transition-opacity" />
-            </button>
+            </Action>
           ))}
           <textarea
             ref={textareaRef}
@@ -1745,20 +1795,26 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               onError={setFeedback}
             />
           )}
-          <button
+          <Action
             type="button"
             onClick={isStreaming ? onStop : handleSend}
             disabled={!remoteConnected || rewinding || isStopping || (!isStreaming && (savingAdvisorSelection || submitting || queueDraftBlocked || (!compactMode && !content.trim() && attachments.length === 0)))}
             aria-label={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
             title={isStopping ? t('chat.stopping') : isStreaming ? t('chat.stopResponseAria') : isCompacting ? t('chat.queueMessageAria') : t('chat.sendMessageAria')}
-            className={`chat-toolbar-send md-focus flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-30 max-md:h-11 max-md:w-11 ${isStreaming ? 'bg-md-error text-md-onError hover:bg-md-error/90' : vibe ? 'bg-white/25 text-white hover:bg-white/35' : 'bg-md-primary text-md-onPrimary hover:bg-md-primary/90'}`}
+            {...(vibe && {
+              variant: 'filled',
+              icon: isStreaming ? <Square /> : <Send />,
+              destructive: isStreaming,
+              loading: isStopping || (submitting && !isStreaming),
+            })}
+            className={vibe ? 'chat-toolbar-send shrink-0' : `chat-toolbar-send md-focus flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-30 max-md:h-11 max-md:w-11 ${isStreaming ? 'bg-md-error text-md-onError hover:bg-md-error/90' : 'bg-md-primary text-md-onPrimary hover:bg-md-primary/90'}`}
           >
-            {isStopping || (submitting && !isStreaming)
+            {vibe ? null : (isStopping || (submitting && !isStreaming)
               ? <Loader2 size={isMobile ? 18 : 14} className="animate-spin" />
               : isStreaming
                 ? <Square size={isMobile ? 18 : 14} />
-                : <Send size={isMobile ? 20 : 16} />}
-          </button>
+                : <Send size={isMobile ? 20 : 16} />)}
+          </Action>
         </div>
 
         {showCommandMenu && (
@@ -1792,35 +1848,32 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           />
         )}
 
-        </div>
+      </VibeSurface>
 
         <div ref={toolbarRef} className={`chat-input-toolbar relative mx-auto mt-1.5 flex w-full ${boxMaxWidth} min-w-0 items-center gap-1.5 overflow-visible py-0.5 ${vibe ? 'text-white/80' : 'text-dark-onSurfaceVariant'}`}>
           {/* Working folder button + popover */}
           <div className="relative" ref={folderPopoverRef}>
-            <button
+            <Action
               ref={folderTriggerRef}
               type="button"
               onClick={() => setShowFolderPopover((v) => !v)}
               disabled={folderSelecting || !cloudFilesEnabled}
-              className={`h-8 max-md:h-11 max-md:px-3 flex items-center gap-1 px-2 flex-shrink-0 rounded-md3-sm transition-colors disabled:opacity-40 ${
-                vibe
-                  ? 'hover:bg-white/15 text-white/70'
-                  : 'hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'
-              }`}
+              {...(vibe && { size: isMobile ? 'lg' : 'md', icon: <FolderOpen />, loading: folderSelecting })}
+              className={vibe ? undefined : 'h-8 max-md:h-11 max-md:px-3 flex items-center gap-1 px-2 flex-shrink-0 rounded-md3-sm transition-colors disabled:opacity-40 hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'}
               title={t('chat.selectFolderTitle')}
               aria-label={t('chat.selectFolderAria')}
               aria-controls="chat-folder-menu"
               aria-expanded={showFolderPopover}
             >
-              {folderSelecting ? (
-                <div className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin ${vibe ? 'border-white/50' : 'border-dark-onSurfaceVariant/40'}`} />
+              {!vibe && (folderSelecting ? (
+                <div className="w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin border-dark-onSurfaceVariant/40" />
               ) : (
                 <FolderOpen size={16} />
-              )}
+              ))}
               <span className="chat-toolbar-label max-w-28 truncate text-ui-xs">
                 {currentSession?.workingDir ? basename(currentSession.workingDir) : t('shell.defaultDirectory')}
               </span>
-            </button>
+            </Action>
 
             {showFolderPopover && (
               <>
@@ -1829,14 +1882,15 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowFolderPopover(false)}
                   aria-hidden
                 />
-                <div id="chat-folder-menu" className={`absolute bottom-full left-0 mb-1 w-72 rounded-md3-md border shadow-elevation-3 z-40 overflow-hidden animate-fade-in
-                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:mb-0 max-md:w-full max-md:max-h-[72dvh] max-md:overflow-y-auto max-md:overscroll-contain
+                <VibeSurface vibe={vibe} id="chat-folder-menu" className={`absolute bottom-full left-0 mb-1 w-72 rounded-md3-md z-40 overflow-hidden animate-fade-in
+                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:mb-0 max-md:w-full
                   max-md:rounded-t-2xl max-md:rounded-b-none max-md:z-[66]
                   max-md:pb-[calc(env(safe-area-inset-bottom)+8px)] ${
                   vibe
-                    ? 'bg-white/10 border-white/15 backdrop-blur-2xl text-white'
-                    : 'bg-dark-surfaceContainer border-dark-onSurfaceVariant/15 text-dark-onSurface'
+                    ? 'text-white'
+                    : 'bg-dark-surfaceContainer border shadow-elevation-3 border-dark-onSurfaceVariant/15 text-dark-onSurface'
                 }`}>
+                  <div className="max-h-[72dvh] overflow-y-auto overscroll-contain">
                   <div className="hidden max-md:flex justify-center pt-2 pb-1 flex-shrink-0" aria-hidden>
                     <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
                   </div>
@@ -1904,34 +1958,32 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                       <span>{hostFolderEnabled ? t('chat.folderBrowseHost') : t('chat.folderSelect')}</span>
                     </button>
                   </div>
-                </div>
+                  </div>
+                </VibeSurface>
               </>
             )}
           </div>
 
           {/* Approval mode dropdown（Agent 操作审批：手动 / 自动 / 完全访问，对齐 TRAE） */}
           <div className="relative" ref={approvalMenuRef}>
-            <button
+            <Action
               ref={approvalTriggerRef}
               type="button"
               onClick={() => setShowApprovalMenu((v) => !v)}
-              className={`h-8 max-md:h-11 max-md:px-3 flex items-center gap-1.5 px-2.5 flex-shrink-0 rounded-md3-sm transition-colors ${
+              {...(vibe && { size: isMobile ? 'lg' : 'md', icon: <ApprovalIcon />, tint: approvalMode === 'full' ? 'rgb(var(--md-warning-rgb))' : undefined })}
+              className={vibe ? undefined : `h-8 max-md:h-11 max-md:px-3 flex items-center gap-1.5 px-2.5 flex-shrink-0 rounded-md3-sm transition-colors ${
                 approvalMode === 'full'
-                  ? vibe
-                    ? 'bg-md-warning/25 text-md-warning hover:bg-md-warning/35'
-                    : 'bg-md-warning/15 text-md-warning hover:bg-md-warning/25'
-                  : vibe
-                    ? 'bg-white/10 text-white/80 hover:bg-white/15'
-                    : 'bg-dark-surfaceContainerHighest/70 text-dark-onSurface hover:bg-dark-surfaceContainerHighest'
+                  ? 'bg-md-warning/15 text-md-warning hover:bg-md-warning/25'
+                  : 'bg-dark-surfaceContainerHighest/70 text-dark-onSurface hover:bg-dark-surfaceContainerHighest'
               }`}
               aria-label={t('chat.approvalAria')}
               aria-controls="chat-approval-menu"
               aria-expanded={showApprovalMenu}
             >
-              <ApprovalIcon size={14} />
+              {!vibe && <ApprovalIcon size={14} />}
               <span className="chat-toolbar-label text-ui-xs font-medium">{approvalMeta.label}</span>
               <ChevronDown size={12} className={`chat-toolbar-chevron transition-transform ${showApprovalMenu ? 'rotate-180' : ''}`} />
-            </button>
+            </Action>
             {showApprovalMenu && (
               <>
                 <div
@@ -1939,14 +1991,15 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowApprovalMenu(false)}
                   aria-hidden
                 />
-                <div id="chat-approval-menu" className={`absolute bottom-full mb-1 left-0 w-80 max-md:w-full rounded-md3-md overflow-hidden z-50 py-1
+                <VibeSurface vibe={vibe} id="chat-approval-menu" className={`absolute bottom-full mb-1 left-0 w-80 max-md:w-full rounded-md3-md overflow-hidden z-50 py-1
                   max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:left-auto max-md:mb-0
                   max-md:rounded-t-2xl max-md:rounded-b-none max-md:border-t max-md:border-dark-onSurfaceVariant/15
                   max-md:z-[66] max-md:pb-[calc(env(safe-area-inset-bottom)+8px)] ${
                   vibe
-                    ? 'bg-black/60 border-white/15 backdrop-blur-2xl text-white'
+                    ? 'text-white'
                     : 'bg-dark-surfaceContainerHighest border border-dark-onSurfaceVariant/10 shadow-elevation-3'
                 }`}>
+                  <div className="max-h-[72dvh] overflow-y-auto overscroll-contain">
                   <div className="hidden max-md:flex justify-center pt-2 pb-1 flex-shrink-0" aria-hidden>
                     <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
                   </div>
@@ -1979,6 +2032,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                         onClick={() => {
                           // 降档/平档切换即时生效；升到完全访问先过风险确认门
                           if (isFull && approvalMode !== 'full') {
+                            if (vibe) approvalTriggerRef.current?.focus({ preventScroll: true })
                             setFullAccessAck(false)
                             setFullAccessConfirm(true)
                             setShowApprovalMenu(false)
@@ -1998,7 +2052,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                           <span className={`block text-sm font-medium ${isFull ? 'text-md-warning' : vibe ? 'text-white/90' : 'text-dark-onSurface'}`}>
                             {item.title}
                           </span>
-                          <span className={`block text-xs mt-0.5 ${isFull ? 'text-md-warning/80' : vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/50'}`}>
+                          <span className={`block text-xs mt-0.5 ${isFull ? 'text-md-warning/80' : vibe ? 'text-white/70' : 'text-dark-onSurfaceVariant/50'}`}>
                             {item.desc}
                           </span>
                         </span>
@@ -2006,7 +2060,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                       </button>
                     )
                   })}
-                </div>
+                  </div>
+                </VibeSurface>
               </>
             )}
           </div>
@@ -2022,7 +2077,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
             </span>
           ) : (
             <div className="relative shrink-0 max-md:static" ref={harnessMenuRef}>
-              <button
+              <Action
                 ref={harnessTriggerRef}
                 type="button"
                 disabled={submitting}
@@ -2041,12 +2096,11 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     openHarnessMenu()
                   }
                 }}
-                className={`md-focus flex min-h-9 items-center justify-center gap-1 rounded-md3-sm px-2 transition-colors disabled:opacity-40 ${
+                {...(vibe && { size: isMobile ? 'lg' : 'md', icon: <Layers />, tint: harnessMode !== 'default' ? 'rgb(var(--md-tertiary-rgb))' : undefined })}
+                className={vibe ? undefined : `md-focus flex min-h-9 items-center justify-center gap-1 rounded-md3-sm px-2 transition-colors disabled:opacity-40 ${
                   harnessMode !== 'default'
                     ? 'bg-md-tertiary/10 text-md-tertiary hover:bg-md-tertiary/20 aria-expanded:bg-md-tertiary/20'
-                    : vibe
-                      ? 'text-white/70 hover:bg-white/15 aria-expanded:bg-white/15'
-                      : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
+                    : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
                 }`}
                 title={t('chat.harnessAria', { mode: harnessLabel })}
                 aria-label={t('chat.harnessAria', { mode: harnessLabel })}
@@ -2054,12 +2108,12 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                 aria-controls={showHarnessMenu ? harnessMenuId : undefined}
                 aria-expanded={showHarnessMenu}
               >
-                <Layers size={14} aria-hidden />
-                <span className="whitespace-nowrap text-ui-xs font-medium">{harnessLabel}</span>
+                {!vibe && <Layers size={14} aria-hidden />}
+                <span className={vibe ? 'chat-toolbar-label whitespace-nowrap text-ui-xs font-medium' : 'whitespace-nowrap text-ui-xs font-medium'}>{harnessLabel}</span>
                 <ChevronDown size={11} aria-hidden className={`chat-toolbar-chevron motion-safe:transition-transform ${showHarnessMenu ? 'rotate-180' : ''}`} />
-              </button>
+              </Action>
               {showHarnessMenu && (
-                <div
+                <VibeSurface vibe={vibe}
                   id={harnessMenuId}
                   role="menu"
                   aria-label={t('chat.harnessMenuLabel')}
@@ -2067,12 +2121,13 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onBlur={(event) => {
                     if (!event.currentTarget.contains(event.relatedTarget)) setShowHarnessMenu(false)
                   }}
-                  className={`absolute bottom-full left-0 z-50 mb-1 max-h-[min(50dvh,20rem)] w-72 max-w-[calc(100cqw-5rem)] overflow-y-auto overscroll-contain rounded-md3-md border py-1 shadow-elevation-3 max-md:max-w-full ${
+                  className={`absolute bottom-full left-0 z-50 mb-1 w-72 max-w-[calc(100cqw-5rem)] rounded-md3-md max-md:max-w-full ${
                     vibe
-                      ? 'liquid-glass-strong text-white'
-                      : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
+                      ? 'text-white'
+                      : 'border shadow-elevation-3 border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
                   }`}
                 >
+                  <div className="max-h-[min(50dvh,20rem)] overflow-y-auto overscroll-contain py-1">
                   {HARNESS_MODE_METAS.map((mode) => {
                     const active = harnessMode === mode.id
                     return (
@@ -2103,7 +2158,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                       </button>
                     )
                   })}
-                </div>
+                  </div>
+                </VibeSurface>
               )}
             </div>
           )}
@@ -2114,17 +2170,18 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           {!isWelcome && <CommandTaskTray sessionId={sessionId} vibe={vibe} />}
 
           {isStreaming && (content.trim() || attachments.length > 0) && (
-            <button type="button" onClick={handleSend}
+            <Action type="button" onClick={handleSend}
               disabled={!remoteConnected || savingAdvisorSelection || submitting || rewinding || queueDraftBlocked || isStopping}
               aria-label={t('chat.queueMessageAria')} title={t('chat.queueMessageAria')}
-              className={`md-focus inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md3-sm border px-2.5 text-ui-xs font-medium transition-colors disabled:opacity-40 max-md:min-h-11 max-md:min-w-11 ${vibe ? 'border-white/20 text-white hover:bg-white/10' : 'border-dark-onSurfaceVariant/20 text-dark-onSurface hover:bg-dark-surfaceContainerHigh'}`}>
-              {submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />}
+              {...(vibe && { size: isMobile ? 'lg' : 'md', icon: <Send />, loading: submitting })}
+              className={vibe ? 'shrink-0' : 'md-focus inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-md3-sm border px-2.5 text-ui-xs font-medium transition-colors disabled:opacity-40 max-md:min-h-11 max-md:min-w-11 border-dark-onSurfaceVariant/20 text-dark-onSurface hover:bg-dark-surfaceContainerHigh'}>
+              {!vibe && (submitting ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <Send size={15} aria-hidden />)}
               <span className="chat-toolbar-label">{t('chat.queueMessageAria')}</span>
-            </button>
+            </Action>
           )}
 
           <div className="shrink-0" ref={modelMenuRef}>
-            <button
+            <Action
               ref={modelTriggerRef}
               type="button"
               onClick={() => {
@@ -2134,11 +2191,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                 }
                 setShowModelMenu(!showModelMenu)
               }}
-              className={`md-focus flex min-h-9 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:min-h-11 max-md:min-w-11 max-md:justify-center ${
-                vibe
-                  ? 'text-white/90 hover:bg-white/15 aria-expanded:bg-white/15'
-                  : 'text-dark-onSurface hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
-              }`}
+              {...(vibe && { size: isMobile ? 'lg' : 'md' })}
+              className={vibe ? undefined : 'md-focus flex min-h-9 items-center gap-1.5 rounded-md3-sm px-2 transition-colors max-md:min-h-11 max-md:min-w-11 max-md:justify-center text-dark-onSurface hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'}
               title={modelControlLabel}
               aria-label={modelControlLabel}
               aria-haspopup="dialog"
@@ -2153,7 +2207,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                 }`}>{thinkingStatus}</span>
               )}
               <ChevronDown size={12} aria-hidden className={`chat-toolbar-chevron shrink-0 opacity-70 motion-safe:transition-transform ${showModelMenu ? 'rotate-180' : ''}`} />
-            </button>
+            </Action>
             {showModelMenu && (
               <>
                 {/* 移动端遮罩：点击关闭 */}
@@ -2162,16 +2216,14 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                   onClick={() => setShowModelMenu(false)}
                   aria-hidden
                 />
-                <div ref={modelPanelRef} id={modelMenuId} role="dialog" aria-label={t(modelMenuLevel === ADVISOR_MENU ? 'chat.advisor.label' : 'chat.modelSelectAria')}
-                  aria-modal={isMobile || undefined} tabIndex={-1}
-                  className={`reasoning-popover absolute bottom-full right-0 z-50 mb-2 w-72 max-w-full max-h-[min(22rem,50dvh)] overflow-y-auto overscroll-contain rounded-md3-md border py-1 shadow-elevation-3
-                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:mb-0 max-md:w-full max-md:max-h-[72dvh]
-                  max-md:rounded-t-2xl max-md:rounded-b-none max-md:border-t max-md:border-dark-onSurfaceVariant/15
-                  max-md:z-[66] max-md:pb-[calc(env(safe-area-inset-bottom)+8px)] ${
-                  vibe
-                    ? 'liquid-glass-strong text-white'
-                    : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
+                <VibeSurface vibe={vibe} className={`reasoning-popover absolute bottom-full right-0 z-50 mb-2 w-72 max-w-full rounded-md3-md
+                  max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:mb-0 max-md:w-full
+                  max-md:rounded-t-2xl max-md:rounded-b-none max-md:z-[66] ${
+                  vibe ? 'text-white' : 'border shadow-elevation-3 border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHighest text-dark-onSurface'
                 }`}>
+                  <div ref={modelPanelRef} id={modelMenuId} role="dialog" aria-label={t(modelMenuLevel === ADVISOR_MENU ? 'chat.advisor.label' : 'chat.modelSelectAria')}
+                    aria-modal={isMobile || undefined} tabIndex={-1}
+                    className="max-h-[min(22rem,50dvh)] overflow-y-auto overscroll-contain rounded-[inherit] py-1 max-md:max-h-[72dvh] max-md:pb-[calc(env(safe-area-inset-bottom)+8px)]">
                   {/* 移动端拖动指示条 */}
                   <div className="hidden max-md:flex justify-center pt-2 pb-1 flex-shrink-0" aria-hidden>
                     <div className={`w-10 h-1 rounded-full ${vibe ? 'bg-white/25' : 'bg-dark-onSurfaceVariant/25'}`} />
@@ -2207,7 +2259,9 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                                 {thinkingAlwaysOn && !hasReasoningLevels ? t('chat.thinkingAlwaysOn') : thinkingStatus}
                               </div>
                             </div>
-                            {!thinkingAlwaysOn && (
+                            {!thinkingAlwaysOn && (vibe ? (
+                              <Switch checked={thinkingActive} onCheckedChange={toggleThinking} aria-label={t('chat.thinkingToggle')} />
+                            ) : (
                               <button
                                 type="button"
                                 role="switch"
@@ -2224,11 +2278,29 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                                   <span className="size-3.5 rounded-full bg-current" />
                                 </span>
                               </button>
-                            )}
+                            ))}
                           </div>
-                          {reasoningEfforts.length > 1 && (
+                          {reasoningEfforts.length > 1 && (vibe ? (
+                            <div className="mt-2 flex justify-center">
+                              {effortItems.length > 3 ? (
+                                <Select
+                                  aria-label={t('chat.thinkingLevel')}
+                                  value={thinkingActive ? selectedReasoningEffort : ''}
+                                  onValueChange={(value) => setReasoningEffort(effortItems.findIndex((item) => item.value === value))}
+                                  items={thinkingActive ? effortItems : [{ value: '', label: t('chat.thinkingOff'), disabled: true }, ...effortItems]}
+                                />
+                              ) : (
+                                <SegmentedControl
+                                  aria-label={t('chat.thinkingLevel')}
+                                  value={thinkingActive ? selectedReasoningEffort : null}
+                                  onValueChange={(value) => setReasoningEffort(effortItems.findIndex((item) => item.value === value))}
+                                  items={effortItems}
+                                />
+                              )}
+                            </div>
+                          ) : (
                             <ReasoningEffortSlider efforts={reasoningEfforts} index={currentEffortIndex} active={thinkingActive} onSelect={setReasoningEffort} />
-                          )}
+                          ))}
                         </div>
                       )}
                       {showAdvisor && (
@@ -2325,13 +2397,13 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                     <>
                       {jouleUnlocked && (
                         <>
-                          <div className={`sticky top-0 z-10 flex items-center gap-1.5 px-3 py-1.5 max-md:py-3 text-ui-xs font-semibold backdrop-blur-sm ${
-                            vibe ? 'text-white/70 bg-black/25' : 'text-dark-onSurfaceVariant bg-dark-surfaceContainerHighest/95'
+                          <VibeSurface vibe={vibe} tone="bubble" className={`sticky top-0 z-10 flex items-center gap-1.5 px-3 py-1.5 max-md:py-3 text-ui-xs font-semibold ${
+                            vibe ? 'text-white/90' : 'backdrop-blur-sm text-dark-onSurfaceVariant bg-dark-surfaceContainerHighest/95'
                           }`}>
                             <img src={JOULE_MARK} alt="" className="h-4 w-4 shrink-0 rounded-md3-xs" />
                             <span className="flex-1 truncate">Joule</span>
                             <span className="shrink-0 text-md-primary">{joulePlan?.label ?? t('joule.statusConnected')}</span>
-                          </div>
+                          </VibeSurface>
                           {jouleProvider ? renderModelRows(jouleProvider) : (
                             <p className="px-3 py-3 text-ui-xs opacity-70">{t('common.loading')}</p>
                           )}
@@ -2467,7 +2539,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
                       </div>
                     )
                   )}
-                </div>
+                  </div>
+                </VibeSurface>
               </>
             )}
           </div>
@@ -2475,12 +2548,26 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
         </div>
 
-      {remoteFolderPickerOpen && createPortal((
+      {remoteFolderPickerOpen && vibe && (
+        <VibeFolderDialog
+          currentPath={remoteFolderPath}
+          address={remoteFolderAddress}
+          setAddress={setRemoteFolderAddress}
+          entries={remoteFolderEntries}
+          loading={remoteFolderLoading}
+          loadFailed={remoteFolderFailed}
+          loadFolder={(path) => {
+            setRemoteFolderFailed(false)
+            void loadRemoteFolder(path).catch(() => setRemoteFolderFailed(true))
+          }}
+          onClose={() => setRemoteFolderPickerOpen(false)}
+          onSelect={selectRemoteFolder}
+        />
+      )}
+      {remoteFolderPickerOpen && !vibe && createPortal((
         <>
           <div className="fixed inset-0 z-[70] bg-black/55 animate-fade-in" onClick={() => setRemoteFolderPickerOpen(false)} aria-hidden />
-          <div ref={folderPickerPanelRef} tabIndex={-1} className={`fixed z-[71] inset-x-4 top-1/2 -translate-y-1/2 max-w-lg mx-auto max-h-[80dvh] rounded-md3-md border shadow-elevation-3 overflow-y-auto outline-none animate-fade-in ${
-            vibe ? 'bg-white/10 border-white/15 backdrop-blur-2xl text-white' : 'bg-dark-surfaceContainer border-dark-onSurfaceVariant/15 text-dark-onSurface'
-          }`} role="dialog" aria-modal="true" aria-label={t('chat.folderBrowseHost')}>
+          <div ref={folderPickerPanelRef} tabIndex={-1} className="fixed z-[71] inset-x-4 top-1/2 -translate-y-1/2 max-w-lg mx-auto max-h-[80dvh] rounded-md3-md border shadow-elevation-3 overflow-y-auto outline-none animate-fade-in bg-dark-surfaceContainer border-dark-onSurfaceVariant/15 text-dark-onSurface" role="dialog" aria-modal="true" aria-label={t('chat.folderBrowseHost')}>
             <div className="flex items-center gap-2 px-3 py-2 border-b border-dark-onSurfaceVariant/10">
               <button type="button" onClick={navigateRemoteParent} disabled={!parentFolderPath(remoteFolderPath) || remoteFolderLoading} className="p-1.5 rounded-md3-sm hover:bg-dark-surfaceContainerHigh disabled:opacity-30" title={t('chat.folderParent')} aria-label={t('chat.folderParent')}>
                 <ChevronDown size={15} className="rotate-90" />
@@ -2494,7 +2581,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               event.preventDefault()
               void loadRemoteFolder(remoteFolderAddress.trim()).catch(() => setFeedback(t('chat.folderSelectionFailed')))
             }}>
-              <input value={remoteFolderAddress} onChange={(event) => setRemoteFolderAddress(event.target.value)} aria-label={t('chat.folderPathLabel')} placeholder={t('chat.folderPathHint')} autoComplete="off" spellCheck={false} className={`md-focus min-h-11 min-w-0 flex-1 rounded-md3-sm border px-3 text-ui-xs ${vibe ? 'border-white/20 bg-black/20 text-white' : 'border-dark-onSurfaceVariant/20 bg-dark-surface text-dark-onSurface'}`} />
+              <input value={remoteFolderAddress} onChange={(event) => setRemoteFolderAddress(event.target.value)} aria-label={t('chat.folderPathLabel')} placeholder={t('chat.folderPathHint')} autoComplete="off" spellCheck={false} className="md-focus min-h-11 min-w-0 flex-1 rounded-md3-sm border px-3 text-ui-xs border-dark-onSurfaceVariant/20 bg-dark-surface text-dark-onSurface" />
               <button type="submit" disabled={!remoteFolderAddress.trim() || remoteFolderLoading} className="md-focus min-h-11 rounded-md3-sm px-3 text-ui-xs hover:bg-dark-surfaceContainerHigh disabled:opacity-40">{t('chat.folderGo')}</button>
             </form>
             <div className="max-h-64 overflow-y-auto p-1">
@@ -2558,11 +2645,33 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
 
       {/* 完全访问切换确认（对齐 ZCode 的 YOLO 门）：风险说明 + 「我已了解风险」复选框，
           确认按钮在勾选前置灰；每次切换都重新勾——这是唯一的升档摩擦，不记忆、不跳过。 */}
-      {fullAccessConfirm && createPortal((
+      {fullAccessConfirm && vibe && (
+        <Dialog
+          ref={fullAccessDialogRef}
+          data-theme="dark"
+          open
+          onOpenChange={(next) => { if (!next) setFullAccessConfirm(false) }}
+          title={t('chat.approvalFullConfirmTitle')}
+          description={t('chat.approvalFullConfirmBody')}
+          actions={<>
+            <Button onClick={() => setFullAccessConfirm(false)}>{t('common.cancel')}</Button>
+            <Button
+              variant="filled"
+              destructive
+              disabled={!fullAccessAck}
+              onClick={() => { settings.updateSettings({ approvalMode: 'full' }); setFullAccessConfirm(false) }}
+            >{t('chat.approvalFullConfirmConfirm')}</Button>
+          </>}
+        >
+          <label className="mt-4 flex items-center gap-2">
+            <Checkbox checked={fullAccessAck} onCheckedChange={setFullAccessAck} />
+            <span>{t('chat.approvalFullConfirmCheckbox')}</span>
+          </label>
+        </Dialog>
+      )}
+      {fullAccessConfirm && !vibe && createPortal((
         <div
-          className={`fixed z-[70] flex items-center justify-center animate-fade-in ${
-            vibe ? 'inset-0 bg-black/50 backdrop-blur-sm' : 'inset-x-0 bottom-0 top-11 bg-black/60'
-          }`}
+          className="fixed z-[70] flex items-center justify-center animate-fade-in inset-x-0 bottom-0 top-11 bg-black/60"
           onClick={() => setFullAccessConfirm(false)}
         >
           <div

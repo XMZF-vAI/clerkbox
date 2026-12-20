@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { Glass } from 'glisse'
 import { useVibeStore, type VibeGlassTrack } from '../../stores/vibe-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
 import { toFileUrl } from '../../lib/file-url'
+import forest from '../../assets/vibe-forest.jpg'
 
 const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif']
 // WebUI 走 base64（每张驻留内存），上限收紧；Electron 走 file:// 零拷贝
 const SLIDESHOW_MAX_IMAGES = isWebUIMode ? 24 : 60
 // 已解析 src 的 LRU 缓存上限：WebUI 的 base64 每张驻留内存，只保留当前与前后相邻几张
 const SRC_CACHE_LIMIT = isWebUIMode ? 4 : 16
-// 图片失效（含默认外链签名过期）时的内置渐变兜底，避免整屏死黑
+// 内置图片解码前的底色
 const GRADIENT_FALLBACK = 'bg-gradient-to-br from-[#1b1b2f] via-[#16243d] to-[#0f3460]'
 
 function ext(name: string): string {
@@ -25,98 +27,94 @@ async function resolveImageSrc(path: string): Promise<string> {
 
 export default function VibeBackground() {
   const backgroundMode = useVibeStore((s) => s.backgroundMode)
-  return <>
-    {backgroundMode === 'glass' ? <GlassBackground /> : backgroundMode === 'slideshow' ? <SlideshowBackground /> : <SingleBackground />}
-    <div aria-hidden className="pointer-events-none fixed inset-0 z-0 bg-black/20" />
-  </>
+  return (
+    <div aria-hidden className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+      {backgroundMode === 'glass' ? <GlassBackground /> : backgroundMode === 'slideshow' ? <SlideshowBackground /> : <SingleBackground />}
+    </div>
+  )
 }
 
-/** Single image: preserve the chosen source and show a recoverable gradient fallback. */
-function SingleBackground({ reportStatus = true }: { reportStatus?: boolean }) {
-  const background = useVibeStore((s) => s.background)
+function BuiltinBackground() {
+  return (
+    <div className={`absolute inset-0 ${GRADIENT_FALLBACK}`}>
+      <img data-glisse-backdrop="" src={forest} alt="" className="h-full w-full object-cover" />
+    </div>
+  )
+}
+
+/** Keep the user's selection for retry, even while displaying the built-in fallback. */
+function SingleBackground() {
+  const { type, value } = useVibeStore((s) => s.background)
   const retryToken = useVibeStore((s) => s.backgroundRetryToken)
   const setBackgroundState = useVibeStore((s) => s.setBackgroundState)
   const [src, setSrc] = useState('')
-  const [fade, setFade] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [displayOnly, setDisplayOnly] = useState(false)
 
   useEffect(() => {
     let cancelled = false
-    setFade(false)
+    setLoaded(false)
+    setDisplayOnly(false)
+    setBackgroundState('loading')
+    if (type !== 'local') {
+      setSrc(type === 'builtin' ? forest : value)
+      return
+    }
+
     setSrc('')
-    if (reportStatus) setBackgroundState('loading')
-
-    const resolveSrc = async () => {
+    void (async () => {
       try {
-        if (background.type === 'local') {
-          const exists = await ipc.fileExists(background.value)
-          if (cancelled) return
-          if (!exists) throw new Error('Background file unavailable')
-          const next = await resolveImageSrc(background.value)
-          if (!cancelled) setSrc(next)
-        } else {
-          if (!cancelled) setSrc(background.value)
-        }
+        if (!await ipc.fileExists(value)) throw new Error('Missing image')
+        if (cancelled) return
+        const next = await resolveImageSrc(value)
+        if (!next) throw new Error('Empty image')
+        if (!cancelled) setSrc(next)
       } catch {
-        if (!cancelled && reportStatus) setBackgroundState('error', 'single')
+        if (!cancelled) setBackgroundState('error', 'single')
       }
-    }
-
-    void resolveSrc()
-
-    return () => {
-      cancelled = true
-    }
-  }, [background, retryToken, reportStatus, setBackgroundState])
-
-  const handleError = () => {
-    setFade(false)
-    if (reportStatus) setBackgroundState('error', 'single')
-  }
+    })()
+    return () => { cancelled = true }
+  }, [type, value, retryToken, setBackgroundState])
 
   return (
-    <div className="fixed inset-0 z-0">
-      {/* 兜底渐变：图片加载失败（含默认外链过期）时不至于死黑 */}
-      <div className={`absolute inset-0 ${GRADIENT_FALLBACK}`} />
-      <div
-        className="absolute inset-0 bg-cover bg-center bg-no-repeat transition-opacity duration-700"
-        style={{
-          backgroundImage: `url(${JSON.stringify(src)})`,
-          opacity: fade ? 1 : 0,
-        }}
-      />
+    <div className={`absolute inset-0 ${GRADIENT_FALLBACK}`}>
+      {!loaded && type !== 'builtin' && <BuiltinBackground />}
       {src && <img
-        key={`${retryToken}:${src}`}
+        key={`${retryToken}:${displayOnly}`}
+        crossOrigin={type === 'url' && !displayOnly ? 'anonymous' : undefined}
+        data-glisse-backdrop={loaded && !displayOnly ? '' : undefined}
         src={src}
         alt=""
-        className="hidden"
-        onLoad={() => { setFade(true); if (reportStatus) setBackgroundState('ready') }}
-        onError={handleError}
+        className={`absolute inset-0 h-full w-full object-cover motion-safe:transition-opacity motion-safe:duration-300 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+        onLoad={() => { setLoaded(true); setBackgroundState('ready') }}
+        onError={() => {
+          // Some hosts allow display but not pixel reads. Keep such images out of Glisse's sampled backdrops.
+          if (type === 'url' && !displayOnly) { setDisplayOnly(true); return }
+          setSrc('')
+          setLoaded(false)
+          setBackgroundState('error', 'single')
+        }}
       />}
     </div>
   )
 }
 
-/**
- * 模式二：文件夹轮播 —— 双层交叉，新图以「缩放」动画淡入。
- * src 按需解析 + LRU 缓存：WebUI 不再把整个文件夹的 base64 全量驻留内存，
- * 只保留当前与前后相邻几张；Electron 走 file:// 拼串，缓存几乎零成本。
- */
+interface Slide {
+  path: string
+  src: string
+}
+
+/** 队首始终是待预加载的图片。解码成功后才换图，并把当前图片放回队尾。 */
 function SlideshowBackground() {
   const slideshowFolder = useVibeStore((s) => s.slideshowFolder)
   const slideshowIntervalSec = useVibeStore((s) => s.slideshowIntervalSec)
   const retryToken = useVibeStore((s) => s.backgroundRetryToken)
   const setBackgroundState = useVibeStore((s) => s.setBackgroundState)
-  const [files, setFiles] = useState<string[]>([])
-  const [tick, setTick] = useState(0)
-  const [layers, setLayers] = useState<{ base: string; top: string | null; topKey: number }>({
-    base: '',
-    top: null,
-    topKey: 0,
-  })
-  const [nextSrc, setNextSrc] = useState<string | null>(null)
-  const topKeyRef = useRef(0)
-  const srcCacheRef = useRef<Map<string, string>>(new Map())
-  const initializedRef = useRef(false)
+  const [queue, setQueue] = useState<string[]>([])
+  const [layers, setLayers] = useState<Slide[]>([])
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden)
+  const current = layers.at(-1)
+  const srcCacheRef = useRef(new Map<string, string>())
 
   // 解析并缓存 src；命中即 LRU 提鲜，超限时淘汰最早条目
   const resolveSrc = useCallback(async (path: string): Promise<string> => {
@@ -139,122 +137,97 @@ function SlideshowBackground() {
 
   useEffect(() => {
     let cancelled = false
-    const load = async () => {
-      setFiles([])
-      setBackgroundState('loading')
-      if (!slideshowFolder) {
-        setBackgroundState('empty', 'slideshow')
-        return
-      }
-      try {
-        const entries = await ipc.listDir(slideshowFolder)
-        const paths = entries
-          .filter((e) => e.isFile && IMAGE_EXTENSIONS.includes(ext(e.name)))
-          .map((e) => `${slideshowFolder}/${e.name}`)
-          .sort()
-        if (cancelled) return
-        srcCacheRef.current.clear()
-        initializedRef.current = false
-        setNextSrc(null)
-        setLayers({ base: '', top: null, topKey: topKeyRef.current })
-        setFiles(paths.slice(0, SLIDESHOW_MAX_IMAGES))
-        if (paths.length === 0) setBackgroundState('empty', 'slideshow')
-        setTick(0)
-      } catch {
-        if (!cancelled) {
-          setFiles([])
-          setBackgroundState('error', 'slideshow')
-        }
-      }
+    // 隔离上一轮仍在进行的 WebUI 读取，重试时不会重新命中旧数据。
+    srcCacheRef.current = new Map()
+    setQueue([])
+    setLayers([])
+    if (!slideshowFolder) {
+      setBackgroundState('empty', 'slideshow')
+      return
     }
-    void load()
-    return () => {
-      cancelled = true
-    }
+    setBackgroundState('loading')
+    void ipc.listDir(slideshowFolder).then((entries) => {
+      if (cancelled) return
+      const paths = entries
+        .filter((entry) => entry.isFile && IMAGE_EXTENSIONS.includes(ext(entry.name)))
+        .map((entry) => `${slideshowFolder.replace(/[\\/]$/, '')}/${entry.name}`)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+        .slice(0, SLIDESHOW_MAX_IMAGES)
+      setQueue(paths)
+      if (!paths.length) setBackgroundState('empty', 'slideshow')
+    }).catch(() => {
+      if (!cancelled) setBackgroundState('error', 'slideshow')
+    })
+    return () => { cancelled = true }
   }, [slideshowFolder, retryToken, setBackgroundState])
 
-  // 当前图变化：解析后交叉淡入（旧上层降级为新的底层），随后预热下一张，切换时零等待。
-  // 用递增 tick 取模得到当前图，避免整轮回绕到 0 时跳过切换
   useEffect(() => {
-    if (files.length === 0) return
+    if (!visible || !queue.length || queue[0] === current?.path) return
     let cancelled = false
-    const current = files[tick % files.length]
-    const next = files[(tick + 1) % files.length]
-    void (async () => {
-      try {
-        const src = await resolveSrc(current)
-        if (cancelled) return
-        if (!initializedRef.current) {
-          initializedRef.current = true
-          setLayers({ base: src, top: null, topKey: topKeyRef.current })
-        } else {
-          setLayers((prev) => ({ base: prev.top ?? prev.base, top: src, topKey: ++topKeyRef.current }))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const due = Date.now() + slideshowIntervalSec * 1000
+
+    const prepare = async () => {
+      const remaining = [...queue]
+      while (remaining.length && remaining[0] !== current?.path) {
+        const path = remaining.shift()!
+        let image: HTMLImageElement
+        try {
+          const src = await resolveSrc(path)
+          if (cancelled) return
+          if (!src) throw new Error('Empty image')
+          image = new Image()
+          image.src = src
+          await image.decode()
+        } catch {
+          if (cancelled) return
+          srcCacheRef.current.delete(path)
+          continue
         }
-        setNextSrc(null)
-        const pre = await resolveSrc(next)
-        if (!cancelled) setNextSrc(pre)
-      } catch {
-        if (!cancelled) setBackgroundState('error', 'slideshow')
+        if (cancelled) return
+
+        const reveal = () => {
+          const slide = { path, src: image.src }
+          setLayers(current ? [current, slide] : [slide])
+          setQueue([...remaining, path])
+          if (!current) setBackgroundState('ready')
+        }
+        if (current) timer = setTimeout(reveal, Math.max(0, due - Date.now()))
+        else reveal()
+        return
       }
-    })()
+
+      // 仅余当前图片时停止计时，不因下一张失效而打断正常显示。
+      setQueue(remaining)
+      if (!current) setBackgroundState('error', 'slideshow')
+    }
+    void prepare()
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
-  }, [files, tick, resolveSrc, setBackgroundState])
+  }, [queue, current, visible, slideshowIntervalSec, resolveSrc, setBackgroundState])
 
   useEffect(() => {
-    if (files.length <= 1) return
-    const id = setInterval(() => {
-      setTick((t) => t + 1)
-    }, slideshowIntervalSec * 1000)
-    return () => clearInterval(id)
-  }, [files.length, slideshowIntervalSec])
+    const onVisibilityChange = () => setVisible(!document.hidden)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [])
 
-  // 文件夹未选 / 为空：回退单图模式
-  if (files.length === 0) return <SingleBackground reportStatus={false} />
+  if (!current) return <BuiltinBackground />
 
   return (
-    <div className="fixed inset-0 z-0">
-      {/* 兜底渐变：任何一层图片失效时不至于死黑 */}
-      <div className={`absolute inset-0 ${GRADIENT_FALLBACK}`} />
-      {(layers.top || layers.base) && <img src={layers.top || layers.base} alt="" aria-hidden className="hidden"
-        onLoad={() => setBackgroundState('ready')}
-        onError={() => {
-          const failedPath = files[tick % files.length]
-          srcCacheRef.current.delete(failedPath)
-          setFiles((previous) => previous.filter((path) => path !== failedPath))
-          setBackgroundState('error', 'slideshow')
-        }} />}
-      {/* 预加载下一张（WebUI 为已解析的 base64），切换时零白屏；
-          加载失败则把该图从轮播列表剔除并立即切下一张（对齐单图模式的失效兜底） */}
-      {nextSrc && (
+    <div className="absolute inset-0 overflow-hidden">
+      {layers.map((slide) => (
         <img
-          src={nextSrc}
+          key={slide.path}
+          data-glisse-backdrop={slide === current ? '' : undefined}
+          src={slide.src}
           alt=""
-          className="hidden"
-          aria-hidden
-          onError={() => {
-            const failedPath = files[(tick + 1) % files.length]
-            if (!failedPath) return
-            srcCacheRef.current.delete(failedPath)
-            setFiles((prev) => prev.filter((p) => p !== failedPath))
-            setTick((v) => v + 1)
-          }}
+          className={`absolute inset-0 h-full w-full object-cover ${slide !== current ? 'motion-reduce:hidden' : layers.length > 1 ? 'motion-safe:animate-vibe-cross' : ''}`}
+          onAnimationEnd={() => { if (slide === current) setLayers([slide]) }}
         />
-      )}
-      {layers.base && (
-        <div
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat animate-fade-in"
-          style={{ backgroundImage: `url(${JSON.stringify(layers.base)})` }}
-        />
-      )}
-      {layers.top && (
-        <div
-          key={layers.topKey}
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat animate-vibe-cross"
-          style={{ backgroundImage: `url(${JSON.stringify(layers.top)})` }}
-        />
-      )}
+      ))}
     </div>
   )
 }
@@ -263,7 +236,7 @@ function SlideshowBackground() {
  * 模式三：透明玻璃 —— 双轨渲染。
  * - Electron Windows：vibeGlassSet 直接对窗口应用系统级亚克力（实时透出桌面），
  *   页面不再绘制背景；level 0 为纯透明。
- * - 其他环境（WebUI / 非 Windows / 特效失败）：拉取壁纸快照，用 CSS 模糊模拟玻璃。
+ * - 其他环境使用壁纸快照或内置图片作为 Glisse 背景。
  */
 function GlassBackground() {
   const glassLevel = useVibeStore((s) => s.glassLevel)
@@ -272,6 +245,7 @@ function GlassBackground() {
   const setBackgroundState = useVibeStore((s) => s.setBackgroundState)
   const [track, setTrack] = useState<VibeGlassTrack | 'pending'>('pending')
   const [wallpaper, setWallpaper] = useState<string | null>(null)
+  const snapshot = useRef<{ token: number; request: Promise<string | null> } | null>(null)
 
   useEffect(() => () => { void ipc.vibeGlassClear().catch(() => {}) }, [])
 
@@ -281,13 +255,17 @@ function GlassBackground() {
 
     const loadWallpaper = async () => {
       try {
-        const wp = await ipc.vibeGetWallpaper()
+        // Changing the glass strength reuses the current wallpaper.
+        if (snapshot.current?.token !== retryToken) {
+          snapshot.current = { token: retryToken, request: ipc.vibeGetWallpaper() }
+        }
+        const wp = await snapshot.current.request
         if (!cancelled) {
           setWallpaper(wp)
           setBackgroundState(wp ? 'ready' : 'error', wp ? null : 'glass')
         }
       } catch {
-        if (!cancelled) setBackgroundState('error', 'glass')
+        if (!cancelled) { setWallpaper(null); setBackgroundState('error', 'glass') }
       }
     }
 
@@ -297,10 +275,8 @@ function GlassBackground() {
         if (cancelled) return
         setTrack(res.track)
         setGlassTrack(res.track)
-        if (res.track === 'fallback') {
-          if (wallpaper && retryToken === 0) setBackgroundState('ready')
-          else void loadWallpaper()
-        } else setBackgroundState('ready')
+        if (res.track === 'fallback') void loadWallpaper()
+        else setBackgroundState('ready')
       } catch {
         if (cancelled) return
         setTrack('fallback')
@@ -318,19 +294,15 @@ function GlassBackground() {
   // 原生轨道：页面不绘制任何背景，系统亚克力/纯透明直接透出桌面
   if (track === 'acrylic' || track === 'transparent') return null
 
-  // 降级轨道：壁纸快照 + CSS 模糊模拟玻璃；pending 时同样先画壁纸避免闪黑
-  const blurPx = Math.round(glassLevel * 0.4)
   return (
-    <div className="fixed inset-0 z-0 overflow-hidden">
-      {!wallpaper && <div className={`absolute inset-0 ${GRADIENT_FALLBACK}`} />}
-      {wallpaper && (
-        <div
-          className="absolute -inset-10 bg-cover bg-center bg-no-repeat"
-          style={{
-            backgroundImage: `url(${JSON.stringify(wallpaper)})`,
-            filter: `blur(${blurPx}px)`,
-          }}
-        />
+    <div className="absolute inset-0">
+      {wallpaper
+        ? <img data-glisse-backdrop="" src={wallpaper} className="h-full w-full object-cover" alt="" onError={() => { setWallpaper(null); setBackgroundState('error', 'glass') }} />
+        : <BuiltinBackground />}
+      {glassLevel > 0 && (
+        <Glass data-glisse-refraction="off" style={{
+          position: 'absolute', inset: 0, '--lg-glass': 'transparent', '--lg-blur': `${glassLevel * 0.4}px`,
+        } as CSSProperties} />
       )}
     </div>
   )

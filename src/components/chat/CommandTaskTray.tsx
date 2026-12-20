@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { ChevronRight, SquareTerminal } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useCommandTasks } from '../../lib/command-tasks'
+import { VibeMaterial } from '../vibe/VibeSurface'
 import { CommandTaskOutput, CommandTaskStatus, CommandTaskStopButton } from './CommandTaskView'
 
 export default function CommandTaskTray({ sessionId, vibe = false }: { sessionId: string; vibe?: boolean }) {
@@ -69,10 +70,11 @@ export default function CommandTaskTray({ sessionId, vibe = false }: { sessionId
         <section
           id={panelId}
           aria-label={t('toolRenderer.commandTask.tray')}
-          className={`absolute bottom-full right-0 z-50 mb-1.5 w-full max-w-md overflow-hidden rounded-md3-md border shadow-elevation-2 ${
-            vibe ? 'border-white/15 bg-neutral-900/95 text-white/85 backdrop-blur-xl' : 'border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHigh text-dark-onSurface'
+          className={`absolute bottom-full right-0 z-50 mb-1.5 w-full max-w-md overflow-hidden rounded-md3-md ${
+            vibe ? 'isolate text-white/90' : 'border shadow-elevation-2 border-dark-onSurfaceVariant/15 bg-dark-surfaceContainerHigh text-dark-onSurface'
           }`}
         >
+          {vibe && <VibeMaterial />}
           <ul className={`max-h-[min(45dvh,19rem)] divide-y overflow-y-auto overscroll-contain ${vibe ? 'divide-white/10' : 'divide-dark-onSurfaceVariant/10'}`}>
             {tasks.map((task) => {
               const expanded = expandedTaskId === task.id

@@ -1,4 +1,5 @@
 import { Briefcase, SquareTerminal } from 'lucide-react'
+import { SegmentedControl } from 'glisse'
 import { useRef, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
@@ -10,15 +11,29 @@ const MODES: Array<{ value: InterfaceMode; icon: typeof SquareTerminal }> = [
 ]
 
 interface ModeToggleProps {
-  /** 紧凑版用于侧栏标题行：只保留文字，省掉一整行高度。 */
+  /** 普通侧栏的紧凑版只显示图标。 */
   compact?: boolean
+  vibe?: boolean
 }
 
 /** 展示模式偏好；两个选项始终可见，方向键与 Tab 遵循单选组约定。 */
-export default function ModeToggle({ compact = false }: ModeToggleProps) {
+export default function ModeToggle({ compact = false, vibe = false }: ModeToggleProps) {
   const { t } = useTranslation()
   const interfaceMode = useSettingsStore((s) => s.interfaceMode)
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  if (vibe) {
+    return (
+      <SegmentedControl
+        aria-label={t('interfaceMode.toggleAria')}
+        items={MODES.map(({ value }) => ({ value, label: t(`interfaceMode.${value}`) }))}
+        value={interfaceMode}
+        onValueChange={(value) => {
+          if (value === 'coding' || value === 'general') useSettingsStore.getState().updateSettings({ interfaceMode: value })
+        }}
+      />
+    )
+  }
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const nextIndex = event.key === 'ArrowRight' || event.key === 'ArrowDown'
