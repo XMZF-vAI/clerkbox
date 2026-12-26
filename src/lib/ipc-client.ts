@@ -771,6 +771,16 @@ agentBrowserEnsurePanel: (sessionId?: string): Promise<boolean> =>
   searchMemoryFiles: (workingDir: string, query?: string, type?: string): Promise<MemoryEntry[]> =>
     isElectron ? window.clerkbox.searchMemoryFiles(workingDir, query, type) : webInvoke('searchMemoryFiles', [workingDir, query, type]),
 
+  // Projects
+  projectList: (): Promise<import('../types/project').ClerkBoxProject[]> => isElectron ? window.clerkbox.projectList() : webInvoke('projectList'),
+  projectListSummaries: (): Promise<import('../types/project').ProjectSummary[]> => isElectron ? window.clerkbox.projectListSummaries() : webInvoke('projectListSummaries'),
+  projectSave: (input: import('../types/project').ProjectSaveInput): Promise<import('../types/project').ProjectSaveResult> => isElectron ? window.clerkbox.projectSave(input) : webInvoke('projectSave', [input]),
+  projectDelete: (id: string): Promise<{ ok: boolean; error?: string; project?: import('../types/project').ClerkBoxProject }> => isElectron ? window.clerkbox.projectDelete(id) : webInvoke('projectDelete', [id]),
+  projectRestore: (id: string): Promise<{ ok: boolean; error?: string; project?: import('../types/project').ClerkBoxProject }> => isElectron ? window.clerkbox.projectRestore(id) : webInvoke('projectRestore', [id]),
+  projectReorder: (orderedIds: string[]): Promise<{ ok: boolean }> => isElectron ? window.clerkbox.projectReorder(orderedIds) : webInvoke('projectReorder', [orderedIds]),
+  projectMoveSession: (sessionId: string, projectId: string | null): Promise<{ ok: boolean; error?: string }> => isElectron ? window.clerkbox.projectMoveSession(sessionId, projectId) : webInvoke('projectMoveSession', [sessionId, projectId]),
+  projectPurgeData: (input: import('../types/project').ProjectPurgeDataInput): Promise<import('../types/project').ProjectPurgeDataResult> => isElectron ? window.clerkbox.projectPurgeData(input) : webInvoke('projectPurgeData', [input]),
+
   // Database
   dbCreateSession: (row: SessionRow): Promise<void> =>
     isElectron ? window.clerkbox.dbCreateSession(row) : webInvoke('dbCreateSession', [row]),

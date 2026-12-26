@@ -32,6 +32,8 @@ import { buildPermissionPreview, formatPermissionAuditContent, type PermissionDe
 import i18n from '../src/i18n'
 import { approveManagedWorkflow, createManagedWorkflowHost, makeId, runReactLoop } from '../src/agent-core/loop'
 import { SessionContextStore, abortSessionSubagents, abortSubagentLocal, steerSubagentLocal } from '../src/agent-core/session-context'
+import { getProjectService } from './project-store'
+import { resolveSessionProjectContext } from '../src/lib/project-model'
 import { createSeqCounter } from '../src/agent-core/protocol'
 import type { AgentCommand, AgentCommandResult, AgentEvent, AgentSnapshot } from '../src/agent-core/protocol'
 import type { AgentPermissionRequest, AgentPorts, AgentSettings, PermissionApproval } from '../src/agent-core/ports'
@@ -384,6 +386,7 @@ export class AgentSessionManager {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       harnessMode: normalizeHarnessMode(row.harness_mode),
+      projectId: row.project_id ?? null,
       workingDir: row.working_dir || undefined,
       defaultWorkDir: row.default_work_dir || AgentSessionManager.backfillDefaultWorkDir(row),
     }
@@ -1297,7 +1300,15 @@ export class AgentSessionManager {
           skillReminder: undefined,
         }
       }
-      ctx.requestWorkingDir = session?.workingDir
+      const project = await getProjectService()?.getProject(session?.projectId) ?? null
+      const resolvedProject = resolveSessionProjectContext(project, session ?? {})
+      ctx.requestWorkingDir = resolvedProject.workingDir || session?.defaultWorkDir
+      ctx.requestAdditionalDirectories = resolvedProject.additionalDirectories
+      if (session && !session.workingDir && resolvedProject.workingDir) {
+        // 首次运行即把解析出的 cwd 固化到会话行：之后即使项目改主目录，会话 cwd 也不漂移
+        session.workingDir = resolvedProject.workingDir
+        this.trackWrite(s, this.store.createSession({ id: sessionId, working_dir: resolvedProject.workingDir } as never), 'bindWorkingDir')
+      }
       ctx.activeTaskMode = cmd.taskMode ?? null
       if (cmd.goal) s.goal = cmd.goal as unknown as Record<string, unknown>
       if (cmd.todos) s.todos = cmd.todos
@@ -1374,6 +1385,7 @@ export class AgentSessionManager {
       this.emit(s, { type: 'notify', sessionId, kind: 'error', message: msg.slice(0, 200) })
     } finally {
       ctx.requestWorkingDir = undefined
+      ctx.requestAdditionalDirectories = undefined
       ctx.activeTaskMode = null
       s.run = undefined
       s.status = 'idle'

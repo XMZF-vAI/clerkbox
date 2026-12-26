@@ -17,7 +17,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { isWebUIMode } from '../../lib/ipc-client'
-import { useWorkbench, useWorkbenchStore, type WorkbenchTabKind } from '../../stores/workbench-store'
+import { DEFAULT_WORKBENCH_WIDTH, MAX_WORKBENCH_WIDTH, MIN_WORKBENCH_WIDTH, useWorkbench, useWorkbenchStore, type WorkbenchTabKind } from '../../stores/workbench-store'
 import { useChatStore } from '../../stores/chat-store'
 import { useSettingsStore } from '../../stores/settings-store'
 import { getRemoteBootstrap, isCloudRemoteMode } from '../../remote/browser'
@@ -178,9 +178,11 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
       setWidth(window.innerWidth - e.clientX)
     }
     const onUp = () => setDragging(false)
+    document.body.style.userSelect = 'none'
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
     return () => {
+      document.body.style.userSelect = ''
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -263,9 +265,12 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
       {/* 左缘拖拽把手（桌面端） */}
       <div
         onMouseDown={(event) => { event.preventDefault(); setDragging(true) }}
+        onDoubleClick={() => setWidth(DEFAULT_WORKBENCH_WIDTH)}
         role="separator"
         aria-orientation="vertical"
         aria-valuenow={width}
+        aria-valuemin={MIN_WORKBENCH_WIDTH}
+        aria-valuemax={MAX_WORKBENCH_WIDTH}
         tabIndex={visible && !suspended ? 0 : -1}
         onKeyDown={(event) => {
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
@@ -273,9 +278,9 @@ export default function WorkbenchPanel({ vibe, suspended = false }: { vibe?: boo
           setWidth(width + (event.key === 'ArrowLeft' ? 32 : -32))
         }}
         className={`workbench-resizer absolute inset-y-0 left-0 z-20 hidden w-1.5 cursor-col-resize items-stretch md:flex ${
-          dragging ? 'bg-md-primary/40' : 'hover:bg-md-primary/25'
+          dragging ? 'bg-md-primary/60' : 'hover:bg-md-primary/40'
         } transition-colors`}
-        title={t('workbench.resizeHandleAria')}
+        title={t('sidebar.resizeAria')}
         aria-label={t('workbench.resizeHandleAria')}
         data-testid="workbench-resizer"
       />

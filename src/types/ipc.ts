@@ -17,6 +17,14 @@ import type {
 } from '../lib/git-worktree'
 import type { DocumentToolActionResult, DocumentToolInfo } from './document-tools'
 import type { WorkspaceTarget, WorkspaceTargetInfo } from './workspace-target'
+import type {
+  ClerkBoxProject,
+  ProjectPurgeDataInput,
+  ProjectPurgeDataResult,
+  ProjectSaveInput,
+  ProjectSaveResult,
+  ProjectSummary,
+} from './project'
 /**
  * IM 机器人的跨进程类型与主进程共用一份定义（该模块只依赖 zod，且这里全是 type import，
  * 编译后即被擦除，不会把主进程代码或 zod 打进渲染层包）。
@@ -59,6 +67,8 @@ export interface SessionRow {
   title: string
   created_at: number
   updated_at: number
+  /** 归属项目 id（项目制）；null/缺省 = 未归类任务 */
+  project_id?: string | null
   /** 用户为本会话选择的工作目录（未选择时缺省） */
   working_dir?: string | null
   /** 会话创建时自动生成的默认工作目录（回填用） */
@@ -586,6 +596,14 @@ export type VoiceRecognitionLanguage = 'zh' | 'en'
 
 export interface ClerkBoxAPI {
   knowledge: import('./knowledge').KnowledgeAPI
+  projectList: () => Promise<ClerkBoxProject[]>
+  projectListSummaries: () => Promise<ProjectSummary[]>
+  projectSave: (input: ProjectSaveInput) => Promise<ProjectSaveResult>
+  projectDelete: (id: string) => Promise<{ ok: boolean; error?: string; project?: ClerkBoxProject }>
+  projectRestore: (id: string) => Promise<{ ok: boolean; error?: string; project?: ClerkBoxProject }>
+  projectReorder: (orderedIds: string[]) => Promise<{ ok: boolean }>
+  projectMoveSession: (sessionId: string, projectId: string | null) => Promise<{ ok: boolean; error?: string }>
+  projectPurgeData: (input: ProjectPurgeDataInput) => Promise<ProjectPurgeDataResult>
   selectFolder: () => Promise<string | null>
   selectImageFile: () => Promise<string | null>
   selectChatFiles: () => Promise<string[] | null>

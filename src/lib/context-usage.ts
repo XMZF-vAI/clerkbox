@@ -3,8 +3,22 @@
  * 按内容类型细分当前会话消息的 token 占用估算。
  * 分类口径与 estimateTokensForMessages / compact.ts 的估算启发式保持一致。
  */
-import type { Message } from '../types/agent'
+import type { AppSettings, Message } from '../types/agent'
 import { estimateTokensForText } from './token-estimate'
+
+export const DEFAULT_MAX_INPUT_TOKENS = 200_000
+
+/** 用量面板、截断和自动压缩共用同一份输入预算。 */
+export function resolveInputBudget(settings: Pick<AppSettings, 'providers' | 'activeProviderId' | 'activeModelId'> & { maxInputTokens?: number }): number {
+  const model = settings.providers
+    .find((p) => p.id === settings.activeProviderId)
+    ?.models.find((m) => m.id === settings.activeModelId)
+  return model?.maxInputTokens ?? settings.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS
+}
+
+export function getAutoCompactThreshold(budget: number): number {
+  return Math.max(budget - 20_000, Math.floor(budget * 0.8))
+}
 
 /** 图片附件的固定 token 估算（与 compact.ts 的 IMAGE_TOKEN_ESTIMATE 一致） */
 const IMAGE_TOKEN_ESTIMATE = 1000
@@ -19,7 +33,7 @@ export interface ContextCategory {
 export interface ContextUsageInfo {
   /** 当前上下文总 token（优先取最近一次 API prompt_tokens，无则用估算值） */
   total: number
-  /** 上下文预算（激活模型 maxInputTokens ?? 全局 ?? 184K） */
+  /** 上下文预算（优先使用激活模型的输入预算） */
   budget: number
   /** 自动压缩触发阈值 */
   autoCompactThreshold: number
@@ -118,7 +132,7 @@ export function computeContextUsage(
   budget: number,
   systemPromptTokens: number
 ): ContextUsageInfo {
-  const autoCompactThreshold = Math.max(budget - 20000, Math.floor(budget * 0.8))
+  const autoCompactThreshold = getAutoCompactThreshold(budget)
   // 只统计 API 实际发送的消息子集（压缩后旧历史不计入）
   const apiMessages = getApiVisibleMessages(messages)
   const raw = computeRawBreakdown(apiMessages, systemPromptTokens)

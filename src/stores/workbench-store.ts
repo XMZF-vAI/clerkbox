@@ -4,6 +4,7 @@ import { persist } from 'zustand/middleware'
 import { useShallow } from 'zustand/react/shallow'
 import { useAgentRunsStore } from './agent-runs-store'
 import { useChatStore } from './chat-store'
+import { useUIStore } from './ui-store'
 import { ipc } from '../lib/ipc-client'
 
 /** 右侧工作台面板种类。git 仅编程模式提供入口 */
@@ -41,17 +42,34 @@ export function sideChatTabId(sideSessionId: string): string {
   return `side-chat:${sideSessionId}`
 }
 
-const MIN_WIDTH = 300
-const MAX_WIDTH = 760
+export const MIN_WORKBENCH_WIDTH = 300
+export const MAX_WORKBENCH_WIDTH = 760
+export const DEFAULT_WORKBENCH_WIDTH = 460
+export const MAIN_CHAT_MIN_WIDTH = 400
+
+const COLLAPSED_SIDEBAR_WIDTH = 56
 
 /** 呼吸图标的滑动窗口：每条浏览器命令把截止时间推后这么多毫秒。
  *  用窗口而不是布尔 busy 态 —— 一次长任务里命令密集，busy 态要靠事件配对收尾，
  *  漏一个就永久亮着；窗口则天然自愈。 */
 export const AGENT_BROWSER_OPERATION_WINDOW_MS = 5_000
 
-export function clampWorkbenchWidth(w: number): number {
-  const max = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.floor(window.innerWidth * 0.7)))
-  return Math.min(max, Math.max(MIN_WIDTH, Math.round(w)))
+export function clampWorkbenchWidth(w: number, viewportWidth?: number, leftWidth?: number): number {
+  const vw = viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1280)
+  let left = leftWidth
+  if (left === undefined) {
+    if (typeof window !== 'undefined') {
+      const ui = useUIStore.getState()
+      left = ui.sidebarCollapsed ? COLLAPSED_SIDEBAR_WIDTH : ui.sidebarWidth
+    } else {
+      left = 256
+    }
+  }
+  const ratioMax = Math.floor(vw * 0.7)
+  const chatSafeMax = Math.floor(vw - left - MAIN_CHAT_MIN_WIDTH)
+  const max = Math.max(MIN_WORKBENCH_WIDTH, Math.min(MAX_WORKBENCH_WIDTH, ratioMax, chatSafeMax))
+  if (!Number.isFinite(w)) return DEFAULT_WORKBENCH_WIDTH
+  return Math.min(max, Math.max(MIN_WORKBENCH_WIDTH, Math.round(w)))
 }
 
 /**
@@ -174,7 +192,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       return {
         ...emptyWorkbenchSlice(),
-        width: 460,
+        width: DEFAULT_WORKBENCH_WIDTH,
         slices: {},
         boundSessionId: null,
 

@@ -2,10 +2,13 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { AppSettings, ApiCompat, CustomModel, ModelProvider, ProviderModel } from '../types/agent'
 import { normalizeEffort } from '../types/agent'
+import { DEFAULT_MAX_INPUT_TOKENS, resolveInputBudget } from '../lib/context-usage'
+import { migrateJouleInputBudget } from '../lib/joule-models'
 import { guessApiCompat, guessPresetByBaseUrl, fallbackNameFromBaseUrl, isUsableCustomProvider } from '../lib/provider-catalog'
 import { ipc } from '../lib/ipc-client'
 import { sharedStorage } from '../lib/shared-storage'
 import { sanitizeShortcutOverrides } from '../lib/shortcuts'
+import { normalizeResponseDetail, DEFAULT_RESPONSE_DETAIL } from '../lib/response-detail'
 import { isCloudRemoteMode } from '../remote/browser'
 import {
   upsertPermissionRule as upsertRule,
@@ -22,8 +25,8 @@ interface SettingsState extends AppSettings {
   lastCustomModel?: ModelSelection
   showSettings: boolean
   /** 一次性 transient 标记：侧边栏账户入口等点击后，SettingsPage 挂载时定位到指定 tab（不持久化，消费即清空） */
-  pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent'
-  updateSettings: (partial: Partial<AppSettings & { showSettings?: boolean; pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent' }>) => void
+  pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent' | 'projects'
+  updateSettings: (partial: Partial<AppSettings & { showSettings?: boolean; pendingSettingsTab?: 'account' | 'mcp' | 'api' | 'agent' | 'projects' }>) => void
   resetSettings: () => void
   /** 添加/更新提供商 */
   upsertProvider: (provider: ModelProvider) => void
@@ -47,7 +50,7 @@ const defaultSettings: AppSettings = {
   baseUrl: '',
   model: '',
   temperature: 0.7,
-  maxInputTokens: 184000,
+  maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
   maxTokens: 16000,
   theme: 'dark',
   appFont: 'default',
@@ -56,6 +59,8 @@ const defaultSettings: AppSettings = {
   customSeedColor: '#F4A7B9',
   language: 'zh-CN',
   interfaceMode: 'coding',
+  generalResponseDetail: 'concise',
+  codingResponseDetail: 'balanced',
   sendShortcut: 'enter',
   expandReasoningByDefault: false,
   showExecutionMascot: true,
@@ -293,14 +298,23 @@ export const useSettingsStore = create<SettingsState>()(
           })),
         }
       },
-      // 旧版本没有 maxInputTokens 时补默认，避免 undefined 贯穿运行时
       merge: (persisted, current) => {
         const { permissionMode: _legacyMode, ...p } = (persisted ?? {}) as Partial<AppSettings & Pick<SettingsState, 'lastCustomModel'>> & { permissionMode?: string }
+        // 离线启动也立即迁移旧默认。显式模型参数优先于旧的全局派生值。
+        const providers = (p.providers ?? current.providers).map((provider) => provider.id === 'joule'
+          ? { ...provider, models: provider.models.map(migrateJouleInputBudget) }
+          : provider)
         return {
           ...current,
           ...p,
+          providers,
           lastCustomModel: p.lastCustomModel,
-          maxInputTokens: p.maxInputTokens ?? defaultSettings.maxInputTokens,
+          maxInputTokens: resolveInputBudget({
+            providers,
+            activeProviderId: p.activeProviderId,
+            activeModelId: p.activeModelId,
+            maxInputTokens: p.maxInputTokens === 184_000 ? undefined : p.maxInputTokens,
+          }),
           maxTokens: p.maxTokens ?? defaultSettings.maxTokens,
           temperature: p.temperature ?? defaultSettings.temperature,
           // 迁移：旧版 permissionMode（craft/ask/plan）没有对应新审批档位时，
@@ -310,6 +324,8 @@ export const useSettingsStore = create<SettingsState>()(
           appFont: p.appFont ?? defaultSettings.appFont,
           // 旧版本没有界面模式字段，回落编程模式
           interfaceMode: p.interfaceMode ?? defaultSettings.interfaceMode,
+          generalResponseDetail: normalizeResponseDetail(p.generalResponseDetail, DEFAULT_RESPONSE_DETAIL.general),
+          codingResponseDetail: normalizeResponseDetail(p.codingResponseDetail, DEFAULT_RESPONSE_DETAIL.coding),
           sendShortcut: p.sendShortcut === 'modifier-enter' ? 'modifier-enter' : defaultSettings.sendShortcut,
           expandReasoningByDefault: p.expandReasoningByDefault === true,
           showExecutionMascot: p.showExecutionMascot !== false,
@@ -516,6 +532,9 @@ function agentSettingsSnapshot(state: ReturnType<typeof useSettingsStore.getStat
     claudeMdCompat: state.claudeMdCompat,
     browserUseEnabled: state.browserUseEnabled,
     computerUseEnabled: state.computerUseEnabled,
+    interfaceMode: state.interfaceMode,
+    generalResponseDetail: state.generalResponseDetail,
+    codingResponseDetail: state.codingResponseDetail,
   }
 }
 

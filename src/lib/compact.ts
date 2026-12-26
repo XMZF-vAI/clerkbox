@@ -2,17 +2,18 @@ import type { ApiCompat, Message, AppSettings, CompactMetadata, CompactionResult
 import { estimateTokensForText, truncateTextToTokens } from './token-estimate'
 import { buildRequestBody, extractText } from './api-adapters'
 import { postJson } from './api-transport'
+import { DEFAULT_MAX_INPUT_TOKENS, getAutoCompactThreshold } from './context-usage'
 
 // ── 上下文压缩常量 ──
 
-// 有效上下文窗口（默认输入 184K）
-export const EFFECTIVE_CONTEXT_WINDOW = 184_000
+// 默认输入预算以及对应的自动压缩、警告阈值
+export const EFFECTIVE_CONTEXT_WINDOW = DEFAULT_MAX_INPUT_TOKENS
 
 // 自动压缩阈值（effective window − 20K buffer）
-export const AUTO_COMPACT_THRESHOLD = 164_000
+export const AUTO_COMPACT_THRESHOLD = getAutoCompactThreshold(EFFECTIVE_CONTEXT_WINDOW)
 
 // 警告阈值（threshold − 10K）
-export const WARNING_THRESHOLD = 154_000
+export const WARNING_THRESHOLD = AUTO_COMPACT_THRESHOLD - 10_000
 
 // 压缩时保留的最近消息数（约 2-3 个完整对话轮次）
 export const KEEP_RECENT_COUNT = 6

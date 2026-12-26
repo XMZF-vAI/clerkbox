@@ -11,6 +11,9 @@ import { useSettingsStore } from '../stores/settings-store'
 import { useChatStore, getSessionAbortController, setSessionAbortController, prepareCloudSession, type QueuedMessageItem } from '../stores/chat-store'
 import { useTokenUsageStore } from '../stores/token-usage-store'
 import { useSkillsStore } from '../stores/skills-store'
+import { findSessionProject, useProjectStore } from '../stores/project-store'
+import { resolveSessionProjectContext } from '../lib/project-model'
+import type { SessionContext } from '../agent-core/session-context'
 import { toolRegistry } from '../lib/tool-registry'
 import { runSessionHook, runSessionHookBeforeTool, startRendererHookSession } from '../lib/session-hook-emit'
 import { ipc, isWebUIMode } from '../lib/ipc-client'
@@ -67,7 +70,7 @@ function hostRejectionText(error?: string): string {
 /** 会话级 Agent 能力注册表：供 TitleBar 等 hook 外部组件调用当前会话的手动压缩 / 用量统计 */
 export interface SessionAgentEntry {
   manualCompact: (instructions?: string) => Promise<boolean>
-  getUsage: (messages: Message[]) => ContextUsageInfo
+  getUsage: (messages: Message[], budget: number) => ContextUsageInfo
   listWorkflows: () => Promise<WorkflowManagementList>
   manageWorkflow: (operation: WorkflowManagementOperation) => Promise<WorkflowManagementResult>
   getSettings: () => AgentSettings
@@ -176,6 +179,9 @@ export function useAgent(sessionId: string) {
     claudeMdCompat: s.claudeMdCompat,
     browserUseEnabled: s.browserUseEnabled,
     computerUseEnabled: s.computerUseEnabled,
+    interfaceMode: s.interfaceMode,
+    generalResponseDetail: s.generalResponseDetail,
+    codingResponseDetail: s.codingResponseDetail,
   })))
   // store 动作是稳定引用，逐个 selector 订阅：避免整店订阅导致聊天流式期间
   // （chat-store 每 ~50ms 变更一次）本 hook 及挂载它的 ChatPage 整树重渲染。
@@ -468,7 +474,7 @@ export function useAgent(sessionId: string) {
       setSessionAbortController(sessionId, controller)
       const ctx = sessionContexts.get(sessionId)
       const currentSession = useChatStore.getState().sessions.find((s) => s.id === sessionId)
-      ctx.requestWorkingDir = currentSession?.workingDir || currentSession?.defaultWorkDir || ''
+      applySessionProjectRunContext(ctx, currentSession, sessionId)
       // 供电脑操控浮层的副标题显示「哪个对话在动手」
       ctx.sessionTitle = currentSession?.title
       // 记录本次运行的任务工作流模式（/spec /plan /goal；工具权限检查与提示词注入都会读取）。
@@ -569,6 +575,7 @@ export function useAgent(sessionId: string) {
           notifyIfNotViewing(sessionId, 'error', msg.slice(0, 200))
         } finally {
           ctx.requestWorkingDir = undefined
+          ctx.requestAdditionalDirectories = undefined
           ctx.activeTaskMode = null
           if (getSessionAbortController(sessionId) === controller) {
             setSessionAbortController(sessionId, null)
@@ -809,11 +816,7 @@ export function useAgent(sessionId: string) {
    *  总量与自动压缩判定同源（tokenTracker.getTokenCount），预算与阈值口径同 reactLoop 的 autoCompactThreshold。
    *  注意：先过滤为 API 实际发送的消息子集，压缩后旧历史不计入总量/细分。 */
   const getContextUsage = useCallback(
-    (messages: Message[]): ContextUsageInfo => {
-      const budget = settings.providers
-        .find((p) => p.id === settings.activeProviderId)
-        ?.models.find((x) => x.id === settings.activeModelId)?.maxInputTokens
-        ?? settings.maxInputTokens ?? 184000
+    (messages: Message[], budget: number): ContextUsageInfo => {
       // API 实际发送的消息子集（摘要 + 边界之后的消息）
       const apiMessages = getApiVisibleMessages(messages)
       // 空会话（无可发送消息）强制为 0：残留 lastUsage 会让空会话的指示器
@@ -822,7 +825,7 @@ export function useAgent(sessionId: string) {
       const total = apiMessages.length === 0 ? 0 : ctx.tokenTracker.getTokenCount(apiMessages)
       return computeContextUsage(apiMessages, total, budget, estimateTokensForText(SYSTEM_PROMPT))
     },
-    [settings, sessionId]
+    [sessionId]
   )
 
   // 注册到模块级注册表（切换会话/卸载时清理），供 TitleBar 的上下文用量面板调用
@@ -894,7 +897,7 @@ export function useAgent(sessionId: string) {
 
     const controller = new AbortController()
     setSessionAbortController(sessionId, controller)
-    ctx.requestWorkingDir = currentSession.workingDir || currentSession.defaultWorkDir || ''
+    applySessionProjectRunContext(ctx, currentSession, sessionId)
     ctx.sessionTitle = currentSession.title
     ctx.activeTaskMode = null
     setStreaming(true, sessionId)
@@ -907,6 +910,7 @@ export function useAgent(sessionId: string) {
       // 唤醒轮失败不打扰用户：通知留在队列，随下一条用户消息注入
     } finally {
       ctx.requestWorkingDir = undefined
+      ctx.requestAdditionalDirectories = undefined
       ctx.activeTaskMode = null
       if (getSessionAbortController(sessionId) === controller) setSessionAbortController(sessionId, null)
       useChatStore.getState().setStreaming(false, sessionId)
@@ -1015,4 +1019,23 @@ export function useAgent(sessionId: string) {
   }, [sessionId])
 
   return { sendMessage, abort, manualCompact, isCompacting, isStopping, error, sendQueuedNow, requestQueuedFlush: scheduleQueuedFlush }
+}
+
+/** 把会话所属项目的绑定 cwd 与其他源目录登记到本次运行的 SessionContext */
+function applySessionProjectRunContext(ctx: SessionContext, session: import('../types/agent').Session | undefined, sessionId: string): void {
+  void useProjectStore.getState().init().then(() => {
+    const project = findSessionProject(session?.projectId)
+    if (!project || ctx.requestWorkingDir === undefined) return
+    const resolved = resolveSessionProjectContext(project, session ?? {})
+    if (resolved.additionalDirectories.length > 0) ctx.requestAdditionalDirectories = resolved.additionalDirectories
+  }).catch(() => undefined)
+  const project = findSessionProject(session?.projectId)
+  const resolved = resolveSessionProjectContext(project, session ?? {})
+  ctx.requestWorkingDir = resolved.workingDir || session?.defaultWorkDir || ''
+  ctx.requestAdditionalDirectories = resolved.additionalDirectories
+  if (session && !session.workingDir && resolved.workingDir) {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((s) => (s.id === sessionId ? { ...s, workingDir: resolved.workingDir } : s)),
+    }))
+  }
 }

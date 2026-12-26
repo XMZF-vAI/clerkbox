@@ -1,7 +1,6 @@
-import { Minus, Square, X, Sparkles, Copy, PanelLeft, PanelRight, FolderOpen } from 'lucide-react'
+import { Minus, Square, X, Copy, PanelLeft, PanelRight, FolderOpen } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useVibeStore } from '../../stores/vibe-store'
 import { useWorkbench } from '../../stores/workbench-store'
 import ContextUsageIndicator from '../chat/ContextUsageIndicator'
 import JouleQuotaButton from '../joule/JouleQuotaButton'
@@ -19,8 +18,6 @@ interface TitleBarProps {
 export default function TitleBar({ onToggleSidebar, sidebarVisible }: TitleBarProps) {
   const { t } = useTranslation()
   const cloudRemote = isCloudRemoteMode()
-  const vibeMode = useVibeStore((s) => s.isVibeMode)
-  const toggleVibeMode = useVibeStore((s) => s.toggleVibeMode)
   const sessionTitle = useChatStore((s) => s.sessions.find((session) => session.id === s.activeSessionId)?.title)
   const workingDir = useChatStore((s) => {
     const session = s.sessions.find((item) => item.id === s.activeSessionId)
@@ -76,20 +73,6 @@ export default function TitleBar({ onToggleSidebar, sidebarVisible }: TitleBarPr
 
       <div className="flex shrink-0 items-center gap-1 max-md:gap-0" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
         {!cloudRemote && <div className="mr-1 hidden md:block"><UpdateBadge /></div>}
-        <button
-          type="button"
-          onClick={() => toggleVibeMode()}
-          className="md-focus h-8 max-md:h-11 max-md:w-11 flex shrink-0 items-center justify-center gap-1.5 px-2 rounded-md3-sm text-dark-onSurfaceVariant hover:bg-dark-surfaceContainerHigh transition-colors"
-          title={t('titlebar.vibeEnter')}
-          aria-label={t('titlebar.vibeToggleAria')}
-          aria-pressed={vibeMode}
-        >
-          <Sparkles size={15} className="shrink-0" />
-          <span className="hidden lg:inline text-ui-xs font-medium whitespace-nowrap">
-            {t('titlebar.vibeCompact')}
-          </span>
-        </button>
-
         {/* Context usage indicator：环形用量 + 统计面板（含手动压缩入口） */}
         <ContextUsageIndicator />
 

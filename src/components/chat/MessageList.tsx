@@ -301,6 +301,13 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
   const contentWidthChangingUntilRef = useRef(0)
   // 用户上翻后置 true：配合 isStreaming 控制悬浮「回到底部」按钮的显隐
   const [awayFromBottom, setAwayFromBottom] = useState(scrollPlan.kind !== 'bottom')
+  // 流式分片可能连续触发同步渲染。用 ref 先判定跟随权是否变化，
+  // 避免每次提交后都向 React 排入一次相同的状态更新。
+  const updateFollowing = useCallback((following: boolean) => {
+    if (followingRef.current === following) return
+    followingRef.current = following
+    setAwayFromBottom(!following)
+  }, [])
   const [virtualized, setVirtualized] = useState(() => turns.length >= VIRTUALIZE_MIN_TURNS)
 
   // 测高缓存：turnId 键的组件实例内持久缓存。MessageList 按 sessionId remount，会话天然隔离。
@@ -410,8 +417,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       }
       clearMessageFocus()
       // 定位是显式阅读动作：交出跟随权，否则下一帧流式/贴底逻辑会把视口拽回底部
-      followingRef.current = false
-      setAwayFromBottom(true)
+      updateFollowing(false)
       programmaticUntilRef.current = Date.now() + 400
       el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top
     }
@@ -425,7 +431,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       cancelAnimationFrame(raf)
       unsubscribe()
     }
-  }, [sessionId, turns, virtualizer])
+  }, [sessionId, turns, virtualizer, updateFollowing])
 
   // 测高补偿裁决：following 中 / 恢复期 / 宽度重排窗内一律不补偿（贴底与补偿互不打架）；
   // 其余沿用「整行在视口上方才补偿」的口径，防止下方行长高把视口往下拽。
@@ -512,10 +518,9 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
         programmaticScrollActive: withinWindow(programmaticUntilRef.current),
         withinLayoutGuardWindow: withinWindow(guardUntilRef.current),
       })
-      followingRef.current = resolveFollowingAfterScroll({ following: followingRef.current, atBottom, source })
+      updateFollowing(resolveFollowingAfterScroll({ following: followingRef.current, atBottom, source }))
       // 写后记账：下一次内容 commit 的对账以本次事件落点为基准
       lastObservedScrollTopRef.current = el.scrollTop
-      setAwayFromBottom(!followingRef.current)
       // 锚点要读每一行的真实矩形（querySelectorAll + 每行一次 getBoundingClientRect），
       // 挂在每个 scroll 事件上等于每帧强制重排一次。改成滚动停住后补锚点，
       // 其间只刷新便宜的 scrollTop / 贴底标记，卸载时拿这份近似值记忆。
@@ -533,7 +538,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       if (settleTimer) clearTimeout(settleTimer)
       if (sessionId && memoryRef.current) rememberSessionScroll(sessionId, memoryRef.current)
     }
-  }, [sessionId, readUserIntent])
+  }, [sessionId, readUserIntent, updateFollowing])
 
   // 滚动落位在布局阶段写入：浏览器绘制前就位，长会话首帧不会先画顶部再跳底。
   const restoredRef = useRef(false)
@@ -544,13 +549,12 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
     restoredRef.current = true
     applyInitialScroll(el, scrollPlan, sizesRef.current)
     const distance = distanceToBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight)
-    followingRef.current = isNearBottomDistance(distance)
+    updateFollowing(isNearBottomDistance(distance))
     lastObservedScrollTopRef.current = el.scrollTop
     // 初始落位与首帧测量都在保护窗内：它们产生的 scroll / 测高不夺走跟随权、不触发补偿
     guardUntilRef.current = Date.now() + LAYOUT_GUARD_MS
     suppressAdjustUntilRef.current = guardUntilRef.current
-    setAwayFromBottom(!followingRef.current)
-  }, [scrollPlan])
+  }, [scrollPlan, updateFollowing])
 
   const scrollToEnd = useCallback((behavior: 'instant' | 'smooth') => {
     // live tail 拆分后虚拟行不含流式尾行，scrollToIndex(count-1) 不再等价于真贴底；
@@ -571,8 +575,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       lastObservedScrollTop: lastObservedScrollTopRef.current,
       userScrollIntent: readUserIntent(),
     })
-    followingRef.current = following
-    setAwayFromBottom(!following)
+    updateFollowing(following)
     if (anchorActionAfterContentChange(following) !== 'stickToBottom') {
       // 已解除跟随：撤掉还在排队中的贴底帧，避免旧意图把用户拽回去
       if (scrollRafRef.current !== null) {
@@ -592,7 +595,7 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
       const elNow = scrollRef.current
       if (elNow) lastObservedScrollTopRef.current = elNow.scrollTop
     })
-  }, [messages, isStreaming, readUserIntent])
+  }, [messages, isStreaming, readUserIntent, updateFollowing])
 
   // 达到阈值后只在粘底时切入虚拟化：上翻阅读历史时切换布局会让整列按估算重排、视口跳位。
   useEffect(() => {
@@ -601,13 +604,16 @@ export default function MessageList({ messages, isStreaming, sessionId, vibe, on
   }, [virtualized, awayFromBottom, turns.length])
 
   useEffect(() => () => {
-    if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current)
+      // StrictMode 会保留 ref 并重跑 effect，已取消的帧不能阻止后续贴底。
+      scrollRafRef.current = null
+    }
   }, [])
 
   /** 悬浮「回到底部」：滚到底并恢复跟随（随后的 scroll 事件经来源裁决保持跟随） */
   const scrollToBottom = () => {
-    followingRef.current = true
-    setAwayFromBottom(false)
+    updateFollowing(true)
     programmaticUntilRef.current = Date.now() + PROGRAMMATIC_WINDOW_MS
     scrollToEnd('smooth')
   }

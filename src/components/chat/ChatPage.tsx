@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpRight, Loader2, Search, Store } from 'lucide-react'
+import { Loader2, Search } from 'lucide-react'
 import { useChatStore, getSessionAbortController } from '../../stores/chat-store'
+import { useProjectStore } from '../../stores/project-store'
 import { useAgent } from '../../hooks/use-agent'
 import { useSkillsStore } from '../../stores/skills-store'
 import { useSettingsStore } from '../../stores/settings-store'
@@ -39,10 +40,6 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
   const interfaceMode = useSettingsStore((s) => s.interfaceMode)
   const cloudRemote = isCloudRemoteMode()
   const modelConfigured = useSettingsStore((s) => !!s.model.trim() && (cloudRemote || !!s.baseUrl.trim()))
-  const modelLabel = useSettingsStore((s) => {
-    const provider = s.providers.find((item) => item.id === s.activeProviderId)
-    return provider?.models.find((item) => item.id === s.activeModelId)?.label || s.model
-  })
   const initialized = useChatStore((s) => s.initialized)
   const loadFromDb = useChatStore((s) => s.loadFromDb)
   const sessionId = activeSessionId || ''
@@ -50,6 +47,7 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
 
   useEffect(() => {
     if (!initialized) {
+      void useProjectStore.getState().init().then(() => useChatStore.getState().syncFromDb()).catch(() => undefined)
       loadFromDb()
     }
   }, [initialized, loadFromDb])
@@ -61,15 +59,17 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
     const timer = setInterval(() => {
       if (cloudRemote && getRemoteConnection().state !== 'connected') return
       void syncFromDb()
+      void useProjectStore.getState().refresh()
     }, 3000)
     return () => clearInterval(timer)
   }, [initialized, syncFromDb, cloudRemote])
 
+  const activeSessionExists = useChatStore((s) => s.sessions.some((session) => session.id === s.activeSessionId))
   useEffect(() => {
-    if (initialized && !activeSessionId) {
+    if (initialized && !activeSessionExists) {
       createSession()
     }
-  }, [initialized, activeSessionId, createSession])
+  }, [initialized, activeSessionExists, createSession])
 
   // Safety: 应用启动时清理上次崩溃遗留的 streaming 状态（全部清空，重启后无 ReAct 循环在跑）
   useEffect(() => {
@@ -214,27 +214,6 @@ export default function ChatPage({ vibe = false }: ChatPageProps) {
                   vibe={vibe}
                   showMascot={false}
                 />
-              {!vibe && (
-                <>
-                  <div className="mt-5 flex flex-wrap gap-3">
-                    <button type="button" onClick={() => useUIStore.getState().setShowSkillStore(true)} className="md-focus group flex min-w-0 flex-1 basis-64 items-start gap-3 rounded-md3-md border border-dark-onSurfaceVariant/10 bg-dark-surface/60 p-4 text-left hover:bg-dark-surfaceContainer/60 hover:border-dark-onSurfaceVariant/20 transition-colors">
-                      <Store size={17} className="mt-0.5 shrink-0 text-dark-onSurfaceVariant" aria-hidden="true" />
-                      <span className="min-w-0 flex-1"><span className="block text-ui-sm font-medium text-dark-onSurface">{t('shell.browseSkills')}</span><span className="mt-1 block text-ui-xs leading-relaxed text-dark-onSurfaceVariant">{t('shell.browseSkillsDescription')}</span></span>
-                      <ArrowUpRight size={14} className="mt-0.5 shrink-0 text-dark-onSurfaceVariant/40 group-hover:text-dark-onSurfaceVariant" aria-hidden="true" />
-                    </button>
-                    <button type="button" onClick={() => useUIStore.getState().setCommandPaletteOpen(true)} className="md-focus group flex min-w-0 flex-1 basis-64 items-start gap-3 rounded-md3-md border border-dark-onSurfaceVariant/10 bg-dark-surface/60 p-4 text-left hover:bg-dark-surfaceContainer/60 hover:border-dark-onSurfaceVariant/20 transition-colors">
-                      <Search size={17} className="mt-0.5 shrink-0 text-dark-onSurfaceVariant" aria-hidden="true" />
-                      <span className="min-w-0 flex-1"><span className="block text-ui-sm font-medium text-dark-onSurface">{t('shell.viewHistory')}</span><span className="mt-1 block text-ui-xs leading-relaxed text-dark-onSurfaceVariant">{t('shell.viewHistoryDescription')}</span></span>
-                      <ArrowUpRight size={14} className="mt-0.5 shrink-0 text-dark-onSurfaceVariant/40 group-hover:text-dark-onSurfaceVariant" aria-hidden="true" />
-                    </button>
-                  </div>
-                  {modelConfigured && (
-                    <div className="mt-5 truncate text-ui-xs text-dark-onSurfaceVariant/60" title={modelLabel}>
-                      {t('shell.modelConfigured')} · {modelLabel}
-                    </div>
-                  )}
-                </>
-              )}
             </div>
           </div>
         </div>

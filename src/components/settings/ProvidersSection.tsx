@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '../../stores/settings-store'
+import { DEFAULT_MAX_INPUT_TOKENS } from '../../lib/context-usage'
 import {
   PROVIDER_PRESETS, PROVIDER_GROUPS, getPreset, inferThinkingDefaults,
   type ProviderPreset, type ProviderGroup,
@@ -517,10 +518,13 @@ function ProviderCard({ provider, onPickModels }: { provider: ModelProvider; onP
                               min={4096}
                               max={1000000}
                               step={1024}
-                              value={m.maxInputTokens ?? 184000}
+                              value={m.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS}
                               onChange={(e) => {
                                 const val = parseInt(e.target.value, 10)
-                                patchModel({ maxInputTokens: isNaN(val) ? 184000 : Math.min(1000000, Math.max(4096, val)) })
+                                patchModel({
+                                  maxInputTokens: isNaN(val) ? DEFAULT_MAX_INPUT_TOKENS : Math.min(1000000, Math.max(4096, val)),
+                                  ...(provider.id === 'joule' ? { maxInputTokensAuto: isNaN(val) } : {}),
+                                })
                               }}
                               className="w-full px-2 py-1.5 bg-dark-surfaceContainer rounded-md3-xs text-ui-xs border border-dark-onSurfaceVariant/10 md-focus outline-none focus:border-md-primary/40 transition-colors"
                             />

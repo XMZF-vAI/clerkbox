@@ -31,6 +31,7 @@ const SETTING_ENTRIES: SettingEntry[] = [
   { tab: 'agent', target: 'browser-control', labelKey: 'settings.general.browserUseTitle', only: 'electron' },
   { tab: 'agent', target: 'computer-control', labelKey: 'settings.general.computerUseTitle', only: 'electron' },
   { tab: 'agent', target: 'send-shortcut', labelKey: 'settings.conversation.sendShortcut', aliases: 'enter keyboard 快捷键 回车' },
+  { tab: 'agent', target: 'response-detail', labelKey: 'settings.conversation.generalResponseDetail', aliases: 'verbosity detail length concise detailed 简洁 详细 回复长度' },
   { tab: 'agent', target: 'reasoning-display', labelKey: 'settings.conversation.reasoningDisplay', aliases: 'thinking 思考' },
   { tab: 'agent', target: 'execution-mascot', labelKey: 'settings.conversation.executionMascot', aliases: 'box mascot 纸箱 吉祥物' },
   { tab: 'general', target: 'tray', labelKey: 'settings.general.trayTitle', keywordKeys: ['settings.general.trayCloseToTray', 'settings.general.trayCloseToQuit'], only: 'electron' },

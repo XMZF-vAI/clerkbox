@@ -10,8 +10,6 @@ import type { AccountSyncKind, DownloadedMcpConfig, DownloadedModelConfig, RtUse
 interface AccountState {
   loggedIn: boolean
   user?: RtUser
-  /** 同步全局记忆开关（默认开） */
-  syncMemory: boolean
   /** 同步模型配置开关（默认开） */
   syncModels: boolean
   /** 同步 MCP 配置开关（默认开） */
@@ -37,7 +35,6 @@ interface AccountState {
   login: () => Promise<void>
   /** 退出登录（云端数据保留） */
   logout: () => Promise<void>
-  setSyncMemory: (v: boolean) => void
   setSyncModels: (v: boolean) => void
   setSyncMcp: (v: boolean) => void
   setAutoSync: (v: boolean) => void
@@ -57,7 +54,7 @@ const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(
 /** 按开关收集启用的同步项 */
 function enabledKinds(s: AccountState): AccountSyncKind[] {
   const kinds: AccountSyncKind[] = []
-  if (s.syncMemory) kinds.push('memory')
+  // 记忆不参与账号云同步（本机 Markdown 记忆 + 项目级 TencentDB 记忆按本机/项目隔离）
   if (s.syncModels) kinds.push('models')
   if (s.syncMcp) kinds.push('mcp')
   return kinds
@@ -185,7 +182,6 @@ export const useAccountStore = create<AccountState>()(
     (set, get) => ({
       loggedIn: false,
       user: undefined,
-      syncMemory: true,
       syncModels: true,
       syncMcp: true,
       autoSync: false,
@@ -266,7 +262,6 @@ export const useAccountStore = create<AccountState>()(
         set({ loggedIn: false, user: undefined, lastSyncAt: {}, lastError: undefined })
       },
 
-      setSyncMemory: (v) => set({ syncMemory: v }),
       setSyncModels: (v) => set({ syncModels: v }),
       setSyncMcp: (v) => set({ syncMcp: v }),
       setAutoSync: (v) => set({ autoSync: v }),

@@ -36,16 +36,13 @@ const TRACK_LIMIT = 300
 const starts = new Map<string, number>()
 const durations = new Map<string, number>()
 
-function noteStart(id: string): number {
-  const existing = starts.get(id)
-  if (existing !== undefined) return existing
+function noteStart(id: string): void {
+  if (starts.has(id)) return
   if (starts.size >= TRACK_LIMIT) {
     const oldest = starts.keys().next().value
     if (typeof oldest === 'string') starts.delete(oldest)
   }
-  const now = Date.now()
-  starts.set(id, now)
-  return now
+  starts.set(id, Date.now())
 }
 
 function noteEnd(id: string): number {
@@ -79,19 +76,11 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
   const open = manualOpen ?? expandByDefault
   const [duration, setDuration] = useState<number | undefined>(() => durations.get(message.id))
 
-  // 计时：流式开始记起点（重挂续用同一起点），结束算秒数；展开时才每秒补算
+  // 只有完成态显示耗时，流式期间只记起点，重挂时沿用。
   useEffect(() => {
-    if (!active) {
-      if (starts.has(message.id)) setDuration(noteEnd(message.id))
-      return
-    }
-    const start = noteStart(message.id)
-    if (!open) return
-    const tick = () => setDuration(Math.max(1, Math.ceil((Date.now() - start) / 1000)))
-    tick()
-    const timer = setInterval(tick, 1000)
-    return () => clearInterval(timer)
-  }, [active, open, message.id])
+    if (active) noteStart(message.id)
+    else if (starts.has(message.id)) setDuration(noteEnd(message.id))
+  }, [active, message.id])
 
   const toggle = () => {
     const next = !open
@@ -104,12 +93,20 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
     ? active ? resolveStreamingSummary(text) : resolveCompletedSummary(text)
     : null
   const summaryRef = useRef<HTMLSpanElement | null>(null)
-  const [summaryOverflow, setSummaryOverflow] = useState(false)
   useEffect(() => {
     const viewport = summaryRef.current
     if (!viewport || !summary) return
-    viewport.scrollLeft = viewport.scrollWidth
-    setSummaryOverflow(viewport.scrollWidth > viewport.clientWidth + 1)
+    const width = viewport.scrollWidth
+    const overflow = width > viewport.clientWidth + 1
+    viewport.scrollLeft = width
+    // 遮罩只影响当前 DOM，不让每个分片的测量结果再触发 React 更新。
+    if (overflow !== Boolean(viewport.style.maskImage || viewport.style.webkitMaskImage)) {
+      const mask = overflow
+        ? 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)'
+        : ''
+      viewport.style.webkitMaskImage = mask
+      viewport.style.maskImage = mask
+    }
   }, [summary])
 
   // 展开正文吸底：用户离底后暂停跟随，滚回底部恢复（ZCode ReasoningContent 口径）
@@ -158,10 +155,6 @@ export function ReasoningRow({ message, vibe }: { message: Message; vibe?: boole
             <span
               ref={summaryRef}
               className={`min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant/80'}`}
-              style={summaryOverflow ? {
-                WebkitMaskImage: 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)',
-                maskImage: 'linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)',
-              } : undefined}
             >
               {summary}
             </span>

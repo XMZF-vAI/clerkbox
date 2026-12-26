@@ -11,7 +11,16 @@ const h = vi.hoisted(() => ({
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
   useMemo: <T>(factory: () => T) => factory(),
-  useState: <T>(initial: T) => [initial, h.refresh],
+  useState: <T>(initial: T | (() => T)) => {
+    let value = typeof initial === 'function' ? (initial as () => T)() : initial
+    const setValue = (next: T | ((current: T) => T)) => {
+      const updated = typeof next === 'function' ? (next as (current: T) => T)(value) : next
+      if (Object.is(value, updated)) return
+      value = updated
+      h.refresh(updated)
+    }
+    return [value, setValue]
+  },
   useEffect: (effect: () => void | (() => void)) => { h.effects.push(effect) },
 }))
 vi.mock('react-i18next', async (importOriginal) => ({
@@ -131,24 +140,22 @@ describe('真实耗时与低频更新', () => {
     for (const invalid of [null, 0, Number.NaN, 11_000]) expect(formatAgentElapsed(invalid, 10_000)).toBeNull()
   })
 
-  it('每秒刷新且卸载清理，不再每100ms唤醒两份指示器', () => {
+  it('耗时随状态渲染读取，不安装自主更新的计时器', () => {
     vi.useFakeTimers()
     vi.setSystemTime(10_000)
-    AgentStatusIndicator({ messages: [message()], sessionId: 'a', activity: active })
-    const cleanup = h.effects[0]()
-    vi.advanceTimersByTime(999)
+    const element = AgentStatusIndicator({ messages: [message()], sessionId: 'a', activity: active })
+    expect(renderToStaticMarkup(element)).toContain('9s')
+    expect(h.effects).toHaveLength(0)
+    vi.advanceTimersByTime(5_000)
     expect(h.refresh).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(1)
-    expect(h.refresh).toHaveBeenCalledTimes(1)
-    if (cleanup) cleanup()
-    vi.advanceTimersByTime(2_000)
-    expect(h.refresh).toHaveBeenCalledTimes(1)
+    expect(renderToStaticMarkup(AgentStatusIndicator({ messages: [message()], sessionId: 'a', activity: active }))).toContain('14s')
   })
 
   it('没有可靠起点时不建立计时器', () => {
     vi.useFakeTimers()
-    AgentStatusIndicator({ messages: [], sessionId: 'b', activity: active })
-    expect(h.effects[0]()).toBeUndefined()
+    const element = AgentStatusIndicator({ messages: [], sessionId: 'b', activity: active })
+    expect(renderToStaticMarkup(element)).not.toContain('font-mono text-ui-xs')
+    expect(h.effects).toHaveLength(0)
     vi.advanceTimersByTime(5_000)
     expect(h.refresh).not.toHaveBeenCalled()
   })

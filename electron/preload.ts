@@ -55,6 +55,7 @@ import type { JouleLoginResult, JouleStateSnapshot } from '../src/types/joule'
 import type { McpServerConfig, McpServerStatus, McpToolInfo, McpMarketServer } from '../src/types/ipc'
 import type { DocumentToolActionResult, DocumentToolInfo } from '../src/types/document-tools'
 import type { WorkspaceTarget, WorkspaceTargetInfo } from '../src/types/workspace-target'
+import type { ProjectPurgeDataInput, ProjectSaveInput } from '../src/types/project'
 // IM 机器人的跨进程类型：纯 type import，编译后即被擦除，不给沙箱化 preload 引入任何运行时依赖
 import type {
   BindCodeResult,
@@ -69,6 +70,14 @@ import type {
 } from './im-bots/types'
 
 contextBridge.exposeInMainWorld('clerkbox', {
+  projectList: () => ipcRenderer.invoke('projectList'),
+  projectListSummaries: () => ipcRenderer.invoke('projectListSummaries'),
+  projectSave: (input: ProjectSaveInput) => ipcRenderer.invoke('projectSave', input),
+  projectDelete: (id: string) => ipcRenderer.invoke('projectDelete', id),
+  projectRestore: (id: string) => ipcRenderer.invoke('projectRestore', id),
+  projectReorder: (orderedIds: string[]) => ipcRenderer.invoke('projectReorder', orderedIds),
+  projectMoveSession: (sessionId: string, projectId: string | null) => ipcRenderer.invoke('projectMoveSession', sessionId, projectId),
+  projectPurgeData: (input: ProjectPurgeDataInput) => ipcRenderer.invoke('projectPurgeData', input),
   // File system
   selectFolder: (): Promise<string | null> => ipcRenderer.invoke('selectFolder'),
   selectImageFile: (): Promise<string | null> => ipcRenderer.invoke('selectImageFile'),

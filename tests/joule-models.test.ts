@@ -50,16 +50,25 @@ const remoteModel = (over: Partial<JouleModel> = {}): JouleModel => ({
 })
 
 describe('mergeJouleModels', () => {
-  it('新模型按服务端顺序生成，displayName 写入 label，未知 context 用保守预算', () => {
+  it('新模型按服务端顺序生成，displayName 写入 label，未知 context 默认 200K 输入', () => {
     const merged = mergeJouleModels([], [
       remoteModel({ id: 'b', displayName: 'Model B' }),
       remoteModel({ id: 'a', displayName: 'Model A' }),
     ])
     expect(merged.map((m) => m.id)).toEqual(['b', 'a'])
     expect(merged[0]!.label).toBe('Model B')
-    expect(merged[0]!.maxInputTokens).toBe(120000)
+    expect(merged[0]!.maxInputTokens).toBe(200_000)
     expect(merged[0]!.maxTokens).toBe(16000)
     expect(merged[0]!.supportsThinking).toBe(true)
+  })
+
+  it('升级旧默认后，目录补充窗口大小时重新计算预算，手动设回 120K 则保留', () => {
+    const legacy = { id: 'model-a', maxInputTokens: 120_000, maxTokens: 16_000 }
+    const updated = mergeJouleModels([legacy], [remoteModel()])
+    expect(updated[0]).toMatchObject({ maxInputTokens: 200_000, maxInputTokensAuto: true })
+    const known = [remoteModel({ contextLength: 128_000 })]
+    expect(mergeJouleModels(updated, known)[0]!.maxInputTokens).toBe(112_000)
+    expect(mergeJouleModels([{ ...legacy, maxInputTokensAuto: false }], known)[0]!.maxInputTokens).toBe(120_000)
   })
 
   it('保留用户覆盖的模型参数，不被刷新覆盖', () => {

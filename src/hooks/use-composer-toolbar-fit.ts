@@ -28,7 +28,7 @@ export function useComposerToolbarFit() {
         for (let density = 0; density < 4; density += 1) {
           copy.dataset.composerDensity = String(density)
           const gap = parseFloat(getComputedStyle(copy).columnGap) || 0
-          const children = Array.from(copy.children) as HTMLElement[]
+          const children = (Array.from(copy.children) as HTMLElement[]).filter((child) => !child.hasAttribute('data-composer-ignore-fit'))
           widths.push(children.reduce((sum, child) => sum + child.getBoundingClientRect().width, 0) + Math.max(0, children.length - 1) * gap)
         }
       } finally {

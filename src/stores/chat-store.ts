@@ -196,7 +196,9 @@ interface ChatState {
   // 用户曾选过的文件夹历史（全局、跨会话、唯一），按时间倒序，最多 8 个
   recentsFolders: string[]
   initialized: boolean
-  createSession: (opts?: { activate?: boolean; title?: string; workingDir?: string }) => string
+  createSession: (opts?: { activate?: boolean; title?: string; workingDir?: string; projectId?: string | null }) => string
+  /** 把会话归入项目（或 projectId=null 移回未归类任务）；未开始会话可同时切换 cwd，已开始会话 cwd 不变 */
+  setSessionProject: (sessionId: string, projectId: string | null, workingDir?: string | null) => void
   /** 开一条划词侧聊（不抢占当前视图）；摘录随会话行立即落库 */
   createSideSession: (parentSessionId: string, quote: SelectionQuote) => string
   /** 把一条批注显式提交回主对话（只有用户点「提交批注」才会走到这里） */
@@ -204,6 +206,7 @@ interface ChatState {
   setActiveSession: (id: string) => void
   addMessage: (sessionId: string, message: Message) => void
   updateMessage: (sessionId: string, messageId: string, updates: Partial<Message>) => void
+  /** 仅允许未开始会话切换工作目录（解绑项目或绑定到该目录）；已开始会话 cwd 固定 */
   updateSessionWorkingDir: (sessionId: string, dir: string) => void
   /** 设定会话的 harness 模式：仅会话尚未开始（无消息）时允许，开始后锁定 */
   setSessionHarnessMode: (sessionId: string, mode: HarnessMode) => void
@@ -293,14 +296,14 @@ function comparableFolderPath(value: string): string {
  * 老数据行没有这两个字段：defaultWorkDir 按 created_at 确定性回填——
  * createEmptySession 生成 defaultWorkDir 用的正是创建时间戳，同参重建结果一致。
  */
-function restoreWorkDirs(row: SessionRow): { workingDir?: string; defaultWorkDir?: string } {
+function restoreWorkDirs(row: SessionRow): { workingDir?: string; defaultWorkDir?: string; projectId: string | null } {
   const workingDir = row.working_dir || undefined
   let defaultWorkDir = row.default_work_dir || undefined
   if (!defaultWorkDir) {
     const { base, sep } = getDefaultWorkDirBase()
     defaultWorkDir = `${base}${sep}${formatTimestamp(row.created_at)}`
   }
-  return { workingDir, defaultWorkDir }
+  return { workingDir, defaultWorkDir, projectId: row.project_id ?? null }
 }
 
 /** 会话行上本特性新增的字段（SessionRow 的超集；dbCreateSession 是整行 JSON 合并，无需迁移） */
@@ -313,6 +316,7 @@ function sessionRow(session: Session, updatedAt: number): PersistedSessionRow {
     title: session.title,
     created_at: session.createdAt,
     updated_at: updatedAt,
+    project_id: session.projectId ?? null,
     working_dir: session.workingDir ?? null,
     default_work_dir: session.defaultWorkDir ?? null,
     harness_mode: session.harnessMode ?? 'default',
@@ -532,6 +536,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             harnessMode: normalizeHarnessMode(row.harness_mode),
             ...(typeof row.archived_at === 'number' ? { archivedAt: row.archived_at } : {}),
             ...sideFieldsOf(row),
+            projectId: row.project_id !== undefined ? (row.project_id ?? null) : (local?.projectId ?? null),
             workingDir: restored.workingDir || local?.workingDir,
             defaultWorkDir: restored.defaultWorkDir || local?.defaultWorkDir,
           })
@@ -553,9 +558,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
             harnessMode: normalizeHarnessMode(row.harness_mode),
             ...(typeof row.archived_at === 'number' ? { archivedAt: row.archived_at } : {}),
             ...sideFieldsOf(row),
+            projectId: row.project_id !== undefined ? (row.project_id ?? null) : (local?.projectId ?? null),
             workingDir: restored.workingDir || local?.workingDir,
             defaultWorkDir: restored.defaultWorkDir || local?.defaultWorkDir,
           })
+        } else if (row.project_id !== undefined && (local.projectId ?? null) !== (row.project_id ?? null)) {
+          // 项目迁移或另一窗口的归属调整不改变 updated_at，仍需把 project_id 同步回本地
+          merged.push({ ...local, projectId: row.project_id ?? null })
         } else {
           merged.push(local)
         }
@@ -572,14 +581,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 同步 recentsFolders
       const recentsFolders = await ipc.dbGetRecents().catch(() => state.recentsFolders)
 
-      set((current) => ({
-        sessions: merged.map((session) =>
-          current.rewindingSessionIds.has(session.id) || current.rewindRevisions[session.id] !== rewindRevisions[session.id]
-            ? current.sessions.find((s) => s.id === session.id)
-            : session
-        ).filter((s): s is Session => !!s),
-        recentsFolders,
-      }))
+      set((current) => {
+        const nextSessions = merged
+          .map((session) =>
+            current.rewindingSessionIds.has(session.id) || current.rewindRevisions[session.id] !== rewindRevisions[session.id]
+              ? current.sessions.find((s) => s.id === session.id)
+              : session
+          )
+          .filter((s): s is Session => !!s)
+        // 空会话清理等分支会把当前会话从列表剔除；activeSessionId 不能悬空（否则草稿写入被守卫丢弃）
+        const activeExists = nextSessions.some((s) => s.id === current.activeSessionId)
+        return {
+          sessions: nextSessions,
+          activeSessionId: activeExists ? current.activeSessionId : null,
+          recentsFolders,
+        }
+      })
       lastSyncedRevision = revision
     } catch (e) {
       if (isCloudRemoteMode() && getRemoteConnection().state !== 'connected' && e instanceof Error &&
@@ -598,7 +615,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const local = get().sessions.find((s) => s.id === sessionId)
       if (!local) return
       const row = sessionRows.find((r) => r.id === sessionId)
-      const restored = row ? restoreWorkDirs(row) : {}
+      const restored: { workingDir?: string; defaultWorkDir?: string; projectId: string | null | undefined } = row ? restoreWorkDirs(row) : { projectId: undefined }
       const messages = mapMessageRows(msgRows)
       set((state) => state.rewindRevisions[sessionId] !== rewindRevision ? state : ({
         sessions: state.sessions.map((item) =>
@@ -611,6 +628,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 title: row && row.title !== NEW_SESSION_TITLE ? row.title : item.title,
                 workingDir: restored.workingDir ?? item.workingDir,
                 defaultWorkDir: restored.defaultWorkDir ?? item.defaultWorkDir,
+                projectId: restored.projectId !== undefined ? restored.projectId : item.projectId,
               }
         ),
       }))
@@ -639,8 +657,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...(activate ? { activeSessionId: session.id } : {}),
       }
     })
-    // 任务会话携带标题/工作目录：还没说过话的会话可直接塑形（不写入空标题行）
-    if (opts?.title || opts?.workingDir) {
+    // 任务会话携带标题/工作目录/所属项目：还没说过话的会话可直接塑形（不写入空标题行）
+    if (opts?.title || opts?.workingDir || opts?.projectId !== undefined) {
       set((state) => ({
         sessions: state.sessions.map((s) => {
           if (s.id !== session.id || !isPristineSession(s)) return s
@@ -648,6 +666,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...s,
             title: opts.title || s.title,
             ...(opts.workingDir ? { workingDir: opts.workingDir } : {}),
+            ...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
           }
         }),
       }))
@@ -838,18 +857,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   updateSessionWorkingDir: (sessionId, dir) => {
+    const current = get().sessions.find((s) => s.id === sessionId)
+    // 项目制规则：会话开始后 cwd 固定，不再允许中途直接换目录（换目录请新建任务）
+    if (!current || current.messages.length > 0) return
+    get().setSessionProject(sessionId, null, dir)
+  },
+
+  setSessionProject: (sessionId, projectId, workingDir) => {
     preparedCloudSessions.delete(sessionId)
-    const now = Date.now()
+    const current = get().sessions.find((s) => s.id === sessionId)
+    if (!current) return
+    const nextWorkingDir = current.messages.length > 0
+      ? current.workingDir
+      : (workingDir !== undefined ? (workingDir || undefined) : (projectId ? current.workingDir : undefined))
     set((state) => ({
       sessions: state.sessions.map((s) =>
-        s.id === sessionId ? { ...s, workingDir: dir, updatedAt: now } : s
+        s.id === sessionId ? { ...s, projectId, workingDir: nextWorkingDir, updatedAt: s.updatedAt } : s
       ),
     }))
-    // 空会话不落库：后台同步会清理没有消息的「新会话」行，提前写入会导致
-    // 刚选中的目录先显示、随后又被同步清掉。首条消息落库时会带上 workingDir。
-    const session = get().sessions.find((s) => s.id === sessionId)
-    if (session && session.messages.length > 0) {
-      logPersistenceFailure('update session working dir', ipc.dbCreateSession(sessionRow({ ...session, workingDir: dir }, now)))
+    // 已落库的会话立即持久化绑定关系；未落库空会话首条消息时由 sessionRow 一并写入
+    const next = get().sessions.find((s) => s.id === sessionId)
+    if (next && next.messages.length > 0) {
+      logPersistenceFailure('update session project', ipc.dbCreateSession(sessionRow(next, next.updatedAt)))
+    } else if (next && !isEmptySession(next)) {
+      logPersistenceFailure('update session project', ipc.dbCreateSession(sessionRow(next, Date.now())))
     }
   },
 

@@ -727,6 +727,23 @@ describe('runReactLoop · harness 兼容模式', () => {
       .filter((m) => m.role === 'system')
       .map((m) => String(m.content))
 
+  it('通用模式与编程模式分别使用各自的回复详细程度设置', async () => {
+    const general = makePorts({
+      settings: { interfaceMode: 'general', generalResponseDetail: 'concise', codingResponseDetail: 'detailed' },
+      turns: [textTurn('brief')],
+    })
+    await runLoop(general.ports)
+    expect(systemTexts(general.model.bodies[0]).join('\n')).toContain('Keep the visible response concise.')
+    expect(systemTexts(general.model.bodies[0]).join('\n')).not.toContain('Give a thorough, well-structured response.')
+
+    const coding = makePorts({
+      settings: { interfaceMode: 'coding', generalResponseDetail: 'concise', codingResponseDetail: 'detailed' },
+      turns: [textTurn('detailed')],
+    })
+    await runLoop(coding.ports)
+    expect(systemTexts(coding.model.bodies[0]).join('\n')).toContain('Give a thorough, well-structured response.')
+  })
+
   it('dsh 档使用官方 prompt 和独立 runtime context，过滤 ClerkBox 专属上下文', async () => {
     const { ports, model, session, tools } = makePorts({ turns: [textTurn('done')] })
     session.harnessMode = 'dsh'

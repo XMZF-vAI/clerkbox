@@ -7,12 +7,18 @@
 
 /** 归档会话后要顶上的那个会话：先同项目，再任意活动会话，都没有则交回调用方新建 */
 export function pickReplacementSessionId(
-  sessions: Array<{ id: string; workingDir?: string; archivedAt?: number }>,
+  sessions: Array<{ id: string; projectId?: string | null; workingDir?: string; archivedAt?: number }>,
   archivedId: string,
 ): string | null {
   const archived = sessions.find((session) => session.id === archivedId)
   const active = sessions.filter((session) => session.id !== archivedId && !session.archivedAt)
   if (active.length === 0) return null
+  if (archived?.projectId) {
+    const byProject = active
+      .filter((session) => session.projectId === archived.projectId)
+      .sort((a, b) => (a.id < b.id ? -1 : 1))[0]
+    if (byProject) return byProject.id
+  }
   const sameProject = archived?.workingDir?.trim()
   if (sameProject) {
     const sibling = active

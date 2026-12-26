@@ -45,6 +45,9 @@ vi.mock('../src/stores/settings-store', () => ({
   useSettingsStore: (select: (state: unknown) => unknown) => select({ interfaceMode: 'coding' }),
 }))
 vi.mock('../src/stores/workbench-store', () => ({
+  DEFAULT_WORKBENCH_WIDTH: 460,
+  MIN_WORKBENCH_WIDTH: 300,
+  MAX_WORKBENCH_WIDTH: 760,
   useWorkbenchStore: (select: (state: unknown) => unknown) => select({ slices: {}, boundSessionId: runtime.boundSessionId }),
   useWorkbench: () => ({
     visible: runtime.visible,

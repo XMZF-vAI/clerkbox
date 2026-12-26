@@ -41,6 +41,7 @@ import { initDocumentTools, registerDocumentToolsIpc } from './document-tools-ip
 import { initUpdater, isAgentBusyNow } from './updater'
 import { initMainLogger, registerLogIpcHandlers } from './logger'
 import { createChatStore, registerDbIpcHandlers, type ChatStore } from './db'
+import { registerProjectIpcHandlers } from './project-store'
 import { getCheckpointStore, registerCheckpointIpcHandlers } from './checkpoint-store'
 import { searchWorkspaceFiles } from './workspace-search'
 import { registerKnowledgeIpc } from './knowledge-ipc'
@@ -659,9 +660,14 @@ function secretRemove(id: unknown): void {
   writeCredentialStore(credentials)
 }
 
+// 开发版由 electron.exe 承载，和安装版分组，避免沿用旧 Electron 快捷方式的图标。
+const windowsAppId = app.isPackaged ? 'com.xmzf.clerkbox' : 'com.xmzf.clerkbox.dev'
+
 function createWindow() {
   const preloadPath = projectRoot('dist-electron/electron/preload.js')
   const devUrl = process.env.VITE_DEV_SERVER_URL
+  const isWindows = process.platform === 'win32'
+  const windowIcon = projectRoot('build/icon.ico')
   // mac：保留系统红绿灯（titleBarStyle:'hidden' 不与 frame:false 同设，避免吞掉红绿灯），
   // 且透明窗口在 mac 有全屏/闪烁兼容问题 → 降级为不透明背景；VIBE 壁纸在 mac 本就无来源。
   const isMac = process.platform === 'darwin'
@@ -677,7 +683,8 @@ function createWindow() {
     backgroundColor: isMac ? '#1e1e1e' : '#00000000',
     // mac：红绿灯定位到自绘标题栏（h-11=44px）高度内，避免与左侧第一个按钮重叠
     ...(isMac ? { trafficLightPosition: { x: 12, y: 15 } } : {}),
-    icon: projectRoot('build/icon.ico'),
+    icon: windowIcon,
+    show: !isWindows,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -688,6 +695,23 @@ function createWindow() {
       webviewTag: true,
     },
   })
+
+  if (isWindows) {
+    // 在首次显示前指定任务栏分组图标。Windows Shell 无法读取安装包内的 app.asar 路径。
+    try {
+      mainWindow.setAppDetails({
+        appId: windowsAppId,
+        appIconPath: app.isPackaged ? process.execPath : windowIcon,
+        relaunchCommand: app.isPackaged
+          ? `"${process.execPath}"`
+          : `"${process.execPath}" "${app.getAppPath()}"`,
+        relaunchDisplayName: 'ClerkBox',
+      })
+    } catch (error) {
+      console.warn('[taskbar] failed to set window details:', error)
+    }
+    mainWindow.show()
+  }
 
   const appOrigin = devUrl ? new URL(devUrl).origin : 'file://'
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
@@ -2105,17 +2129,6 @@ function registerIpcHandlers(chatStore: ChatStore) {
     return scanMemoryEntries(workingDir)
   })
 
-  /** 全局记忆落盘成功后通知账号系统（可能触发自动云同步）；仅当写入目标是用户主目录时生效 */
-  function notifyGlobalMemoryWritten(workingDir: string): void {
-    if (typeof workingDir !== 'string') return
-    try {
-      if (path.resolve(workingDir) !== path.resolve(os.homedir())) return
-    } catch {
-      return
-    }
-    rtAccount.rtNotifyMemoryWritten()
-  }
-
   // 扫描自定义 agent 定义：项目级 .clerkbox/agents + 用户级 ~/.clerkbox/agents。
   // origin 标记来源目录，渲染层按 内置 < 用户 < 项目 三级同名覆盖（agent-registry）。
   ipcMain.handle('scanAgents', async (_event, workingDir: string) => {
@@ -2229,8 +2242,6 @@ function registerIpcHandlers(chatStore: ChatStore) {
         fs.mkdirSync(memDir, { recursive: true })
         const filePath = path.join(memDir, `${slug}.md`)
         fs.writeFileSync(filePath, fileContent, 'utf-8')
-        // 落盘成功后通知账号系统（仅全局范围时）
-        notifyGlobalMemoryWritten(workingDir)
       })
     }
   )
@@ -2274,8 +2285,6 @@ function registerIpcHandlers(chatStore: ChatStore) {
         }
         fs.mkdirSync(path.dirname(indexPath), { recursive: true })
         fs.writeFileSync(indexPath, existing, 'utf-8')
-        // 落盘成功后通知账号系统（仅全局范围时）
-        notifyGlobalMemoryWritten(workingDir)
       })
     }
   )
@@ -2313,6 +2322,7 @@ function registerIpcHandlers(chatStore: ChatStore) {
   // ── 会话存储（A3：SQLite 主引擎 + 旧 JSON 降级兜底，实现见 electron/db.ts）──
   // IPC 契约（db* handler 名称/参数/返回）与 JSON 时代完全一致，渲染层零感知。
   registerDbIpcHandlers(chatStore)
+  registerProjectIpcHandlers(ipcMain, chatStore, path.join(app.getPath('userData'), 'projects.json'))
   // 会话分叉：行级复制由存储引擎在单事务内完成；这里只补「快照正文复制到新会话目录」，
   // 让分叉在源会话被截断/删除后仍能独立回滚文件。复制失败只记日志，不推翻已提交的分叉。
   ipcMain.handle('dbForkSession', async (event, payload: unknown) => {
@@ -2911,11 +2921,11 @@ function registerIpcHandlers(chatStore: ChatStore) {
 
   // ── 热土引擎（REngine）账号系统：登录 / 登出 / 状态 / 数据段云同步 ──
 
-  /** 校验同步 kinds 入参：必须是 'memory' | 'models' | 'mcp' 数组 */
+  /** 校验同步 kinds 入参：仅允许模型 / MCP 配置同步，'memory' 一律剔除（记忆不参与账号云同步） */
   function parseSyncKinds(value: unknown): AccountSyncKind[] | null {
     if (!Array.isArray(value)) return null
-    if (!value.every((item): item is AccountSyncKind => item === 'memory' || item === 'models' || item === 'mcp')) return null
-    return [...new Set(value)]
+    if (!value.every((item) => item === 'memory' || item === 'models' || item === 'mcp')) return null
+    return [...new Set(value)].filter((kind): kind is AccountSyncKind => kind !== 'memory')
   }
 
   ipcMain.handle('accountLogin', () => rtAccount.rtLogin())
@@ -2952,14 +2962,8 @@ function registerIpcHandlers(chatStore: ChatStore) {
       return { ok: false, imported: 0, skipped: 0, failed: 0, source: 'none', error: 'Invalid working directory' }
     }
     const localFiles = await agentMemory.readLocalMemoryFiles(workingDir)
-    const cloudFiles = path.resolve(workingDir) === path.resolve(os.homedir())
-      ? await rtAccount.rtReadLegacyMemoryFiles()
-      : null
-    const merged = new Map<string, { filename: string; content: string }>()
-    for (const file of cloudFiles ?? []) merged.set(file.filename, file)
-    for (const file of localFiles) merged.set(file.filename, file)
-    const result = await agentMemory.migrate(workingDir, [...merged.values()])
-    return { ...result, source: cloudFiles ? 'local+legacy-cloud' : 'local' }
+    const result = await agentMemory.migrate(workingDir, localFiles)
+    return { ...result, source: 'local' }
   })
 
   ipcMain.handle('agentMemoryCapture', async (_event, input: unknown) => {
@@ -4213,11 +4217,9 @@ function reportFatal(title: string, boxTitle: string, err: unknown): void {
 process.on('uncaughtException', (err) => reportFatal('Uncaught Exception', '主进程错误', err))
 process.on('unhandledRejection', (reason) => reportFatal('Unhandled Rejection', '未处理的 Promise 错误', reason))
 
-// 设置 AppUserModelID：让 Windows 任务栏正确识别应用身份，
-// 配合 BrowserWindow icon 让任务栏/开始菜单显示自定义图标而非默认 Electron 图标。
-// 必须在 app.whenReady() 之前调用。
+// 在 app.whenReady() 前设置进程标识，与主窗口的任务栏标识一致。
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.xmzf.clerkbox')
+  app.setAppUserModelId(windowsAppId)
 }
 
 /** 工具输出转存文件保留期：7 天（超期视为垃圾自动清理，防止长期使用无限堆积） */
@@ -4369,17 +4371,13 @@ app.whenReady().then(async () => {
   void rtAccount.rtVerifyStartupToken()
 
   // 配置了统一 MemoryCore Gateway 时，后台执行一次非破坏性迁移：
-  // 本地 Markdown 与旧云快照只读合并，旧源不会被删除或覆盖。
+  // 只读取本机 Markdown 迁移（不再拉取账号云端记忆快照，避免跨设备记忆串扰）。
   if (agentMemory.isConfigured()) {
     void (async () => {
       try {
         const homeDir = os.homedir()
         const localFiles = await agentMemory.readLocalMemoryFiles(homeDir)
-        const cloudFiles = await rtAccount.rtReadLegacyMemoryFiles()
-        const merged = new Map<string, { filename: string; content: string }>()
-        for (const file of cloudFiles ?? []) merged.set(file.filename, file)
-        for (const file of localFiles) merged.set(file.filename, file)
-        if (merged.size > 0) await agentMemory.migrate(homeDir, [...merged.values()])
+        if (localFiles.length > 0) await agentMemory.migrate(homeDir, localFiles)
       } catch (error) {
         console.warn('[agent-memory] startup migration deferred:', error instanceof Error ? error.message : String(error))
       }

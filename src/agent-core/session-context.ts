@@ -90,6 +90,9 @@ export class SessionContext {
   /** 本次运行登记的工作目录（sendMessage 设置，finally 清除）；优先于会话持久值 */
   requestWorkingDir: string | undefined
 
+  /** 项目制下随本次运行登记的其他源目录（sendMessage 设置，finally 清除） */
+  requestAdditionalDirectories: string[] | undefined
+
   /**
    * 会话级能力放行：用户在审批弹窗里勾了「本会话始终允许」之后记在这里。
    *

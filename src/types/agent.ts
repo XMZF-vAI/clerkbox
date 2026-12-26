@@ -324,6 +324,8 @@ export type HarnessMode = 'default' | 'codex' | 'dsh'
 export interface Session {
   id: string
   title: string
+  /** 归属项目 id；null/缺省 = 「任务（未归类）」 */
+  projectId?: string | null
   workingDir?: string
   defaultWorkDir?: string  // Auto-generated if user doesn't pick a folder
   messages: Message[]
@@ -406,8 +408,10 @@ export interface ProviderModel {
   reasoningEffort?: ReasoningEffort
   /** 模型级 Temperature；未设则回退到全局默认 0.7 */
   temperature?: number
-  /** 模型级输入上下文预算（token）；未设则回退到全局默认 184000 */
+  /** 模型级输入上下文预算（token）；未设则回退到全局默认 */
   maxInputTokens?: number
+  /** Joule 的输入预算是否跟随模型目录，手动设定后不再自动更新。 */
+  maxInputTokensAuto?: boolean
   /** 模型级输出 Max Tokens；未设则回退到全局默认 16000 */
   maxTokens?: number
 }
@@ -439,6 +443,7 @@ export interface ModelProvider {
  * 纯展示层偏好，不改变 Agent 权限与执行能力。
  */
 export type InterfaceMode = 'coding' | 'general'
+export type ResponseDetailLevel = 'concise' | 'balanced' | 'detailed'
 
 export interface AppSettings {
   apiKey: string
@@ -461,6 +466,10 @@ export interface AppSettings {
   language: string
   /** 界面模式：编程/通用，决定问候语、占位符等技术细节的呈现粒度 */
   interfaceMode: InterfaceMode
+  /** 通用模式回答详细程度 */
+  generalResponseDetail: ResponseDetailLevel
+  /** 编程模式回答详细程度 */
+  codingResponseDetail: ResponseDetailLevel
   sendShortcut: 'enter' | 'modifier-enter'
   expandReasoningByDefault: boolean
   showExecutionMascot: boolean

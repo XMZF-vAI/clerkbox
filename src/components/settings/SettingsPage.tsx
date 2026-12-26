@@ -15,6 +15,7 @@ import PluginBundlesSection from './PluginBundlesSection'
 import SessionHooksSection from './SessionHooksSection'
 import DocumentToolsSection from './DocumentToolsSection'
 import WorkspaceTargetsSection from './WorkspaceTargetsSection'
+import ProjectManagementSection from './ProjectManagementSection'
 import TokenUsageStats from './TokenUsageStats'
 import SettingsSearch, { SETTINGS_SEARCH_HIGHLIGHT_CLASS, useSettingsSearchNavigation, type SettingsSearchDestination } from './SettingsSearch'
 import { SETTINGS_GROUPS, SETTINGS_ICONS, SETTINGS_TABS, type SettingsTab as Tab } from './settings-navigation'
@@ -259,6 +260,10 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
 
             {activeTab === 'mcp' && (
               <McpSection />
+            )}
+
+            {activeTab === 'projects' && (
+              <ProjectManagementSection />
             )}
 
             {activeTab === 'plugins' && <PluginBundlesSection />}
@@ -596,15 +601,9 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                           {t('account.sync.title')}
                         </span>
                       </div>
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={account.syncMemory}
-                          onChange={(e) => account.setSyncMemory(e.target.checked)}
-                          className="accent-md-primary"
-                        />
-                        <span className="text-ui-xs text-dark-onSurfaceVariant">{t('account.sync.memory')}</span>
-                      </label>
+                      <p className="text-ui-xs text-dark-onSurfaceVariant/60 leading-relaxed">
+                        {t('account.sync.memoryLocalOnly')}
+                      </p>
                       <label className="flex items-center gap-2 cursor-pointer">
                         <input
                           type="checkbox"
@@ -767,14 +766,6 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
                     {/* 上次同步时间 */}
                     <div className="space-y-1.5 p-4 rounded-md3-md bg-dark-surfaceContainer/50 border border-dark-onSurfaceVariant/10 text-ui-xs">
                       <div className="text-dark-onSurfaceVariant/60 mb-1">{t('account.sync.lastSyncAt')}</div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-dark-onSurfaceVariant">{t('account.sync.memory')}</span>
-                        <span className="text-dark-onSurfaceVariant/70">
-                          {account.lastSyncAt?.memory
-                            ? new Date(account.lastSyncAt.memory).toLocaleString()
-                            : t('account.sync.never')}
-                        </span>
-                      </div>
                       <div className="flex items-center justify-between">
                         <span className="text-dark-onSurfaceVariant">{t('account.sync.models')}</span>
                         <span className="text-dark-onSurfaceVariant/70">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Message } from '../../types/agent'
@@ -151,16 +151,6 @@ export function formatAgentElapsed(startedAt: number | null, now: number): strin
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
-function useElapsed(startedAt: number | null, sessionId: string): string | null {
-  const [, refresh] = useState(0)
-  useEffect(() => {
-    if (formatAgentElapsed(startedAt, Date.now()) === null) return
-    const timer = setInterval(() => refresh(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [startedAt, sessionId])
-  return formatAgentElapsed(startedAt, Date.now())
-}
-
 interface AgentStatusIndicatorProps {
   /** 当前会话消息列表，用于推断工作阶段文案 */
   messages: Message[]
@@ -185,7 +175,9 @@ export default function AgentStatusIndicator({
   const toolName = phase.values?.name
   const toolLabel = toolName ? t(`tools.${toolName}`, { defaultValue: toolName }) : undefined
   const phaseLabel = label ?? t(phase.key, { ...phase.values, ...(toolLabel ? { name: toolLabel } : {}) })
-  const elapsed = useElapsed(phase.startedAt, sessionId)
+  // Read elapsed time during normal status renders instead of scheduling local
+  // state updates while a turn is active. Streaming/message updates keep it fresh.
+  const elapsed = formatAgentElapsed(phase.startedAt, Date.now())
   const { delays, dur, round } = PATTERNS[variant]
 
   return (

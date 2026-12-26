@@ -45,7 +45,7 @@ export type AgentSettings = Pick<
   | 'agentsMdEnabled' | 'claudeMdCompat'
   | 'browserUseEnabled' | 'computerUseEnabled'
   | 'permissionRules'
->
+> & Partial<Pick<AppSettings, 'interfaceMode' | 'generalResponseDetail' | 'codingResponseDetail'>>
 
 /** 模型流式调用：装配层负责 openChatStream（或 P3 主进程内直调 api-proxy）与传输配置。 */
 export interface AgentModelPort {

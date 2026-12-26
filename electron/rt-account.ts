@@ -4,12 +4,14 @@
  * 职责：
  * 1. 热土账号登录（loginkey 流程 + 本地 127.0.0.1 随机端口 HTTP 回调服务器）
  * 2. 用户 Token / 用户信息持久化（safeStorage 加密；系统加密不可用时降级明文并在文件中标记）
- * 3. 数据段云同步：
- *    - clerkbox-memory：全局记忆（~/.clerkbox/memory/ 全量快照）
+ * 3. 数据段云同步（仅限配置类数据）：
  *    - clerkbox-models：模型配置（providers + apiKey + 激活项）
  *    - clerkbox-mcp：MCP 配置（settings.mcpServers 全量，含 env/headers）
  *    - models / mcp 段支持端到端加密（sync-crypto.ts：设置同步密码后上传密文信封）
- * 4. 全局记忆写入后的自动上传钩子（debounce 5s；需用户开启 autoSync + syncMemory 才触发）
+ *
+ * 记忆不做账号云同步：不同设备、不同项目之间的记忆必须互相隔离，
+ * 本机 Markdown 记忆留在本机，项目级语义记忆由腾讯云 TencentDB Agent Memory 提供。
+ * 即使调用方传入 'memory'，rtSyncUpload / rtSyncDownload 也会直接跳过，绝不读写本地记忆文件或云端记忆段。
  *
  * 约束：
  * - 软件 Token 只存在于本模块（主进程常量），绝不暴露给渲染进程
@@ -22,7 +24,6 @@ import * as crypto from 'crypto'
 import * as fs from 'fs'
 import * as http from 'http'
 import * as https from 'https'
-import * as os from 'os'
 import * as path from 'path'
 import type { ModelProvider } from '../src/types/agent'
 import type {
@@ -53,8 +54,6 @@ const RT_API_HOST = 'appapi.rtstudio.top'
 const RT_LOGIN_PAGE = 'https://apilogin.rtstudio.top/'
 /** 软件 Token：主进程常量，绝不出现在渲染进程代码中 */
 const RT_SOFTWARE_TOKEN = 'ca7768aa8ee47b8f5d28f1083b5f444b2b53168c1de292fc4839887d5ed19247'
-/** 数据段名：全局记忆 */
-const SEGMENT_MEMORY = 'clerkbox-memory'
 /** 数据段名：模型配置 */
 const SEGMENT_MODELS = 'clerkbox-models'
 /** 数据段名：MCP 配置 */
@@ -67,12 +66,8 @@ const LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 const RT_REQUEST_TIMEOUT_MS = 15_000
 /** API 响应体大小上限（读段最大约 1MB，留出余量） */
 const RT_RESPONSE_LIMIT_BYTES = 4 * 1024 * 1024
-/** 记忆写入后自动上传的 debounce 时长 */
-const AUTO_UPLOAD_DEBOUNCE_MS = 5_000
 /** 共享 KV 中设置 store（zustand persist）的键名 */
 const SETTINGS_KV_KEY = 'clerkbox-settings'
-/** 共享 KV 中账号设置 store（zustand persist）的键名 */
-const ACCOUNT_KV_KEY = 'clerkbox-account'
 
 // ── 状态持久化 ──
 
@@ -83,8 +78,7 @@ interface RtAccountState {
   /** true = tokenEnc 为明文（safeStorage 不可用时的降级标记） */
   tokenPlain?: boolean
   user: RtUser
-  lastSyncAt: { memory?: number; models?: number; mcp?: number }
-  memoryDirty?: boolean
+  lastSyncAt: { models?: number; mcp?: number }
   modelsDirty?: boolean
   mcpDirty?: boolean
 }
@@ -106,11 +100,6 @@ function kvFilePath(): string {
 /** 凭据存储文件路径（与 main.ts 的 saveApiKey 读写同一份文件） */
 function credentialFilePath(): string {
   return path.join(app.getPath('userData'), 'clerkbox-credentials.json')
-}
-
-/** 全局记忆目录 */
-function memoryDir(): string {
-  return path.join(os.homedir(), '.clerkbox', 'memory')
 }
 
 /** 原子写文件：tmp + rename（与 main.ts writeCredentialStore 同模式） */
@@ -150,8 +139,7 @@ function readState(): RtAccountState | null {
     if (typeof parsed.tokenEnc !== 'string' || !parsed.tokenEnc) return null
     if (!isRecord(parsed.user)) return null
     const lastSyncRaw = isRecord(parsed.lastSyncAt) ? parsed.lastSyncAt : {}
-    const lastSyncAt: { memory?: number; models?: number; mcp?: number } = {}
-    if (typeof lastSyncRaw.memory === 'number') lastSyncAt.memory = lastSyncRaw.memory
+    const lastSyncAt: { models?: number; mcp?: number } = {}
     if (typeof lastSyncRaw.models === 'number') lastSyncAt.models = lastSyncRaw.models
     if (typeof lastSyncRaw.mcp === 'number') lastSyncAt.mcp = lastSyncRaw.mcp
     return {
@@ -159,7 +147,6 @@ function readState(): RtAccountState | null {
       tokenPlain: parsed.tokenPlain === true,
       user: normalizeUser(parsed.user),
       lastSyncAt,
-      memoryDirty: parsed.memoryDirty === true,
       modelsDirty: parsed.modelsDirty === true,
       mcpDirty: parsed.mcpDirty === true,
     }
@@ -402,31 +389,7 @@ function readKvValue(key: string): string | null {
   return null
 }
 
-/**
- * 读取渲染进程账号设置中的"自动同步记忆"开关：
- * KV 值为 zustand persist JSON 字符串，结构 { state: { autoSync, syncMemory, ... }, version }。
- * 任何读取/解析失败一律返回 false（保守策略：不自动上传）。
- */
-function isMemoryAutoSyncEnabled(): boolean {
-  const raw = readKvValue(ACCOUNT_KV_KEY)
-  if (raw == null) return false
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    const state = isRecord(parsed) && isRecord(parsed.state) ? parsed.state : null
-    return state !== null && state.autoSync === true && state.syncMemory === true
-  } catch {
-    return false
-  }
-}
-
 // ── 同步 payload 组装 / 应用 ──
-
-/** 全局记忆快照 payload */
-interface MemoryPayload {
-  version: 1
-  updatedAt: number
-  files: Array<{ filename: string; content: string }>
-}
 
 /** 模型配置快照 payload */
 interface ModelsPayload {
@@ -442,31 +405,6 @@ interface McpPayload {
   version: 1
   updatedAt: number
   servers: McpServerConfig[]
-}
-
-/** 扫描全局记忆目录全部可同步文件（含 MEMORY.md 索引），打包为快照 JSON */
-function packMemoryPayload(): MemoryPayload {
-  const files: MemoryPayload['files'] = []
-  const dir = memoryDir()
-  let entries: fs.Dirent[]
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
-    entries = []
-  }
-  for (const entry of entries) {
-    // 只打包符合统一口径的文件（安全文件名 + .md）；其余文件同步完全不碰
-    if (!entry.isFile() || !isSyncableMemoryFile(entry.name)) continue
-    try {
-      const fullPath = path.join(dir, entry.name)
-      // 单文件超过段上限时跳过（读取前先 stat 判断），避免整包必然超限
-      if (fs.statSync(fullPath).size > MAX_SEGMENT_BYTES) continue
-      files.push({ filename: entry.name, content: fs.readFileSync(fullPath, 'utf-8') })
-    } catch {
-      // 单个文件读取失败跳过，不影响其余文件
-    }
-  }
-  return { version: 1, updatedAt: Date.now(), files }
 }
 
 /**
@@ -522,54 +460,6 @@ function buildMcpPayload(): McpPayload {
     version: 1,
     updatedAt: Date.now(),
     servers: serversRaw.filter(isRecord) as unknown as McpServerConfig[],
-  }
-}
-
-/** 校验云端文件名，防路径穿越（只允许安全文件名字符集） */
-function isSafeSegmentFilename(filename: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(filename) && !filename.includes('..')
-}
-
-/**
- * 可同步记忆文件的统一口径：安全文件名 且 以 .md 结尾。
- * 上传打包与下载镜像删除共用此判定，保证两侧对称：
- * 会被打包上传的文件才会被镜像管理，其余本地文件同步完全不碰。
- */
-function isSyncableMemoryFile(name: string): boolean {
-  return isSafeSegmentFilename(name) && name.endsWith('.md')
-}
-
-/** 全量镜像写回全局记忆目录：删除云端没有的本地可同步文件，再写入云端全部文件 */
-function applyMemoryPayload(files: Array<{ filename: string; content: string }>): void {
-  const dir = memoryDir()
-  fs.mkdirSync(dir, { recursive: true })
-  // 云端文件名集合：仅接受类型与格式都合法的条目（防路径穿越 / 防脏数据）
-  const validFiles = files.filter(
-    (file) => typeof file?.filename === 'string' && typeof file?.content === 'string' && isSafeSegmentFilename(file.filename)
-  )
-  const cloudNames = new Set(validFiles.map((file) => file.filename))
-  // 删除云端没有的本地可同步文件：仅删 安全文件名 + .md 且 ≤1MB 的文件
-  // （与上传打包口径对称；非安全名 / 非 .md / 超大文件一律不删、不动）
-  let entries: fs.Dirent[]
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
-    entries = []
-  }
-  for (const entry of entries) {
-    if (!entry.isFile() || !isSyncableMemoryFile(entry.name)) continue
-    if (cloudNames.has(entry.name)) continue
-    try {
-      // 超大文件上传时也不会打包，不纳入镜像管理，避免误删
-      if (fs.statSync(path.join(dir, entry.name)).size > MAX_SEGMENT_BYTES) continue
-      fs.rmSync(path.join(dir, entry.name), { force: true })
-    } catch {
-      // 删除失败不阻塞后续写入
-    }
-  }
-  // 写入云端全部文件（含 MEMORY.md 索引）
-  for (const file of validFiles) {
-    fs.writeFileSync(path.join(dir, file.filename), file.content, 'utf-8')
   }
 }
 
@@ -751,11 +641,6 @@ export async function rtLogin(): Promise<{ ok: true; status: AccountStatus } | {
 /** 退出登录：清空本地状态文件（云端数据保留） */
 export function rtLogout(): void {
   clearState()
-  // 取消挂起的自动上传（登出后无同步目标）
-  if (autoUploadTimer) {
-    clearTimeout(autoUploadTimer)
-    autoUploadTimer = null
-  }
 }
 
 /** 当前账号状态（同步返回，读状态文件） */
@@ -776,25 +661,6 @@ export function rtSyncSetPassphrase(passphrase: string): { ok: true } | { error:
 /** 同步加密密码是否已设置 */
 export function rtSyncGetPassphraseStatus(): SyncPassphraseStatus {
   return { set: isSyncPassphraseSet() }
-}
-
-/** 只读读取旧版云端全局记忆快照，供新 SDK 迁移使用；不修改本地文件。 */
-export async function rtReadLegacyMemoryFiles(): Promise<Array<{ filename: string; content: string }> | null> {
-  const state = readState()
-  if (!state) return null
-  const token = decryptToken(state)
-  if (!token) return null
-  try {
-    const segment = await readSegment(token, state.user.email ?? '', SEGMENT_MEMORY)
-    if (!segment) return null
-    const parsed: unknown = JSON.parse(segment.content)
-    if (!isRecord(parsed) || !Array.isArray(parsed.files)) return null
-    return parsed.files.filter((file): file is { filename: string; content: string } =>
-      isRecord(file) && typeof file.filename === 'string' && typeof file.content === 'string'
-    )
-  } catch {
-    return null
-  }
 }
 
 function statusFromState(state: RtAccountState): AccountStatus {
@@ -822,13 +688,15 @@ export async function rtVerifyStartupToken(): Promise<void> {
 }
 
 /**
- * 上传同步：逐 kind 打包本地数据 → 写入热土数据段（先读后建/改）。
- * models / mcp 段在已设置同步密码时先做端到端加密（云端只存密文信封）。
- * 成功后更新 lastSyncAt 并清除对应 dirty 标记。
+ * 上传同步：仅 models / mcp 段允许上传（先读后建/改，已设置同步密码时端到端加密）。
+ * 'memory' 一律跳过（记忆按本机与项目隔离，绝不上传账号云）。
  */
 export async function rtSyncUpload(kinds: AccountSyncKind[]): Promise<{ results: AccountSyncResultItem[] }> {
   return enqueueSync(async () => {
     const uniqueKinds = [...new Set(kinds)]
+    if (uniqueKinds.length === 1 && uniqueKinds[0] === 'memory') {
+      return { results: [{ kind: 'memory' as const, ok: true, skipped: true }] }
+    }
     const state = readState()
     if (!state) {
       return { results: uniqueKinds.map((kind) => ({ kind, ok: false, error: '未登录' })) }
@@ -843,28 +711,21 @@ export async function rtSyncUpload(kinds: AccountSyncKind[]): Promise<{ results:
     const now = Date.now()
     let changed = false
     for (const kind of uniqueKinds) {
+      if (kind === 'memory') {
+        results.push({ kind, ok: true, skipped: true })
+        continue
+      }
       try {
-        let payloadJson: string
-        if (kind === 'memory') {
-          payloadJson = JSON.stringify(packMemoryPayload())
-          if (Buffer.byteLength(payloadJson, 'utf-8') > MAX_SEGMENT_BYTES) {
-            throw new Error('内容过大：全局记忆超过 1MB 上限')
-          }
-          await uploadSegment(token, email, SEGMENT_MEMORY, payloadJson)
-        } else {
-          // models / mcp：含密钥的敏感段，已设置同步密码时端到端加密后上传
-          const payload = kind === 'models' ? buildModelsPayload() : buildMcpPayload()
-          const what = kind === 'models' ? '模型配置' : 'MCP 配置'
-          const passphrase = getSyncPassphrase()
-          payloadJson = passphrase ? encryptSyncPayload(passphrase, payload) : JSON.stringify(payload)
-          if (Buffer.byteLength(payloadJson, 'utf-8') > MAX_SEGMENT_BYTES) {
-            throw new Error(`内容过大：${what}超过 1MB 上限`)
-          }
-          await uploadSegment(token, email, kind === 'models' ? SEGMENT_MODELS : SEGMENT_MCP, payloadJson)
+        const payload = kind === 'models' ? buildModelsPayload() : buildMcpPayload()
+        const what = kind === 'models' ? '模型配置' : 'MCP 配置'
+        const passphrase = getSyncPassphrase()
+        const payloadJson = passphrase ? encryptSyncPayload(passphrase, payload) : JSON.stringify(payload)
+        if (Buffer.byteLength(payloadJson, 'utf-8') > MAX_SEGMENT_BYTES) {
+          throw new Error(`内容过大：${what}超过 1MB 上限`)
         }
+        await uploadSegment(token, email, kind === 'models' ? SEGMENT_MODELS : SEGMENT_MCP, payloadJson)
         state.lastSyncAt[kind] = now
-        if (kind === 'memory') state.memoryDirty = false
-        else if (kind === 'models') state.modelsDirty = false
+        if (kind === 'models') state.modelsDirty = false
         else state.mcpDirty = false
         changed = true
         results.push({ kind, ok: true })
@@ -885,12 +746,7 @@ export async function rtSyncUpload(kinds: AccountSyncKind[]): Promise<{ results:
 }
 
 /**
- * 下载同步：逐 kind 读热土数据段并应用。
- * - memory：全量镜像写回全局记忆目录
- * - models：配置放进返回值 models 字段交渲染进程应用；主进程同时把 apiKey 写入凭据存储
- * - mcp：配置放进返回值 mcp 字段交渲染进程应用（写入 settings store 后自动重连）
- * - models / mcp 云端为加密信封时需本地已设置同步密码才能解密
- * - force=false（自动场景）仅当云端较新且本地无 dirty 时下载，否则标 skipped
+ * 下载同步：仅 models / mcp 段允许下载并应用，'memory' 一律跳过（绝不读取或覆盖本机记忆）。
  * 成功后更新 lastSyncAt 并清除对应 dirty 标记。
  */
 export async function rtSyncDownload(
@@ -899,6 +755,9 @@ export async function rtSyncDownload(
 ): Promise<AccountSyncDownloadResult> {
   return enqueueSync(async () => {
     const uniqueKinds = [...new Set(kinds)]
+    if (uniqueKinds.length === 1 && uniqueKinds[0] === 'memory') {
+      return { results: [{ kind: 'memory' as const, ok: true, skipped: true }] }
+    }
     const state = readState()
     if (!state) {
       return { results: uniqueKinds.map((kind) => ({ kind, ok: false, error: '未登录' })) }
@@ -915,8 +774,12 @@ export async function rtSyncDownload(
     const now = Date.now()
     let changed = false
     for (const kind of uniqueKinds) {
+      if (kind === 'memory') {
+        results.push({ kind, ok: true, skipped: true })
+        continue
+      }
       try {
-        const segment = await readSegment(token, email, kind === 'memory' ? SEGMENT_MEMORY : kind === 'models' ? SEGMENT_MODELS : SEGMENT_MCP)
+        const segment = await readSegment(token, email, kind === 'models' ? SEGMENT_MODELS : SEGMENT_MCP)
         if (!segment) throw new Error('云端暂无数据')
         let parsed: unknown
         try {
@@ -936,14 +799,14 @@ export async function rtSyncDownload(
         // （先比较再解密：无密码也能正确跳过无需下载的加密段）
         if (!force) {
           const last = state.lastSyncAt[kind] ?? 0
-          const dirty = kind === 'memory' ? !!state.memoryDirty : kind === 'models' ? !!state.modelsDirty : !!state.mcpDirty
+          const dirty = kind === 'models' ? !!state.modelsDirty : !!state.mcpDirty
           if (dirty || cloudUpdatedAt <= last) {
             results.push({ kind, ok: true, skipped: true })
             continue
           }
         }
 
-        // 加密信封 → 解密为明文 payload（memory 段始终为明文，不会进此分支）
+        // 加密信封 → 解密为明文 payload
         let payload: Record<string, unknown>
         if (isEncryptedEnvelope(parsed)) {
           const passphrase = getSyncPassphrase()
@@ -953,10 +816,7 @@ export async function rtSyncDownload(
           payload = parsed
         }
 
-        if (kind === 'memory') {
-          if (!Array.isArray(payload.files)) throw new Error('云端数据格式无效')
-          applyMemoryPayload(payload.files as Array<{ filename: string; content: string }>)
-        } else if (kind === 'models') {
+        if (kind === 'models') {
           if (!Array.isArray(payload.providers)) throw new Error('云端数据格式无效')
           const config = parseModelsPayload(payload)
           // 主进程侧恢复各 provider 的加密凭据
@@ -968,8 +828,7 @@ export async function rtSyncDownload(
         }
 
         state.lastSyncAt[kind] = now
-        if (kind === 'memory') state.memoryDirty = false
-        else if (kind === 'models') state.modelsDirty = false
+        if (kind === 'models') state.modelsDirty = false
         else state.mcpDirty = false
         changed = true
         results.push({ kind, ok: true })
@@ -987,39 +846,4 @@ export async function rtSyncDownload(
     }
     return models || mcp ? { results, models, mcp } : { results }
   })
-}
-
-// ── 全局记忆写入钩子 ──
-
-/** 挂起的自动上传定时器 */
-let autoUploadTimer: NodeJS.Timeout | null = null
-
-/**
- * 全局记忆落盘后的通知钩子（由 main.ts 的 writeMemoryFile / updateMemoryIndex 调用）：
- * - 置 memoryDirty 并持久化（不受开关影响；未登录时无状态文件，跳过）
- * - 仅当 已登录 && autoSync && syncMemory 时才 debounce 5s 自动上传记忆段
- *   （自动同步默认关闭，符合 spec；失败静默，不打断记忆写入）
- */
-export function rtNotifyMemoryWritten(): void {
-  const state = readState()
-  if (!state) return // 未登录：无同步目标，无需落脏标记
-  state.memoryDirty = true
-  try {
-    writeState(state)
-  } catch (error) {
-    console.error('[rt-account] 持久化记忆脏标记失败:', error)
-  }
-  // 自动上传门控：从共享 KV 读渲染进程账号设置（读失败按关闭处理，脏标记已保留供手动同步）
-  if (!isMemoryAutoSyncEnabled()) return
-  if (autoUploadTimer) clearTimeout(autoUploadTimer)
-  autoUploadTimer = setTimeout(() => {
-    autoUploadTimer = null
-    rtSyncUpload(['memory'])
-      .then((result) => {
-        for (const item of result.results) {
-          if (!item.ok && item.error) console.error('[rt-account] 自动上传记忆失败:', item.error)
-        }
-      })
-      .catch((error) => console.error('[rt-account] 自动上传记忆失败:', error))
-  }, AUTO_UPLOAD_DEBOUNCE_MS)
 }

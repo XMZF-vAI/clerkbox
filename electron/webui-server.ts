@@ -213,6 +213,14 @@ export const REMOTE_INVOKE_BLOCKLIST: readonly string[] = [
   'documentTools:activate',
   'documentTools:rollback',
   'documentTools:setDisabled',
+  // 项目管理变更类操作（建/改/删/恢复/排序/移动会话/清理数据）属于本机组织动作；
+  // 只读 projectList / projectListSummaries 不封，远程侧栏可按项目分组查看会话。
+  'projectSave',
+  'projectDelete',
+  'projectRestore',
+  'projectReorder',
+  'projectMoveSession',
+  'projectPurgeData',
 ]
 
 /**

@@ -1,5 +1,5 @@
 /**
- * 生成系统托盘图标。
+ * 生成系统托盘图标与 Windows 应用图标。
  *
  * 设计要点：
  * - **不引入任何新依赖、不调用外部工具**（本机无 Pillow / ImageMagick）：纯 Node 手写
@@ -235,6 +235,29 @@ function encodePng(size, rgba) {
   ])
 }
 
+// 任务栏与安装包共用原图全幅。ICO 目录中尺寸字节为 0 表示 256，
+// 不能把 1024px 的源 PNG 直接塞入标为 256px 的图层。
+function encodeWindowsIcon(src) {
+  const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+  const directory = Buffer.alloc(6 + 16 * sizes.length)
+  directory.writeUInt16LE(1, 2) // ICONDIR.idType = icon
+  directory.writeUInt16LE(sizes.length, 4)
+  let offset = directory.length
+  const frames = sizes.map((size, index) => {
+    const pixels = render(src, { x: 0, y: 0, size: src.width }, size, 'photo')
+    const png = encodePng(size, pixels)
+    const entry = 6 + 16 * index
+    directory[entry] = directory[entry + 1] = size === 256 ? 0 : size
+    directory.writeUInt16LE(1, entry + 4) // planes
+    directory.writeUInt16LE(32, entry + 6) // bits per pixel
+    directory.writeUInt32LE(png.length, entry + 8)
+    directory.writeUInt32LE(offset, entry + 12)
+    offset += png.length
+    return png
+  })
+  return Buffer.concat([directory, ...frames])
+}
+
 const OUTPUTS = [
   { name: 'trayTemplate.png', size: 16, mode: 'template' },
   { name: 'trayTemplate@2x.png', size: 32, mode: 'template' },
@@ -246,6 +269,7 @@ const OUTPUTS = [
 const src = decodePng(readFileSync(SOURCE))
 const rect = glyphRect(src)
 mkdirSync(OUT_DIR, { recursive: true })
+writeFileSync(join(OUT_DIR, 'icon.ico'), encodeWindowsIcon(src))
 console.log(`[tray-icons] 源图 ${src.width}×${src.height} · 字形包围盒 ${rect.size}px @(${rect.x},${rect.y})`)
 for (const { name, size, mode } of OUTPUTS) {
   const rgba = render(src, rect, size, mode)

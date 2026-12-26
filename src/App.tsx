@@ -13,6 +13,7 @@ import { useUpdaterStore } from './stores/updater-store'
 import { useAccountStore } from './stores/account-store'
 import { useJouleStore } from './stores/joule-store'
 import { useUIStore } from './stores/ui-store'
+import { useWorkbenchStore } from './stores/workbench-store'
 import { useVibeStore } from './stores/vibe-store'
 import { initScheduledTasks, useScheduledTasksStore } from './stores/scheduled-tasks-store'
 import TaskRunHost from './components/scheduled/TaskRunHost'
@@ -103,6 +104,25 @@ export default function App() {
   // 侧边栏折叠态在 ui-store（命令面板/快捷键可驱动）；移动端抽屉仍为本地状态
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed)
   const toggleSidebar = useUIStore((s) => s.toggleSidebar)
+  useEffect(() => {
+    const syncPanelWidths = () => {
+      const { sidebarWidth, setSidebarWidth } = useUIStore.getState()
+      setSidebarWidth(sidebarWidth)
+      const wb = useWorkbenchStore.getState()
+      wb.setWidth(wb.width)
+    }
+    const unsubUI = useUIStore.subscribe((state, prev) => {
+      if (state.sidebarWidth !== prev.sidebarWidth || state.sidebarCollapsed !== prev.sidebarCollapsed) {
+        const wb = useWorkbenchStore.getState()
+        wb.setWidth(wb.width)
+      }
+    })
+    window.addEventListener('resize', syncPanelWidths)
+    return () => {
+      unsubUI()
+      window.removeEventListener('resize', syncPanelWidths)
+    }
+  }, [])
   useGlobalShortcuts()
   const showSettings = useSettingsStore((s) => s.showSettings)
   const requestedSkillStore = useUIStore((s) => s.showSkillStore)

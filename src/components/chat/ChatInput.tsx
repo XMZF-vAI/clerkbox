@@ -15,6 +15,7 @@ import { canSelectJouleModel } from '../../lib/joule-models'
 import { isUsableCustomProvider } from '../../lib/provider-catalog'
 import { useChatStore, EMPTY_CHAT_DRAFT, hasChatDraft, type QueuedMessageItem } from '../../stores/chat-store'
 import { useSkillsStore } from '../../stores/skills-store'
+import ProjectComposerMenu from '../project/ProjectComposerMenu'
 import { useGoalStore } from '../../stores/goal-store'
 import { useUIStore } from '../../stores/ui-store'
 import { ipc, isWebUIMode } from '../../lib/ipc-client'
@@ -372,6 +373,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
   const harnessLabel = t(harnessMeta.nameKey)
   const defaultWorkDir = currentSession?.defaultWorkDir
   const effectiveWorkDir = currentSession?.workingDir || defaultWorkDir
+  const folderLocked = (currentSession?.messages.length ?? 0) > 0
   const selectHarnessMode = (mode: HarnessMode, keyboard: boolean) => {
     if (!activeSessionId || harnessLocked || submitting) return
     setSessionHarnessMode(activeSessionId, mode)
@@ -1540,6 +1542,8 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
         </div>
       )}
 
+      <ProjectComposerMenu className={`mx-auto mb-1.5 w-full ${boxMaxWidth} px-1`} />
+
       <VibeSurface vibe={vibe} tone="composer"
         ref={inputBoxRef}
         className={`${boxClass} ${dragging ? 'ring-2 ring-md-primary/50' : ''}`}
@@ -1851,16 +1855,26 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
       </VibeSurface>
 
         <div ref={toolbarRef} className={`chat-input-toolbar relative mx-auto mt-1.5 flex w-full ${boxMaxWidth} min-w-0 items-center gap-1.5 overflow-visible py-0.5 ${vibe ? 'text-white/80' : 'text-dark-onSurfaceVariant'}`}>
+          {!isWelcome && (
+            <span
+              data-composer-ignore-fit
+              className={`chat-toolbar-disclaimer pointer-events-none absolute left-1/2 top-1/2 hidden max-w-[34%] -translate-x-1/2 -translate-y-1/2 truncate text-center text-ui-xs md:block ${
+                vibe ? 'text-white/40' : 'text-dark-onSurfaceVariant/45'
+              }`}
+            >
+              {t('chat.disclaimer')}
+            </span>
+          )}
           {/* Working folder button + popover */}
           <div className="relative" ref={folderPopoverRef}>
             <Action
               ref={folderTriggerRef}
               type="button"
               onClick={() => setShowFolderPopover((v) => !v)}
-              disabled={folderSelecting || !cloudFilesEnabled}
+              disabled={folderSelecting || !cloudFilesEnabled || folderLocked}
               {...(vibe && { size: isMobile ? 'lg' : 'md', icon: <FolderOpen />, loading: folderSelecting })}
               className={vibe ? undefined : 'h-8 max-md:h-11 max-md:px-3 flex items-center gap-1 px-2 flex-shrink-0 rounded-md3-sm transition-colors disabled:opacity-40 hover:bg-dark-surfaceContainer text-dark-onSurfaceVariant'}
-              title={t('chat.selectFolderTitle')}
+              title={folderLocked ? t('project.projectCwdFixed') : t('chat.selectFolderTitle')}
               aria-label={t('chat.selectFolderAria')}
               aria-controls="chat-folder-menu"
               aria-expanded={showFolderPopover}
@@ -1974,7 +1988,7 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
               className={vibe ? undefined : `h-8 max-md:h-11 max-md:px-3 flex items-center gap-1.5 px-2.5 flex-shrink-0 rounded-md3-sm transition-colors ${
                 approvalMode === 'full'
                   ? 'bg-md-warning/15 text-md-warning hover:bg-md-warning/25'
-                  : 'bg-dark-surfaceContainerHighest/70 text-dark-onSurface hover:bg-dark-surfaceContainerHighest'
+                  : 'text-dark-onSurfaceVariant hover:bg-dark-surfaceContainer aria-expanded:bg-dark-surfaceContainer'
               }`}
               aria-label={t('chat.approvalAria')}
               aria-controls="chat-approval-menu"
@@ -2608,13 +2622,6 @@ export default function ChatInput({ sessionId, onSend, onManualCompact, isCompac
           </div>
         </>
       ), document.body)}
-
-      {/* Disclaimer - only in default mode */}
-      {!isWelcome && (
-        <div className="text-center mt-1.5 max-w-5xl mx-auto">
-          <span className={`text-ui-xs ${vibe ? 'text-white/60' : 'text-dark-onSurfaceVariant/60'}`}>{t('chat.disclaimer')}</span>
-        </div>
-      )}
 
       {/* 新文件夹授权弹窗 */}
       {pendingQueuedEdit && (

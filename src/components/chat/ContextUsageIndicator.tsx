@@ -4,7 +4,7 @@ import { Loader2, X, Zap } from 'lucide-react'
 import { useChatStore } from '../../stores/chat-store'
 import { useSettingsStore } from '../../stores/settings-store'
 import { getSessionAgent } from '../../hooks/use-agent'
-import { formatContextTokens, type ContextCategoryKey } from '../../lib/context-usage'
+import { formatContextTokens, resolveInputBudget, type ContextCategoryKey } from '../../lib/context-usage'
 import type { Message } from '../../types/agent'
 
 /** 会话级 token 汇总（从消息中的 usage 字段累加） */
@@ -48,8 +48,7 @@ export default function ContextUsageIndicator() {
   const { t } = useTranslation()
   const activeSessionId = useChatStore((s) => s.activeSessionId)
   const messages = useChatStore((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.messages)
-  const maxInputTokens = useSettingsStore((s) => s.maxInputTokens)
-  const activeModelId = useSettingsStore((s) => s.activeModelId)
+  const budget = useSettingsStore(resolveInputBudget)
 
   const [open, setOpen] = useState(false)
   const [compactPending, setCompactPending] = useState(false)
@@ -71,10 +70,10 @@ export default function ContextUsageIndicator() {
   }, [open])
 
   const agent = getSessionAgent(activeSessionId)
+  // 会话 agent 在 effect 里注册。直接传入当前预算，避免模型切换时取到上一轮设置。
   const usage = useMemo(
-    () => (agent && messages ? agent.getUsage(messages) : null),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agent, messages, maxInputTokens, activeModelId]
+    () => (agent && messages ? agent.getUsage(messages, budget) : null),
+    [agent, messages, budget]
   )
 
   const compacting = !!messages?.some((m) => m._isCompacting)

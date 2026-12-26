@@ -27,8 +27,22 @@ export default function ConversationPreferences() {
   const sendShortcut = useSettingsStore((state) => state.sendShortcut)
   const expandReasoningByDefault = useSettingsStore((state) => state.expandReasoningByDefault)
   const showExecutionMascot = useSettingsStore((state) => state.showExecutionMascot)
+  const generalResponseDetail = useSettingsStore((state) => state.generalResponseDetail)
+  const codingResponseDetail = useSettingsStore((state) => state.codingResponseDetail)
   const updateSettings = useSettingsStore((state) => state.updateSettings)
   const modifierLabel = t(isMacPlatform() ? 'settings.conversation.commandEnter' : 'settings.conversation.controlEnter')
+
+  const renderResponseDetailSelect = (value: string, onChange: (value: 'concise' | 'balanced' | 'detailed') => void) => (
+    <select
+      value={value}
+      onChange={(event) => onChange(event.target.value as 'concise' | 'balanced' | 'detailed')}
+      className="md-focus min-h-11 max-w-full rounded-md3-sm border border-dark-onSurfaceVariant/20 bg-dark-surface px-2 text-ui-sm text-dark-onSurface"
+    >
+      <option value="concise">{t('settings.conversation.responseDetailConcise')}</option>
+      <option value="balanced">{t('settings.conversation.responseDetailBalanced')}</option>
+      <option value="detailed">{t('settings.conversation.responseDetailDetailed')}</option>
+    </select>
+  )
 
   return (
     <div className="space-y-5">
@@ -49,6 +63,14 @@ export default function ConversationPreferences() {
       <section>
         <h4 className="border-b border-dark-onSurfaceVariant/15 pb-2 text-ui-sm font-semibold text-dark-onSurfaceVariant">{t('settings.conversation.timelineTitle')}</h4>
         <div className="divide-y divide-dark-onSurfaceVariant/10">
+          <label data-settings-search-target="response-detail" className="flex min-h-12 cursor-pointer flex-wrap items-center justify-between gap-4 px-1 py-2">
+            <span className="min-w-0 text-ui-sm text-dark-onSurface">{t('settings.conversation.generalResponseDetail')}</span>
+            {renderResponseDetailSelect(generalResponseDetail, (value) => updateSettings({ generalResponseDetail: value }))}
+          </label>
+          <label className="flex min-h-12 flex-wrap items-center justify-between gap-4 px-1 py-2">
+            <span className="min-w-0 text-ui-sm text-dark-onSurface">{t('settings.conversation.codingResponseDetail')}</span>
+            {renderResponseDetailSelect(codingResponseDetail, (value) => updateSettings({ codingResponseDetail: value }))}
+          </label>
           <PreferenceSwitch target="reasoning-display" label={t('settings.conversation.reasoningDisplay')} checked={expandReasoningByDefault} onChange={(checked) => updateSettings({ expandReasoningByDefault: checked })} />
           <PreferenceSwitch target="execution-mascot" label={t('settings.conversation.executionMascot')} checked={showExecutionMascot} onChange={(checked) => updateSettings({ showExecutionMascot: checked })} />
         </div>

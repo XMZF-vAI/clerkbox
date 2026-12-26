@@ -24,6 +24,7 @@ vi.mock('../src/lib/ipc-client', () => ({
 
 import { useJouleStore } from '../src/stores/joule-store'
 import { hydrateProviderApiKeys, useSettingsStore } from '../src/stores/settings-store'
+import { computeContextUsage, resolveInputBudget } from '../src/lib/context-usage'
 
 const DEEPSEEK_FLASH = 'deepseek-v4.1-flash'
 const catalog: JouleModel[] = ['other-model', DEEPSEEK_FLASH].map((id) => ({
@@ -54,7 +55,33 @@ beforeEach(async () => {
 describe('Joule default activation', () => {
   it('selects DeepSeek V4.1 Flash on first login even when the catalog starts with another model', async () => {
     await useJouleStore.getState().login()
-    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'joule', activeModelId: DEEPSEEK_FLASH, model: DEEPSEEK_FLASH })
+    expect(useSettingsStore.getState()).toMatchObject({ activeProviderId: 'joule', activeModelId: DEEPSEEK_FLASH, model: DEEPSEEK_FLASH, maxInputTokens: 200_000 })
+  })
+
+  it('hydrates the active Joule budget offline and preserves other saved model limits', () => {
+    const saved = provider()
+    saved.models = [
+      { id: DEEPSEEK_FLASH, maxInputTokens: 120_000, maxTokens: 16_000 },
+      { id: 'custom-limit', maxInputTokens: 205_824, maxTokens: 16_000 },
+      { id: 'manual-120k', maxInputTokens: 120_000, maxTokens: 16_000, maxInputTokensAuto: false },
+    ]
+    const restored = useSettingsStore.persist.getOptions().merge!({
+      providers: [saved], activeProviderId: 'joule', activeModelId: DEEPSEEK_FLASH, maxInputTokens: 120_000,
+    }, useSettingsStore.getState())
+    expect(restored.maxInputTokens).toBe(200_000)
+    expect(restored.providers[0]!.models.map((model) => model.maxInputTokens)).toEqual([200_000, 205_824, 120_000])
+    expect(computeContextUsage([], 0, resolveInputBudget(restored), 0)).toMatchObject({ budget: 200_000, autoCompactThreshold: 180_000 })
+  })
+
+  it('uses 200K for unconfigured models without changing explicit non-Joule budgets', () => {
+    const saved = provider('custom')
+    saved.models = [{ id: 'new' }, { id: 'manual', maxInputTokens: 120_000, maxTokens: 16_000 }]
+    const restored = useSettingsStore.persist.getOptions().merge!({
+      providers: [saved], activeProviderId: 'custom', activeModelId: 'new', maxInputTokens: 184_000,
+    }, useSettingsStore.getState())
+    expect(restored.maxInputTokens).toBe(200_000)
+    expect(resolveInputBudget({ ...restored, activeModelId: 'manual' })).toBe(120_000)
+    expect(resolveInputBudget({ providers: [] })).toBe(200_000)
   })
 
   it('preserves a selected Joule model and its user parameters on relogin', async () => {

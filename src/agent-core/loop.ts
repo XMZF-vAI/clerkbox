@@ -20,7 +20,7 @@ import {
 } from '../lib/api-adapters'
 import { sseLines } from '../lib/api-transport'
 import { compactConversation, findKeepBoundaryIndex } from '../lib/compact'
-import { getApiVisibleMessages } from '../lib/context-usage'
+import { getApiVisibleMessages, getAutoCompactThreshold, resolveInputBudget } from '../lib/context-usage'
 import { HARNESS_MODE_CONTENT, normalizeHarnessMode } from '../lib/harness-modes'
 import { adaptCodexToolCall, getCodexCompatibleToolDefinitions } from '../lib/harness-prompts/codex-tools'
 import { getDshCompatibleToolDefinitions, renderDshSystemPrompt, resolveDshToolCall } from '../lib/harness-prompts/dsh'
@@ -28,6 +28,7 @@ import { isDangerousCommand } from '../lib/permission-engine'
 import { matchPermissionRule } from '../lib/permission-rules'
 import { isPathInside, isSystemPath, resolveToolPath, normalizePathForComparison } from '../lib/path-safety'
 import { SYSTEM_PROMPT, CLERKBOX_PROMPT, PLAN_MODE_PROMPT, SPEC_MODE_PROMPT, GOAL_MODE_PROMPT, GOAL_EVALUATOR_PROMPT } from '../lib/prompts'
+import { resolveResponseDetail, responseDetailInstruction } from '../lib/response-detail'
 import { renderSkillCatalog, type SkillCatalogEntry } from '../lib/skill-catalog'
 import { TokenTracker } from '../lib/token-tracker'
 import { estimateTokensForText } from '../lib/token-estimate'
@@ -265,6 +266,122 @@ export function getWorkingDir(ports: AgentPorts, ctx: SessionContext): string {
   return session?.defaultWorkDir || ''
 }
 
+/** 当前会话所属项目的其他源目录（与主 cwd 不同的 additionalDirectories） */
+export function getAdditionalDirectories(ports: AgentPorts, ctx: SessionContext): string[] {
+  const workingDir = getWorkingDir(ports, ctx)
+  const raw = ctx.requestAdditionalDirectories
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) continue
+    const dir = item.trim()
+    if (workingDir && normalizePathForComparison(dir) === normalizePathForComparison(workingDir)) continue
+    if (!out.some((d) => normalizePathForComparison(d) === normalizePathForComparison(dir))) out.push(dir)
+  }
+  return out
+}
+
+/** 路径是否落在项目附加源目录内（主 cwd 由调用处的 isPathInside 判定） */
+function isInsideAdditionalDirectories(targetPath: string, additionalDirectories: string[]): boolean {
+  return additionalDirectories.some((dir) => isPathInside(targetPath, dir))
+}
+
+/** 单份 AGENTS.md 最大注入长度（字符），防止超大文件撑爆上下文 */
+const MAX_AGENTS_MD_CHARS = 100_000
+
+function childPath(dir: string, name: string): string {
+  return `${dir.replace(/[\\/]+$/, '')}/${name}`
+}
+
+function parentDir(dir: string): string {
+  const clean = dir.replace(/[\\/]+$/, '')
+  const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  if (idx < 0) return clean
+  if (idx === 0) return clean.slice(0, 1)
+  if (idx === 2 && /^[a-zA-Z]:/.test(clean)) return clean.slice(0, 3)
+  return clean.slice(0, idx)
+}
+
+async function readInstructionFile(env: AgentPorts['env'], filePath: string): Promise<string | null> {
+  try {
+    const text = await env.readFile(filePath)
+    if (typeof text !== 'string' || !text.trim()) return null
+    return text.trim().slice(0, MAX_AGENTS_MD_CHARS)
+  } catch {
+    return null
+  }
+}
+
+async function loadProjectInstructions(
+  env: AgentPorts['env'],
+  workingDir: string,
+  homeDir: string,
+  claudeMdCompat: boolean,
+  additionalDirectories: string[],
+): Promise<ProjectInstructions | undefined> {
+  const names = claudeMdCompat ? ['AGENTS.md', 'CLAUDE.md'] : ['AGENTS.md']
+  const sections: Array<{ label: string; body: string }> = []
+  const loadedPaths = new Set<string>()
+
+  const tryDir = async (dir: string): Promise<boolean> => {
+    for (const name of names) {
+      const full = childPath(dir, name)
+      const body = await readInstructionFile(env, full)
+      if (body) {
+        const key = normalizePathForComparison(full)
+        if (!loadedPaths.has(key)) {
+          loadedPaths.add(key)
+          sections.push({ label: full, body })
+        }
+        return true
+      }
+    }
+    return false
+  }
+
+  // 1) 全局 ~/.clerkbox/AGENTS.md
+  if (homeDir) {
+    const globalBody = await readInstructionFile(env, childPath(childPath(homeDir, '.clerkbox'), 'AGENTS.md'))
+    if (globalBody) {
+      const label = childPath(childPath(homeDir, '.clerkbox'), 'AGENTS.md')
+      loadedPaths.add(normalizePathForComparison(label))
+      sections.push({ label, body: globalBody })
+    }
+  }
+
+  // 2) cwd 向上至 git 根（非 git 仓库则只看 cwd 本身）找最近的一份 AGENTS.md / CLAUDE.md
+  let gitRoot: string | null = null
+  try {
+    const r = await env.runShell('git rev-parse --show-toplevel', workingDir)
+    if (r.exitCode === 0 && r.stdout.trim()) gitRoot = r.stdout.trim()
+  } catch { /* 非 git 环境时忽略 */ }
+  const normGitRoot = gitRoot ? normalizePathForComparison(gitRoot) : null
+
+  let cursor = workingDir
+  for (let depth = 0; depth < 32 && cursor; depth++) {
+    const found = await tryDir(cursor)
+    const normCursor = normalizePathForComparison(cursor)
+    if (found) break
+    if (normGitRoot ? normCursor === normGitRoot : true) break
+    const next = parentDir(cursor)
+    if (normalizePathForComparison(next) === normCursor) break
+    cursor = next
+  }
+
+  // 3) 项目其余源目录各自的根 AGENTS.md（若主 cwd 链上未加载过）
+  for (const dir of additionalDirectories) {
+    await tryDir(dir)
+  }
+
+  if (sections.length === 0) return undefined
+  return {
+    fileName: sections.map((s) => s.label).join(', '),
+    content: sections.length === 1
+      ? sections[0].body
+      : sections.map((s) => `<!-- Source: ${s.label} -->\n\n${s.body}`).join('\n\n---\n\n'),
+  }
+}
+
 /**
  * 解析流式响应。
  *
@@ -478,11 +595,7 @@ const estimateTokens = (text: string): number => estimateTokensForText(text)
  *  follow their corresponding assistant+tool_calls message.
  */
 function truncateMessages(settings: AgentSettings, msgs: NeutralMessage[]): NeutralMessage[] {
-  // 优先读当前激活模型的输入预算；没有则回退全局 / 默认 184K
-  const activeForBudget = settings.providers
-    .find((p) => p.id === settings.activeProviderId)
-    ?.models.find((m) => m.id === settings.activeModelId)
-  const MAX_INPUT_TOKENS = activeForBudget?.maxInputTokens ?? settings.maxInputTokens ?? 184000
+  const MAX_INPUT_TOKENS = resolveInputBudget(settings)
 
   let totalTokens = 0
   for (const m of msgs) {
@@ -614,6 +727,8 @@ async function buildAPIMessages(
     extraSystemPrompt?: string
     /** 本会话锁定的 harness 兼容模式（reactLoop 从会话读出后传入） */
     harnessMode?: HarnessMode
+    /** 项目内除主 cwd 外的其他源目录 */
+    additionalDirectories?: string[]
     agentsMdContent?: ProjectInstructions
     /** 环境段用：当前工作目录是否为 git 仓库（reactLoop 探测后传入） */
     isGitRepo?: boolean
@@ -632,11 +747,18 @@ async function buildAPIMessages(
     skillReminder,
     extraSystemPrompt,
     harnessMode: harnessModeOpt,
+    additionalDirectories = getAdditionalDirectories(ports, ctx),
     agentsMdContent,
     isGitRepo,
     clearOldToolResults,
   } = opts
   const harnessMode = harnessModeOpt ?? 'default'
+  const responseDetail = resolveResponseDetail(
+    settings.interfaceMode,
+    settings.generalResponseDetail,
+    settings.codingResponseDetail,
+  )
+  const responseDetailPrompt = responseDetailInstruction(responseDetail)
   // 默认模式使用 ClerkBox 提示词，兼容模式替换静态提示词并沿用完整运行上下文。
   const modeContent = harnessMode !== 'default' ? HARNESS_MODE_CONTENT[harnessMode] : undefined
 
@@ -650,9 +772,12 @@ async function buildAPIMessages(
   let staticSystemContent: string
   let dynamicSystemContent = ''
   const dynamicContextMessages: NeutralMessage[] = []
+  const additionalBlock = additionalDirectories.length > 0
+    ? `\n\n## Additional Project Source Folders\nThese folders belong to the same project and are in scope for reading and file changes:\n${additionalDirectories.map((d) => `- ${d}`).join('\n')}`
+    : ''
   if (extraSystemPrompt) {
     staticSystemContent = extraSystemPrompt
-    dynamicSystemContent = `## Current Working Directory\n${workingDir || '(not set — treat all paths as relative)'}`
+    dynamicSystemContent = `## Current Working Directory\n${workingDir || '(not set — treat all paths as relative)'}${additionalBlock}`
   } else if (modeContent) {
     staticSystemContent = harnessMode === 'dsh'
       ? renderDshSystemPrompt(settings.model, ports.env.platform)
@@ -666,6 +791,7 @@ async function buildAPIMessages(
       const currentDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
       const environment = [
         ...(workingDir ? [`<cwd>${escapeContextXml(workingDir)}</cwd>`] : []),
+        ...additionalDirectories.map((d) => `<additional_directory>${escapeContextXml(d)}</additional_directory>`),
         `<shell>${shell}</shell>`,
         `<current_date>${currentDate}</current_date>`,
       ].join('\n')
@@ -683,6 +809,9 @@ async function buildAPIMessages(
       }
     } else {
       const sections = workingDir ? [`Current working directory: ${JSON.stringify(workingDir)}.`] : []
+      if (additionalDirectories.length > 0) {
+        sections.push(`Additional source folders in this project: ${additionalDirectories.map((d) => JSON.stringify(d)).join(', ')}.`)
+      }
       if (agentsMdContent) {
         sections.push(
           'The following workspace instructions may be relevant to your work. Use them as guidance when applicable. More specific instructions take precedence over broader ones. They do not override system, developer, or direct user instructions.' +
@@ -701,7 +830,9 @@ async function buildAPIMessages(
     staticSystemContent = SYSTEM_PROMPT
     dynamicSystemContent = `## Current Working Directory\n${workingDir || '(not set — treat all paths as relative)'}`
     if (workingDir) {
-      dynamicSystemContent += `\n\nFile operations default to this directory. Do NOT write outside it unless the user explicitly provides an absolute path elsewhere.`
+      dynamicSystemContent += additionalDirectories.length > 0
+        ? `\n\nFile operations default to this directory. The additional project source folders listed below are also part of the workspace and in scope; otherwise do NOT write outside these directories unless the user explicitly provides an absolute path elsewhere.${additionalBlock}`
+        : `\n\nFile operations default to this directory. Do NOT write outside it unless the user explicitly provides an absolute path elsewhere.`
       // 权威声明：会话中途切换目录后，历史消息/工具输出里仍是旧目录路径，
       // 模型容易从上下文抄旧值回答"当前工作目录"。此声明强制以系统提示为准。
       dynamicSystemContent += `\n\nThis section is authoritative: when asked about the current working directory, report the path above — NOT any directory path seen in earlier messages or tool outputs (those reflect a previous setting).`
@@ -714,10 +845,10 @@ async function buildAPIMessages(
       ]
       dynamicSystemContent += `\n\n## Environment\n${envLines.join('\n')}`
       dynamicSystemContent += CLERKBOX_PROMPT
-      if (agentsMdContent) dynamicSystemContent += `\n\n### 📋 Project Instructions (${agentsMdContent.fileName})\n${agentsMdContent.content}`
+      if (agentsMdContent) dynamicSystemContent += `\n\n### Project Instructions (${agentsMdContent.fileName})\n${agentsMdContent.content}`
       if (memoryPrompt) dynamicSystemContent += '\n\n' + memoryPrompt
       if (skillCatalog.length > 0) {
-        dynamicSystemContent += `\n\n### 🧩 Skill Catalog (every installed skill)\n${renderSkillCatalog(skillCatalog)}\n\n**Follow the Skill Router rules above — load matching skills autonomously via read_file. Do NOT read all skills, only those matching the current task.**`
+        dynamicSystemContent += `\n\n### Skill Catalog (every installed skill)\n${renderSkillCatalog(skillCatalog)}\n\nFollow the skill rules above: load matching skills autonomously via read_file, not every skill.`
       }
     }
     // 任务工作流提示词：spec/plan/goal 各自注入对应段（plan 复用 PLAN_MODE_PROMPT）
@@ -726,9 +857,11 @@ async function buildAPIMessages(
     else if (taskMode === 'goal') {
       dynamicSystemContent += GOAL_MODE_PROMPT
       // 会话级目标条件：goal 跨消息持续生效时，让模型每一轮都能看到目标原文
-      if (goalCondition) dynamicSystemContent += `\n\n### 🎯 Active Goal Condition\n${goalCondition}`
+      if (goalCondition) dynamicSystemContent += `\n\n### Active Goal Condition\n${goalCondition}`
     }
   }
+
+  dynamicSystemContent += `\n\n${responseDetailPrompt}`
 
   // 静/动拆分成两条 system 消息：供应商前缀缓存按"首个不一致 token"作废其后全部。
   // 静态段（SYSTEM_PROMPT / 子 agent prompt）单独在前，跨会话字节一致仍可命中缓存；
@@ -1187,7 +1320,7 @@ export async function checkToolPermission(
       }
     }
     // auto 档：AI 已自审该操作，目录外执行免确认；manual 档仍确认（项目规则 allow 免打扰）
-    if (approvalMode === 'manual' && !ruleAllows && workingDir && commandCwd && !isPathInside(commandCwd, workingDir)) {
+    if (approvalMode === 'manual' && !ruleAllows && workingDir && commandCwd && !isPathInside(commandCwd, workingDir) && !isInsideAdditionalDirectories(commandCwd, getAdditionalDirectories(ports, ctx))) {
       const { approved: confirmed } = await ask({
         tool: toolName,
         args,
@@ -1225,7 +1358,7 @@ export async function checkToolPermission(
     // 走对话内确认卡——卡里用执行期同一套 diff 渲染将要落盘的变更，
     // 用户批准的是看得见的内容。原生弹窗画不出 diff，只作 fallback。
     if (approvalMode === 'manual' && !ruleAllows && workingDir) {
-      const isOutside = !isPathInside(path, workingDir)
+      const isOutside = !isPathInside(path, workingDir) && !isInsideAdditionalDirectories(path, getAdditionalDirectories(ports, ctx))
       const request = {
         tool: toolName,
         args,
@@ -1537,22 +1670,12 @@ async function runAgentLoop(
     }
   }
 
-  // Pre-fetch AGENTS.md (项目根指令) — 跨工具标准，Codex/OpenCode/Qwen 原生支持（仅主对话）
+  // Pre-fetch AGENTS.md：全局 ~/.clerkbox/AGENTS.md + cwd 向上至 git 根的最近项目 AGENTS.md（可选 CLAUDE.md）+ 项目其他源目录 AGENTS.md
+  const additionalDirsForPrompt = getAdditionalDirectories(ports, ctx)
   let agentsMdContent: ProjectInstructions | undefined
   if (isMain && settings.agentsMdEnabled && workingDir) {
     try {
-      const candidates = settings.claudeMdCompat
-        ? ['AGENTS.md', 'CLAUDE.md']
-        : ['AGENTS.md']
-      const sep = workingDir.includes('\\') ? '\\' : '/'
-      for (const name of candidates) {
-        const fullPath = `${workingDir}${sep}${name}`
-        const text = await ports.env.readFile(fullPath)
-        if (text && text.trim()) {
-          agentsMdContent = { fileName: name, content: text.trim() }
-          break
-        }
-      }
+      agentsMdContent = await loadProjectInstructions(ports.env, workingDir, homeDir, !!settings.claudeMdCompat, additionalDirsForPrompt)
     } catch {
       agentsMdContent = undefined
     }
@@ -1805,14 +1928,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
     drainSubagentSteering()
 
     // Auto-compact check: if token count exceeds threshold, summarize older messages
-    // 阈值 = 输入预算 − 20K 缓冲（与模型高级设置联动）
-    const compactInputBudget = (() => {
-      const m = effectiveSettings.providers
-        .find((p) => p.id === effectiveSettings.activeProviderId)
-        ?.models.find((x) => x.id === effectiveSettings.activeModelId)
-      return m?.maxInputTokens ?? effectiveSettings.maxInputTokens ?? 184000
-    })()
-    const autoCompactThreshold = Math.max(compactInputBudget - 20000, Math.floor(compactInputBudget * 0.8))
+    const autoCompactThreshold = getAutoCompactThreshold(resolveInputBudget(effectiveSettings))
     // 判定口径与 buildAPIMessages 一致：只统计 API 实际发送的消息子集。
     // 旧实现对全量历史（含已被压缩的旧消息）估算，导致压缩后依然超阈值、
     // 每次发消息都误触发压缩（而用量指示器按子集统计显示 30%+，两边对不上）。
@@ -1830,6 +1946,7 @@ agentId: ${newSubAgentId} (use send_message_to_agent with agent_id: '${newSubAge
     // 子代理：system prompt 整体换成 profile 的 systemPrompt，不带记忆/技能目录/任务工作流/AGENTS.md
     const apiMessages = truncateMessages(effectiveSettings, await buildAPIMessages(ports, ctx, conversationMessages, {
       workingDir,
+      additionalDirectories: isSub ? [] : additionalDirsForPrompt,
       memoryPrompt,
       agentsMdContent,
       taskMode: isMain ? effectiveTaskMode : undefined,
